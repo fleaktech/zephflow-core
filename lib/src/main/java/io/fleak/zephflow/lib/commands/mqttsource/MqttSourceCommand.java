@@ -79,7 +79,10 @@ public class MqttSourceCommand extends SimpleSourceCommand<SerializedEvent> {
     DlqWriter dlqWriter =
         Optional.of(jobContext)
             .map(JobContext::getDlqConfig)
-            .map(c -> DlqWriterFactory.createDlqWriter(c, keyPrefix))
+            .map(
+                c ->
+                    DlqWriterFactory.createDlqWriter(
+                        c, keyPrefix, metricClientProvider, metricTags))
             .orElse(null);
     if (dlqWriter != null) {
       dlqWriter.open();
@@ -131,6 +134,12 @@ public class MqttSourceCommand extends SimpleSourceCommand<SerializedEvent> {
 
   static DecodingConfig decodingConfig(MqttSourceDto.Config config) {
     return new SourceDecoding(config.getDecoding()).decodingConfig();
+  }
+
+  // The client keeps queueing messages in memory while paused, so a drain would lose them.
+  @Override
+  public boolean supportsPause() {
+    return false;
   }
 
   @Override
