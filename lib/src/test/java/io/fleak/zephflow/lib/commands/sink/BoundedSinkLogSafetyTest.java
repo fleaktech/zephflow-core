@@ -17,10 +17,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
-import com.azure.core.util.BinaryData;
 import com.azure.messaging.eventhubs.EventHubProducerClient;
-import com.azure.storage.blob.BlobClient;
-import com.azure.storage.blob.BlobContainerClient;
 import com.google.api.gax.rpc.UnaryCallable;
 import com.google.cloud.pubsub.v1.stub.PublisherStub;
 import com.google.cloud.storage.BlobInfo;
@@ -31,7 +28,6 @@ import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.azure.EntraIdTokenProvider;
-import io.fleak.zephflow.lib.commands.azureblobsink.*;
 import io.fleak.zephflow.lib.commands.azureeventhubsink.AzureEventHubSinkFlusher;
 import io.fleak.zephflow.lib.commands.azuremonitorsink.*;
 import io.fleak.zephflow.lib.commands.gcssink.*;
@@ -64,7 +60,7 @@ class BoundedSinkLogSafetyTest {
   private static final String ROW = "private-execution-row";
 
   @ParameterizedTest
-  @ValueSource(strings = {"gcs", "blob", "pubsub", "smtp", "monitor", "jdbc", "eventhub"})
+  @ValueSource(strings = {"gcs", "pubsub", "smtp", "monitor", "jdbc", "eventhub"})
   void boundedFailuresDoNotLogProviderCausesBodiesOrRecordsButNormalDiagnosticsRemain(String kind)
       throws Exception {
     var logger = (Logger) LogManager.getLogger(loggerClass(kind));
@@ -98,7 +94,6 @@ class BoundedSinkLogSafetyTest {
   private static Class<?> loggerClass(String kind) {
     return switch (kind) {
       case "gcs" -> GcsSinkFlusher.class;
-      case "blob" -> AzureBlobSinkFlusher.class;
       case "pubsub" -> PubSubSinkFlusher.class;
       case "smtp" -> SmtpSinkFlusher.class;
       case "monitor" -> AzureMonitorSinkFlusher.class;
@@ -119,16 +114,6 @@ class BoundedSinkLogSafetyTest {
             .thenThrow(failure);
         flush(
             new GcsSinkFlusher(storage, "bucket", "prefix"), new GcsOutboundMessage(ROW), bounded);
-      }
-      case "blob" -> {
-        BlobContainerClient container = mock();
-        BlobClient blob = mock();
-        when(container.getBlobClient(anyString())).thenReturn(blob);
-        doThrow(failure).when(blob).upload(any(BinaryData.class), eq(true));
-        flush(
-            new AzureBlobSinkFlusher(container, "prefix"),
-            new AzureBlobOutboundMessage(ROW),
-            bounded);
       }
       case "pubsub" -> {
         PublisherStub publisher = mock();

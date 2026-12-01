@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.azure;
 
 import com.azure.core.http.HttpClient;
 import com.azure.core.http.okhttp.OkHttpAsyncHttpClientBuilder;
+import com.azure.identity.ClientSecretCredentialBuilder;
 import com.azure.storage.blob.BlobServiceClient;
 import com.azure.storage.blob.BlobServiceClientBuilder;
 import com.azure.storage.common.StorageSharedKeyCredential;
@@ -66,8 +67,32 @@ public class AzureClientFactory {
     StorageSharedKeyCredential credential = new StorageSharedKeyCredential(accountName, accountKey);
     return new BlobServiceClientBuilder()
         .httpClient(HTTP_CLIENT)
-        .endpoint("https://" + accountName + ".blob.core.windows.net")
+        .endpoint(blobEndpoint(accountName))
         .credential(credential)
         .buildClient();
+  }
+
+  /**
+   * Builds a client that authenticates as an Entra ID service principal (app registration). The
+   * principal needs a data-plane role on the account, e.g. Storage Blob Data Contributor to write.
+   */
+  public BlobServiceClient createBlobServiceClientFromClientSecret(
+      String accountName, String tenantId, String clientId, String clientSecret) {
+    log.info("Creating Azure BlobServiceClient for account {} with Entra ID", accountName);
+    return new BlobServiceClientBuilder()
+        .httpClient(HTTP_CLIENT)
+        .endpoint(blobEndpoint(accountName))
+        .credential(
+            new ClientSecretCredentialBuilder()
+                .tenantId(tenantId)
+                .clientId(clientId)
+                .clientSecret(clientSecret)
+                .httpClient(HTTP_CLIENT)
+                .build())
+        .buildClient();
+  }
+
+  public static String blobEndpoint(String accountName) {
+    return "https://" + accountName + ".blob.core.windows.net";
   }
 }
