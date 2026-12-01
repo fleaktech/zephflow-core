@@ -20,11 +20,30 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.serdes.decode.auto.DetectedFormat;
 import io.fleak.zephflow.lib.serdes.decode.auto.FormatDetector;
 import io.fleak.zephflow.lib.serdes.decode.auto.FormatRecord;
+import io.fleak.zephflow.lib.utils.JsonUtils;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class FormatFunctionsTest extends FeelFunctionTestBase {
+  @Test
+  void sourceSyslogsRetainFormatOriginalAndMetadataDuringExecution() throws Exception {
+    try (var input = getClass().getResourceAsStream("/serdes/syslog/structural-cases.json")) {
+      assertNotNull(input);
+      for (var entry : JsonUtils.OBJECT_MAPPER.readTree(input)) {
+        String text = entry.path("text").asText();
+        var source = FleakData.wrap(Map.of("__raw__", text, "key", "source-message"));
+        var classified =
+            (RecordFleakData) evaluateExpression("format_classify($, \"__raw__\")", source);
+        assertEquals(entry.path("expected").asText(), FormatRecord.format(classified).id());
+        assertEquals(text, FormatRecord.text(classified));
+        assertEquals(
+            Map.of("__raw__", text, "key", "source-message"),
+            evaluateExpression("format_record($)", classified).unwrap());
+      }
+    }
+  }
+
   @Test
   void classificationAndProjectionPreserveOneArrayAndMetadata() {
     String text = "[1, {\"x\": 2}, false]";
