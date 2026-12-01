@@ -112,6 +112,9 @@ public class Main {
       if (drained) {
         payload.put("drained", true);
       }
+      if (runSummary.processingErrorSample() != null) {
+        payload.put("processingErrorSample", runSummary.processingErrorSample());
+      }
       Files.writeString(Path.of(path), JsonUtils.toJsonString(payload));
       log.info("Wrote run summary to {}: {}", path, runSummary.summaryText());
     } catch (Exception e) {
