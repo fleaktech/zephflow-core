@@ -28,12 +28,14 @@ import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.io.FileUtils;
@@ -56,12 +58,22 @@ public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakDa
   private final long flushIntervalMs;
   private Path tempDirectory;
 
-  public BatchAzureBlobFlusher(
+  /**
+   * Where and how a flusher writes: the container, the blob name prefix (empty for the container
+   * root), the file encoding, and when a batch is flushed.
+   */
+  public record Target(
       BlobContainerClient containerClient,
       String blobNamePrefix,
       BlobFileWriter<RecordFleakData> fileWriter,
       int batchSize,
-      long flushIntervalMs,
+      long flushIntervalMs) {}
+
+  /** The records a batch will upload, and the temp files they were encoded into. */
+  private record Prepared(List<Pair<RecordFleakData, RecordFleakData>> valid, List<File> files) {}
+
+  public BatchAzureBlobFlusher(
+      Target target,
       DlqWriter dlqWriter,
       JobContext jobContext,
       String nodeId,
@@ -69,11 +81,11 @@ public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakDa
       FleakCounter outputSizeCounter,
       FleakCounter sinkErrorCounter) {
     super(dlqWriter, jobContext, nodeId, sinkOutputCounter, outputSizeCounter, sinkErrorCounter);
-    this.containerClient = containerClient;
-    this.blobNamePrefix = blobNamePrefix;
-    this.fileWriter = fileWriter;
-    this.batchSize = batchSize;
-    this.flushIntervalMs = flushIntervalMs;
+    this.containerClient = target.containerClient();
+    this.blobNamePrefix = target.blobNamePrefix();
+    this.fileWriter = target.fileWriter();
+    this.batchSize = target.batchSize();
+    this.flushIntervalMs = target.flushIntervalMs();
   }
 
   @Override
@@ -82,7 +94,7 @@ public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakDa
       tempDirectory = Files.createTempDirectory("azure-blob-batch-flusher");
       tempDirectory.toFile().deleteOnExit();
     } catch (IOException e) {
-      throw new RuntimeException("Failed to create temp directory for Azure Blob flusher", e);
+      throw new UncheckedIOException("Failed to create temp directory for Azure Blob flusher", e);
     }
     super.initialize();
   }
@@ -111,32 +123,50 @@ public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakDa
   @Override
   protected SimpleSinkCommand.FlushResult doFlushWithRetry(
       List<Pair<RecordFleakData, RecordFleakData>> batch) throws Exception {
-    List<Pair<RecordFleakData, RecordFleakData>> valid = batch;
     List<ErrorOutput> rejected = new ArrayList<>();
-    List<File> tempFiles;
+    Prepared prepared = prepare(batch, rejected);
+    if (prepared.valid().isEmpty() && !rejected.isEmpty()) {
+      return withRejected(
+          new SimpleSinkCommand.FlushResult(0, 0, List.of()), rejected, batch.size());
+    }
     try {
-      tempFiles = writeTempFiles(valid);
+      return upload(prepared, rejected, batch.size());
+    } finally {
+      deleteAll(prepared.files());
+    }
+  }
+
+  /**
+   * Encodes the batch. When encoding fails because some records cannot be written, those records
+   * are moved to {@code rejected} and the rest are encoded on their own.
+   */
+  private Prepared prepare(
+      List<Pair<RecordFleakData, RecordFleakData>> batch, List<ErrorOutput> rejected)
+      throws Exception {
+    try {
+      return new Prepared(batch, writeTempFiles(batch));
     } catch (Exception e) {
-      valid = validRecords(batch, rejected);
+      List<Pair<RecordFleakData, RecordFleakData>> valid = validRecords(batch, rejected);
       if (rejected.isEmpty()) {
         throw e;
       }
-      if (valid.isEmpty()) {
-        return withRejected(
-            new SimpleSinkCommand.FlushResult(0, 0, List.of()), rejected, batch.size());
-      }
-      tempFiles = writeTempFiles(valid);
+      return new Prepared(valid, valid.isEmpty() ? List.of() : writeTempFiles(valid));
     }
-    String baseName = generateBlobNameBase();
+  }
 
+  private SimpleSinkCommand.FlushResult upload(
+      Prepared prepared, List<ErrorOutput> rejected, int attempted) {
+    int validCount = prepared.valid().size();
     try {
       return withRejected(
-          uploadWithRetry(tempFiles, baseName, valid.size()), rejected, batch.size());
+          uploadWithRetry(prepared.files(), generateBlobNameBase(), validCount),
+          rejected,
+          attempted);
     } catch (ExecutionStoppedException stopped) {
       if (boundedHooks == null || rejected.isEmpty()) {
         throw stopped;
       }
-      throw new BoundedFlushException(unsent(valid.size(), rejected), stopped);
+      throw new BoundedFlushException(unsent(validCount, rejected), stopped);
     } catch (RuntimeException failure) {
       if (rejected.isEmpty()) {
         throw failure;
@@ -145,13 +175,17 @@ public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakDa
         throw new DestinationFailureException(failure, rejected);
       }
       List<ErrorOutput> errors = new ArrayList<>(rejected);
-      valid.forEach(pair -> errors.add(new ErrorOutput(pair.getLeft(), failure.getMessage())));
-      return unsent(valid.size(), errors, rejected.size());
-    } finally {
-      for (File tempFile : tempFiles) {
-        if (!tempFile.delete()) {
-          log.warn("Failed to delete temp file: {}", tempFile);
-        }
+      prepared
+          .valid()
+          .forEach(pair -> errors.add(new ErrorOutput(pair.getLeft(), failure.getMessage())));
+      return unsent(validCount, errors, rejected.size());
+    }
+  }
+
+  private static void deleteAll(List<File> files) {
+    for (File file : files) {
+      if (!file.delete()) {
+        log.warn("Failed to delete temp file: {}", file);
       }
     }
   }
@@ -257,13 +291,17 @@ public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakDa
     return blobNamePrefix.isEmpty() ? partition : blobNamePrefix + "/" + partition;
   }
 
+  Path tempDirectory() {
+    return tempDirectory;
+  }
+
   @Override
   public void close() {
     stopFlushTimer();
     List<Pair<RecordFleakData, RecordFleakData>> remaining = swapBufferIfNotEmpty();
     if (!remaining.isEmpty()) {
       log.info("Flushing {} remaining records on close", remaining.size());
-      handleOutOfBandFlushErrors(executeFlushOutOfBand(remaining, java.util.Map.of()));
+      handleOutOfBandFlushErrors(executeFlushOutOfBand(remaining, Map.of()));
     }
     if (dlqWriter != null) {
       try {

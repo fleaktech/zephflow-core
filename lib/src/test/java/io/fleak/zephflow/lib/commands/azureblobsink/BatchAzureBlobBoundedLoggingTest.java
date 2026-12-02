@@ -34,11 +34,8 @@ class BatchAzureBlobBoundedLoggingTest {
     var job = JobContext.builder().executionHooks(bounded ? hooks : null).build();
     var sink =
         new BatchAzureBlobFlusher(
-            mock(BlobContainerClient.class),
-            "prefix",
-            mock(),
-            100,
-            60000,
+            new BatchAzureBlobFlusher.Target(
+                mock(BlobContainerClient.class), "prefix", mock(), 100, 60000),
             null,
             job,
             "sink",
@@ -46,9 +43,7 @@ class BatchAzureBlobBoundedLoggingTest {
             mock(),
             mock());
     sink.initialize();
-    var directory = BatchAzureBlobFlusher.class.getDeclaredField("tempDirectory");
-    directory.setAccessible(true);
-    var path = (java.nio.file.Path) directory.get(sink);
+    var path = sink.tempDirectory();
     var failure =
         new IOException(
             "token=blob-cleanup-private-token", new IllegalStateException("private-nested-value"));

@@ -234,8 +234,8 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
   }
 
   static AzureBackendConfig azureBackendConfig(
-      String root, java.util.Map<String, Object> backendConfigMap, JobContext jobContext) {
-    if (backendConfigMap == null) backendConfigMap = java.util.Map.of();
+      String root, Map<String, Object> backendConfigMap, JobContext jobContext) {
+    if (backendConfigMap == null) backendConfigMap = Map.of();
     String connectionString = (String) backendConfigMap.get("connectionString");
     if (connectionString != null && !connectionString.isBlank()) {
       return new AzureBackendConfig(connectionString, null, null);

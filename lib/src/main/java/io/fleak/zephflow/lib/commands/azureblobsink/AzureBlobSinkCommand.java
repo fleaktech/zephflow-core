@@ -102,13 +102,16 @@ public class AzureBlobSinkCommand extends SimpleSinkCommand<RecordFleakData> {
               basicCommandMetricTags(jobContext.getMetricTags(), commandName(), nodeId));
     }
     return new BatchAzureBlobFlusher(
-        containerClient,
-        blobNamePrefix(config.getBlobNamePrefix()),
-        fileWriter,
-        config.getBatchSize() != null ? config.getBatchSize() : AzureBlobSinkDto.DEFAULT_BATCH_SIZE,
-        config.getFlushIntervalMillis() != null
-            ? config.getFlushIntervalMillis()
-            : AzureBlobSinkDto.DEFAULT_FLUSH_INTERVAL_MILLIS,
+        new BatchAzureBlobFlusher.Target(
+            containerClient,
+            blobNamePrefix(config.getBlobNamePrefix()),
+            fileWriter,
+            config.getBatchSize() != null
+                ? config.getBatchSize()
+                : AzureBlobSinkDto.DEFAULT_BATCH_SIZE,
+            config.getFlushIntervalMillis() != null
+                ? config.getFlushIntervalMillis()
+                : AzureBlobSinkDto.DEFAULT_FLUSH_INTERVAL_MILLIS),
         dlqWriter,
         jobContext,
         nodeId,
