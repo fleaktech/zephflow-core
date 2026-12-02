@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
+import io.fleak.zephflow.lib.utils.TrustAllManager;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -91,7 +92,7 @@ class SplunkHecSinkHttpClientTest {
       keyStore.load(in, "changeit".toCharArray());
     }
     X509Certificate[] chain = {(X509Certificate) keyStore.getCertificate("hec")};
-    SplunkHecSinkCommand.TrustAllManager manager = new SplunkHecSinkCommand.TrustAllManager();
+    TrustAllManager manager = new TrustAllManager();
     SSLEngine engine = SSLContext.getDefault().createSSLEngine();
 
     assertAll(

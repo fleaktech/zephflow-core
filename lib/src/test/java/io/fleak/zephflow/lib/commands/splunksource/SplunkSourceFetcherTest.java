@@ -13,312 +13,347 @@
  */
 package io.fleak.zephflow.lib.commands.splunksource;
 
-import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.Mockito.*;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.splunk.Job;
-import com.splunk.JobArgs;
-import com.splunk.JobCollection;
-import com.splunk.JobResultsArgs;
-import com.splunk.Service;
 import io.fleak.zephflow.lib.commands.source.NoCommitStrategy;
-import java.io.ByteArrayInputStream;
-import java.io.InputStream;
+import io.fleak.zephflow.lib.commands.splunksource.SplunkStub.Request;
+import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
+import java.net.URI;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
+import org.junit.jupiter.api.function.Executable;
 
 class SplunkSourceFetcherTest {
 
+  private static final UsernamePasswordCredential CREDENTIAL =
+      new UsernamePasswordCredential(SplunkStub.USERNAME, SplunkStub.PASSWORD);
+
   @Test
-  void testSplunkSourceFetcherPollingBehavior() throws Exception {
-    var config =
-        SplunkSourceDto.Config.builder()
-            .splunkUrl("https://splunk.example.com:8089")
-            .searchQuery("search index=main | head 5")
-            .credentialId("splunk-cred")
-            .batchSize(100)
-            .build();
+  void readsEveryPageAtTheBatchOffsetsAfterTheJobIsDone() throws Exception {
+    try (SplunkStub stub =
+        new SplunkStub(
+            List.of("{\"host\":\"server1\"}", "{\"host\":\"server2\"}", "{\"host\":\"server3\"}"),
+            2)) {
+      SplunkSourceDto.Config config = config(stub);
+      config.setBatchSize(2);
+      config.setEarliestTime("-24h");
+      config.setLatestTime("now");
+      SplunkSourceFetcher fetcher = fetcher(stub, config);
 
-    Service mockService = mock(Service.class);
-    JobCollection mockJobCollection = mock(JobCollection.class);
-    Job mockJob = mock(Job.class);
+      List<List<Map<String, String>>> batches = new ArrayList<>();
+      batches.add(fetcher.fetch());
+      boolean exhaustedAfterFirst = fetcher.isExhausted();
+      batches.add(fetcher.fetch());
+      boolean exhaustedAfterSecond = fetcher.isExhausted();
+      batches.add(fetcher.fetch());
+      fetcher.close();
 
-    when(mockService.getJobs()).thenReturn(mockJobCollection);
-    when(mockJobCollection.create(eq("search index=main | head 5"), any(JobArgs.class)))
-        .thenReturn(mockJob);
-    when(mockJob.getSid()).thenReturn("search-job-123");
-    when(mockJob.isDone()).thenReturn(false, false, true);
-    when(mockJob.getResultCount()).thenReturn(1);
-
-    String jsonResults =
-        "{\"preview\":false,\"init_offset\":0,\"messages\":[],\"fields\":[{\"name\":\"host\"},{\"name\":\"_raw\"}],\"results\":[{\"host\":\"server1\",\"_raw\":\"Event 1\"}]}";
-    InputStream resultsStream = new ByteArrayInputStream(jsonResults.getBytes());
-    when(mockJob.getResults(any(JobResultsArgs.class))).thenReturn(resultsStream);
-
-    var fetcher = new SplunkSourceFetcher(config, mockService);
-
-    var results = fetcher.fetch();
-
-    assertNotNull(results);
-    assertEquals(1, results.size());
-
-    verify(mockJob, times(3)).isDone();
-    verify(mockJob, times(2)).refresh();
-    verify(mockJob, times(1)).getResultCount();
-    verify(mockJobCollection, times(1))
-        .create(eq("search index=main | head 5"), any(JobArgs.class));
+      String job = "/services/search/jobs/" + SplunkStub.SID;
+      assertAll(
+          () ->
+              assertEquals(
+                  List.of(
+                      List.of(Map.of("host", "server1"), Map.of("host", "server2")),
+                      List.of(Map.of("host", "server3")),
+                      List.of()),
+                  batches),
+          () -> assertFalse(exhaustedAfterFirst),
+          () -> assertTrue(exhaustedAfterSecond),
+          () ->
+              assertEquals(
+                  List.of(
+                      new Request(
+                          "POST",
+                          "/services/auth/login",
+                          parameters(
+                              "username",
+                              SplunkStub.USERNAME,
+                              "password",
+                              SplunkStub.PASSWORD,
+                              "output_mode",
+                              "json")),
+                      new Request(
+                          "POST",
+                          "/services/search/jobs",
+                          parameters(
+                              "search",
+                              "search index=main",
+                              "earliest_time",
+                              "-24h",
+                              "latest_time",
+                              "now",
+                              "output_mode",
+                              "json")),
+                      new Request("GET", job, parameters("output_mode", "json")),
+                      new Request("GET", job, parameters("output_mode", "json")),
+                      new Request("GET", job, parameters("output_mode", "json")),
+                      new Request(
+                          "GET",
+                          job + "/results",
+                          parameters("offset", "0", "count", "2", "output_mode", "json")),
+                      new Request(
+                          "GET",
+                          job + "/results",
+                          parameters("offset", "2", "count", "2", "output_mode", "json")),
+                      cancel()),
+                  stub.requests()));
+    }
   }
 
   @Test
-  void testPaginationMultipleBatches() throws Exception {
-    var config =
-        SplunkSourceDto.Config.builder()
-            .splunkUrl("https://splunk.example.com:8089")
-            .searchQuery("search index=main")
-            .credentialId("splunk-cred")
-            .batchSize(2)
-            .build();
+  void keepsTheFlatteningOfTheSplunkSdkReader() throws Exception {
+    try (SplunkStub stub =
+        new SplunkStub(
+            List.of(
+                "{\"host\":\"web-1\",\"tags\":[\"error\",\"auth\"],\"bytes\":\"1024\",\"ok\":\"true\","
+                    + "\"_raw\":\"GET /login 401\",\"_time\":\"2026-12-01T10:00:00.000+00:00\"}",
+                "{\"host\":\"web-2\",\"_raw\":\"line two\"}"),
+            0)) {
+      SplunkSourceFetcher fetcher = fetcher(stub, config(stub));
 
-    Service mockService = mock(Service.class);
-    JobCollection mockJobCollection = mock(JobCollection.class);
-    Job mockJob = mock(Job.class);
+      List<Map<String, String>> records = fetcher.fetch();
+      fetcher.close();
 
-    when(mockService.getJobs()).thenReturn(mockJobCollection);
-    when(mockJobCollection.create(eq("search index=main"), any(JobArgs.class))).thenReturn(mockJob);
-    when(mockJob.getSid()).thenReturn("search-job-123");
-    when(mockJob.isDone()).thenReturn(true);
-    when(mockJob.getResultCount()).thenReturn(3);
-
-    String batch1Json =
-        "{\"preview\":false,\"init_offset\":0,\"messages\":[],\"fields\":[{\"name\":\"host\"}],\"results\":[{\"host\":\"server1\"},{\"host\":\"server2\"}]}";
-    String batch2Json =
-        "{\"preview\":false,\"init_offset\":0,\"messages\":[],\"fields\":[{\"name\":\"host\"}],\"results\":[{\"host\":\"server3\"}]}";
-    String emptyJson =
-        "{\"preview\":false,\"init_offset\":0,\"messages\":[],\"fields\":[{\"name\":\"host\"}],\"results\":[]}";
-
-    when(mockJob.getResults(any(JobResultsArgs.class)))
-        .thenReturn(new ByteArrayInputStream(batch1Json.getBytes()))
-        .thenReturn(new ByteArrayInputStream(batch2Json.getBytes()))
-        .thenReturn(new ByteArrayInputStream(emptyJson.getBytes()));
-
-    var fetcher = new SplunkSourceFetcher(config, mockService);
-
-    assertFalse(fetcher.isExhausted());
-
-    List<Map<String, String>> batch1 = fetcher.fetch();
-    assertEquals(2, batch1.size());
-    assertFalse(fetcher.isExhausted());
-
-    List<Map<String, String>> batch2 = fetcher.fetch();
-    assertEquals(1, batch2.size());
-    assertTrue(fetcher.isExhausted());
-
-    List<Map<String, String>> batch3 = fetcher.fetch();
-    assertTrue(batch3.isEmpty());
-
-    verify(mockJobCollection, times(1)).create(eq("search index=main"), any(JobArgs.class));
+      assertEquals(
+          List.of(
+              Map.of(
+                  "host",
+                  "web-1",
+                  "tags",
+                  "error,auth",
+                  "bytes",
+                  "1024",
+                  "ok",
+                  "true",
+                  "_raw",
+                  "GET /login 401",
+                  "_time",
+                  "2026-12-01T10:00:00.000+00:00"),
+              Map.of("host", "web-2", "_raw", "line two")),
+          records);
+    }
   }
 
   @Test
-  void testExhaustedWithZeroResults() throws Exception {
-    var config =
-        SplunkSourceDto.Config.builder()
-            .splunkUrl("https://splunk.example.com:8089")
-            .searchQuery("search index=main | head 0")
-            .credentialId("splunk-cred")
-            .build();
+  void cancelsTheJobWhenItIsNotDoneInTime() throws Exception {
+    try (SplunkStub stub = new SplunkStub(List.of(), Integer.MAX_VALUE)) {
+      SplunkSourceDto.Config config = config(stub);
+      config.setJobInitTimeoutMs(1500L);
+      SplunkSourceFetcher fetcher = fetcher(stub, config);
 
-    Service mockService = mock(Service.class);
-    JobCollection mockJobCollection = mock(JobCollection.class);
-    Job mockJob = mock(Job.class);
+      RuntimeException failure = assertThrows(RuntimeException.class, fetcher::fetch);
+      fetcher.close();
 
-    when(mockService.getJobs()).thenReturn(mockJobCollection);
-    when(mockJobCollection.create(eq("search index=main | head 0"), any(JobArgs.class)))
-        .thenReturn(mockJob);
-    when(mockJob.getSid()).thenReturn("search-job-123");
-    when(mockJob.isDone()).thenReturn(true);
-    when(mockJob.getResultCount()).thenReturn(0);
-
-    String emptyJson =
-        "{\"preview\":false,\"init_offset\":0,\"messages\":[],\"fields\":[],\"results\":[]}";
-    when(mockJob.getResults(any(JobResultsArgs.class)))
-        .thenReturn(new ByteArrayInputStream(emptyJson.getBytes()));
-
-    var fetcher = new SplunkSourceFetcher(config, mockService);
-
-    assertFalse(fetcher.isExhausted());
-
-    List<Map<String, String>> results = fetcher.fetch();
-    assertTrue(results.isEmpty());
-    assertTrue(fetcher.isExhausted());
+      assertAll(
+          () ->
+              assertEquals(
+                  "Splunk job timed out after 1500 ms (job ID: " + SplunkStub.SID + ")",
+                  failure.getCause().getMessage()),
+          () -> assertTrue(stub.requests().contains(cancel())));
+    }
   }
 
   @Test
-  void testSplunkSourceFetcherCommitStrategy() {
-    var config =
-        SplunkSourceDto.Config.builder()
-            .splunkUrl("https://splunk.example.com:8089")
-            .searchQuery("search index=main")
-            .credentialId("splunk-cred")
-            .build();
+  void closeReleasesTheClientWhenTheCancelFails() throws Throwable {
+    try (SplunkStub stub = new SplunkStub(List.of(), 0)) {
+      stub.answerCancelWith(500);
+      Set<Thread> threadsBefore = Thread.getAllStackTraces().keySet();
+      SplunkSourceFetcher fetcher = fetcher(stub, config(stub));
+      fetcher.fetch();
 
-    Service mockService = mock(Service.class);
-    var fetcher = new SplunkSourceFetcher(config, mockService);
+      List<String> logs = logsOf(fetcher::close);
 
-    assertEquals(NoCommitStrategy.INSTANCE, fetcher.commitStrategy());
+      assertAll(
+          () -> assertTrue(stub.requests().contains(cancel())),
+          () -> assertEquals(Set.of(), newLiveThreads(threadsBefore)),
+          () -> assertNoMarker(logs));
+    }
   }
 
   @Test
-  void testCloseWithoutFetch() throws Exception {
-    var config =
-        SplunkSourceDto.Config.builder()
-            .splunkUrl("https://splunk.example.com:8089")
-            .searchQuery("search index=main")
-            .credentialId("splunk-cred")
-            .build();
+  void closeWithoutAJobOnlyReleasesTheClient() throws Exception {
+    try (SplunkStub stub = new SplunkStub(List.of(), 0)) {
+      Set<Thread> threadsBefore = Thread.getAllStackTraces().keySet();
+      SplunkSourceFetcher fetcher = fetcher(stub, config(stub));
 
-    Service mockService = mock(Service.class);
-    var fetcher = new SplunkSourceFetcher(config, mockService);
+      fetcher.close();
 
-    fetcher.close();
-
-    verify(mockService, times(1)).logout();
+      assertAll(
+          () ->
+              assertEquals(
+                  List.of("/services/auth/login"),
+                  stub.requests().stream().map(Request::path).toList()),
+          () -> assertEquals(Set.of(), newLiveThreads(threadsBefore)));
+    }
   }
 
   @Test
-  void testCloseAfterFetch() throws Exception {
-    var config =
-        SplunkSourceDto.Config.builder()
-            .splunkUrl("https://splunk.example.com:8089")
-            .searchQuery("search index=main")
-            .credentialId("splunk-cred")
-            .build();
+  void refusedLoginFailsWithAFixedSentenceAndNoBody() throws Throwable {
+    try (SplunkStub stub = new SplunkStub(List.of(), 0)) {
+      stub.answerLoginWith(401);
+      Set<Thread> threadsBefore = Thread.getAllStackTraces().keySet();
+      List<Exception> failures = new ArrayList<>();
 
-    Service mockService = mock(Service.class);
-    JobCollection mockJobCollection = mock(JobCollection.class);
-    Job mockJob = mock(Job.class);
+      List<String> logs =
+          logsOf(() -> failures.add(assertThrows(Exception.class, () -> connect(stub))));
 
-    when(mockService.getJobs()).thenReturn(mockJobCollection);
-    when(mockJobCollection.create(eq("search index=main"), any(JobArgs.class))).thenReturn(mockJob);
-    when(mockJob.getSid()).thenReturn("search-job-123");
-    when(mockJob.isDone()).thenReturn(true);
-    when(mockJob.getResultCount()).thenReturn(0);
-
-    String emptyJson =
-        "{\"preview\":false,\"init_offset\":0,\"messages\":[],\"fields\":[],\"results\":[]}";
-    when(mockJob.getResults(any(JobResultsArgs.class)))
-        .thenReturn(new ByteArrayInputStream(emptyJson.getBytes()));
-
-    var fetcher = new SplunkSourceFetcher(config, mockService);
-    fetcher.fetch();
-    fetcher.close();
-
-    verify(mockJob, times(1)).cancel();
-    verify(mockService, times(1)).logout();
+      assertAll(
+          () ->
+              assertEquals(
+                  "Splunk refused the username or password (HTTP 401).",
+                  failures.getFirst().getMessage()),
+          () -> assertNoMarker(List.of(ExceptionUtils.getStackTrace(failures.getFirst()))),
+          () -> assertNoMarker(logs),
+          () -> assertEquals(Set.of(), newLiveThreads(threadsBefore)));
+    }
   }
 
   @Test
-  void testJobInitializationTimeout() {
-    var config =
-        SplunkSourceDto.Config.builder()
-            .splunkUrl("https://splunk.example.com:8089")
-            .searchQuery("search index=main | head 5")
-            .credentialId("splunk-cred")
-            .batchSize(100)
-            .jobInitTimeoutMs(1500L)
-            .build();
+  void redirectIsNotFollowed() throws Exception {
+    try (SplunkStub stub = new SplunkStub(List.of(), 0)) {
+      stub.answerLoginWith(302);
 
-    Service mockService = mock(Service.class);
-    JobCollection mockJobCollection = mock(JobCollection.class);
-    Job mockJob = mock(Job.class);
+      Exception failure = assertThrows(Exception.class, () -> connect(stub));
 
-    when(mockService.getJobs()).thenReturn(mockJobCollection);
-    when(mockJobCollection.create(eq("search index=main | head 5"), any(JobArgs.class)))
-        .thenReturn(mockJob);
-    when(mockJob.getSid()).thenReturn("search-job-timeout-test");
-    when(mockJob.isDone()).thenReturn(false);
-
-    var fetcher = new SplunkSourceFetcher(config, mockService);
-
-    var exception = assertThrows(RuntimeException.class, fetcher::fetch);
-    assertInstanceOf(SplunkSourceFetcherError.class, exception.getCause());
-    assertTrue(exception.getCause().getMessage().contains("timed out"));
-    assertTrue(exception.getCause().getMessage().contains("search-job-timeout-test"));
-
-    verify(mockJob).cancel();
+      assertAll(
+          () ->
+              assertEquals(
+                  "Splunk answered the login with a redirect (HTTP 302), which is not followed.",
+                  failure.getMessage()),
+          () -> assertEquals(1, stub.requests().size()));
+    }
   }
 
   @Test
-  void testNoTimeoutWhenZero() throws Exception {
-    var config =
-        SplunkSourceDto.Config.builder()
-            .splunkUrl("https://splunk.example.com:8089")
-            .searchQuery("search index=main | head 5")
-            .credentialId("splunk-cred")
-            .batchSize(100)
-            .jobInitTimeoutMs(0L)
-            .build();
+  void otherFailureNamesTheStepAndTheStatusOnly() throws Exception {
+    try (SplunkStub stub = new SplunkStub(List.of(), 0)) {
+      stub.answerLoginWith(503);
 
-    Service mockService = mock(Service.class);
-    JobCollection mockJobCollection = mock(JobCollection.class);
-    Job mockJob = mock(Job.class);
+      Exception failure = assertThrows(Exception.class, () -> connect(stub));
 
-    when(mockService.getJobs()).thenReturn(mockJobCollection);
-    when(mockJobCollection.create(eq("search index=main | head 5"), any(JobArgs.class)))
-        .thenReturn(mockJob);
-    when(mockJob.getSid()).thenReturn("search-job-123");
-    when(mockJob.isDone()).thenReturn(false, false, true);
-    when(mockJob.getResultCount()).thenReturn(1);
-
-    String jsonResults =
-        "{\"preview\":false,\"init_offset\":0,\"messages\":[],\"fields\":[{\"name\":\"host\"}],\"results\":[{\"host\":\"server1\"}]}";
-    when(mockJob.getResults(any(JobResultsArgs.class)))
-        .thenReturn(new ByteArrayInputStream(jsonResults.getBytes()));
-
-    var fetcher = new SplunkSourceFetcher(config, mockService);
-    var results = fetcher.fetch();
-
-    assertNotNull(results);
-    assertEquals(1, results.size());
-    verify(mockJob, times(3)).isDone();
+      assertEquals("Splunk answered the login with HTTP 503.", failure.getMessage());
+    }
   }
 
   @Test
-  void testTimeRangeConfiguration() throws Exception {
-    var config =
-        SplunkSourceDto.Config.builder()
-            .splunkUrl("https://splunk.example.com:8089")
-            .searchQuery("search index=main")
-            .credentialId("splunk-cred")
-            .earliestTime("-24h")
-            .latestTime("now")
-            .build();
+  void baseKeepsTheSchemeHostAndPortOfTheUrl() {
+    assertEquals(
+        List.of(
+            URI.create("https://splunk.example.com:8089"),
+            URI.create("https://splunk.example.com"),
+            URI.create("http://splunk.example.com:8000")),
+        List.of(
+            SplunkSearchClient.base("https://splunk.example.com:8089"),
+            SplunkSearchClient.base("https://splunk.example.com"),
+            SplunkSearchClient.base("http://splunk.example.com:8000/en-US/app")));
+  }
 
-    Service mockService = mock(Service.class);
-    JobCollection mockJobCollection = mock(JobCollection.class);
-    Job mockJob = mock(Job.class);
+  @Test
+  void commitStrategyIsNoCommit() throws Exception {
+    try (SplunkStub stub = new SplunkStub(List.of(), 0)) {
+      SplunkSourceFetcher fetcher = fetcher(stub, config(stub));
 
-    when(mockService.getJobs()).thenReturn(mockJobCollection);
-    when(mockJobCollection.create(eq("search index=main"), any(JobArgs.class))).thenReturn(mockJob);
-    when(mockJob.getSid()).thenReturn("search-job-123");
-    when(mockJob.isDone()).thenReturn(true);
-    when(mockJob.getResultCount()).thenReturn(1);
+      assertEquals(NoCommitStrategy.INSTANCE, fetcher.commitStrategy());
+      fetcher.close();
+    }
+  }
 
-    String jsonResults =
-        "{\"preview\":false,\"init_offset\":0,\"messages\":[],\"fields\":[{\"name\":\"host\"}],\"results\":[{\"host\":\"server1\"}]}";
-    when(mockJob.getResults(any(JobResultsArgs.class)))
-        .thenReturn(new ByteArrayInputStream(jsonResults.getBytes()));
+  private static SplunkSourceDto.Config config(SplunkStub stub) {
+    return SplunkSourceDto.Config.builder()
+        .splunkUrl(stub.url())
+        .searchQuery("search index=main")
+        .credentialId("splunk-cred")
+        .build();
+  }
 
-    var fetcher = new SplunkSourceFetcher(config, mockService);
-    fetcher.fetch();
+  private static SplunkSourceFetcher fetcher(SplunkStub stub, SplunkSourceDto.Config config)
+      throws Exception {
+    return new SplunkSourceFetcher(config, connect(stub));
+  }
 
-    ArgumentCaptor<JobArgs> jobArgsCaptor = ArgumentCaptor.forClass(JobArgs.class);
-    verify(mockJobCollection).create(eq("search index=main"), jobArgsCaptor.capture());
+  private static SplunkSearchClient connect(SplunkStub stub) throws Exception {
+    return SplunkSearchClient.connect(stub.url(), false, CREDENTIAL);
+  }
 
-    JobArgs capturedArgs = jobArgsCaptor.getValue();
-    assertEquals("-24h", capturedArgs.get("earliest_time"));
-    assertEquals("now", capturedArgs.get("latest_time"));
+  private static Request cancel() {
+    return new Request(
+        "POST",
+        "/services/search/jobs/" + SplunkStub.SID + "/control",
+        parameters("action", "cancel", "output_mode", "json"));
+  }
+
+  private static Map<String, String> parameters(String... keysAndValues) {
+    Map<String, String> parameters = new LinkedHashMap<>();
+    for (int i = 0; i < keysAndValues.length; i += 2) {
+      parameters.put(keysAndValues[i], keysAndValues[i + 1]);
+    }
+    return parameters;
+  }
+
+  /** The HTTP client threads started since {@code before} that are still alive after a grace. */
+  private static Set<Thread> newLiveThreads(Set<Thread> before) throws InterruptedException {
+    Set<Thread> threads = new HashSet<>(Thread.getAllStackTraces().keySet());
+    threads.removeAll(before);
+    threads.removeIf(thread -> !thread.getName().startsWith("HttpClient"));
+    for (Thread thread : threads) {
+      thread.join(Duration.ofSeconds(5));
+    }
+    threads.removeIf(thread -> !thread.isAlive());
+    return threads;
+  }
+
+  private static void assertNoMarker(List<String> texts) {
+    assertEquals(
+        List.of(), texts.stream().filter(text -> text.contains(SplunkStub.BODY_MARKER)).toList());
+  }
+
+  private static List<String> logsOf(Executable action) throws Throwable {
+    LoggerContext loggerContext = (LoggerContext) LogManager.getContext(false);
+    LoggerConfig root = loggerContext.getConfiguration().getRootLogger();
+    Level level = root.getLevel();
+    List<String> output = new CopyOnWriteArrayList<>();
+    AbstractAppender appender =
+        new AbstractAppender("splunk-log-capture", null, null, false, Property.EMPTY_ARRAY) {
+          @Override
+          public void append(LogEvent event) {
+            output.add(
+                event.getMessage().getFormattedMessage()
+                    + (event.getThrown() == null
+                        ? ""
+                        : "\n" + ExceptionUtils.getStackTrace(event.getThrown())));
+          }
+        };
+    appender.start();
+    root.addAppender(appender, Level.ALL, null);
+    root.setLevel(Level.ALL);
+    loggerContext.updateLoggers();
+    try {
+      action.execute();
+    } finally {
+      root.removeAppender(appender.getName());
+      root.setLevel(level);
+      loggerContext.updateLoggers();
+      appender.stop();
+    }
+    return output;
   }
 }
