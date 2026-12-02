@@ -307,7 +307,7 @@ final class SplunkStub implements AutoCloseable {
     KeyManagerFactory keyManagers =
         KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
     keyManagers.init(keyStore, password);
-    SSLContext context = SSLContext.getInstance("TLS");
+    SSLContext context = SSLContext.getInstance("TLSv1.3");
     context.init(keyManagers.getKeyManagers(), null, null);
     return context;
   }
