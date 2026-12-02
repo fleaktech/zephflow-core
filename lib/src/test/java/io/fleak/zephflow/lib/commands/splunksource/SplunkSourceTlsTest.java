@@ -164,7 +164,7 @@ class SplunkSourceTlsTest {
     TrustManagerFactory trust =
         TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
     trust.init(trusted);
-    SSLContext client = SSLContext.getInstance("TLS");
+    SSLContext client = SSLContext.getInstance("TLSv1.3");
     client.init(null, trust.getTrustManagers(), null);
     UsernamePasswordCredential credential =
         new UsernamePasswordCredential(SplunkStub.USERNAME, SplunkStub.PASSWORD);

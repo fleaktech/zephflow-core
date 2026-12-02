@@ -423,7 +423,7 @@ final class SplunkSearchClient implements AutoCloseable {
    */
   private static SSLSocketFactory socketFactory(boolean validateCertificates) {
     try {
-      SSLContext context = SSLContext.getInstance("TLS");
+      SSLContext context = SSLContext.getInstance("TLSv1.3");
       if (validateCertificates) {
         context.init(null, null, null);
         return context.getSocketFactory();
