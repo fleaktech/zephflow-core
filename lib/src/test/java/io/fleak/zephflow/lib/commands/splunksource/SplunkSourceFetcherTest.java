@@ -23,8 +23,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.fleak.zephflow.lib.commands.source.NoCommitStrategy;
 import io.fleak.zephflow.lib.commands.splunksource.SplunkStub.Request;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
+import io.fleak.zephflow.lib.utils.TrustAllManager;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -32,6 +38,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Stream;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -556,5 +566,254 @@ class SplunkSourceFetcherTest {
       appender.stop();
     }
     return output;
+  }
+
+  @Test
+  void nestedValuesAreReadAsTheirJsonTextWithinOneRecord() throws Exception {
+    try (SplunkStub stub =
+        new SplunkStub(
+            List.of(
+                "{\"host\":\"a\",\"tags\":[\"x\",{\"k\":\"v\"}]}",
+                "{\"outer\":{\"x\":\"1\"},\"after\":\"kept\"}"),
+            0)) {
+      SplunkSourceFetcher fetcher = fetcher(stub, config(stub));
+
+      List<Map<String, String>> records =
+          assertTimeoutPreemptively(Duration.ofSeconds(5), fetcher::fetch);
+      fetcher.close();
+
+      assertEquals(
+          List.of(
+              Map.of("host", "a", "tags", "x,{\"k\":\"v\"}"),
+              Map.of("outer", "{\"x\":\"1\"}", "after", "kept")),
+          records);
+    }
+  }
+
+  @Test
+  void aSessionKeyThatCannotBeSentFailsWithoutIt() throws Exception {
+    try (SplunkStub stub = new SplunkStub(List.of(), 0)) {
+      stub.answerLoginWithBody("{\"sessionKey\":\"secret-key\\r\\nInjected: yes\"}");
+
+      Exception failure = assertThrows(Exception.class, () -> connect(stub));
+
+      assertEquals(
+          List.of("Splunk answered the login with a session key that cannot be sent.", false),
+          List.of(
+              failure.getMessage(), ExceptionUtils.getStackTrace(failure).contains("secret-key")));
+    }
+  }
+
+  @Test
+  void theSearchApiIsChosenSafelyFromWhatTheServerInfoSays() {
+    assertEquals(
+        List.of(false, false, true, true, false, true, true, false),
+        Stream.of(
+                Arrays.asList(null, "enterprise"),
+                Arrays.asList("9.0.2208", null),
+                Arrays.asList(" 9.0.10 ", "enterprise"),
+                Arrays.asList("v9.0.10", "enterprise"),
+                Arrays.asList("2\nbuild", "enterprise"),
+                Arrays.asList("9.0.2-build", "enterprise"),
+                Arrays.asList("9.0.2209", "cloud"),
+                Arrays.asList("9.0.2208", "cloud"))
+            .map(info -> SplunkSearchClient.searchApiIsV2(info.get(0), info.get(1)))
+            .toList());
+  }
+
+  @Test
+  void aDoneJobWithoutAResultCountIsReadUntilAShortPage() throws Exception {
+    try (SplunkStub stub =
+        new SplunkStub(List.of("{\"host\":\"web-1\"}", "{\"host\":\"web-2\"}"), 0)) {
+      stub.answerDoneStatusWith("\"isDone\":\"1\",\"isFailed\":\"0\",\"dispatchState\":\"DONE\"");
+      SplunkSourceDto.Config config = config(stub);
+      config.setBatchSize(5);
+      SplunkSourceFetcher fetcher = fetcher(stub, config);
+
+      List<Map<String, String>> records =
+          assertTimeoutPreemptively(Duration.ofSeconds(5), fetcher::fetch);
+      boolean exhausted = fetcher.isExhausted();
+      fetcher.close();
+
+      assertEquals(
+          List.of(List.of(Map.of("host", "web-1"), Map.of("host", "web-2")), true),
+          List.of(records, exhausted));
+    }
+  }
+
+  @Test
+  void anInterruptWhilePollingEndsTheFetch() throws Exception {
+    try (SplunkStub stub = new SplunkStub(List.of(), Integer.MAX_VALUE)) {
+      SplunkSourceDto.Config config = config(stub);
+      config.setJobInitTimeoutMs(0L);
+      SplunkSourceFetcher fetcher = fetcher(stub, config);
+      List<Object> outcome = new CopyOnWriteArrayList<>();
+      Thread fetching =
+          Thread.ofVirtual()
+              .start(
+                  () -> {
+                    try {
+                      fetcher.fetch();
+                      outcome.add("returned");
+                    } catch (RuntimeException failed) {
+                      outcome.add("failed");
+                    }
+                    outcome.add(Thread.currentThread().isInterrupted());
+                  });
+      Thread.sleep(1_500);
+      fetching.interrupt();
+      fetching.join(5_000);
+      fetcher.close();
+
+      assertEquals(List.of("failed", true), outcome);
+    }
+  }
+
+  @Test
+  void aConnectionIsDisconnectedAlsoWhenItsCallFails() throws Exception {
+    try (SplunkStub stub = new SplunkStub(List.of(), 0)) {
+      List<String> disconnected = new CopyOnWriteArrayList<>();
+      SplunkSearchClient.ConnectionOpener failing =
+          url -> new FailingConnection((HttpURLConnection) url.openConnection(), disconnected);
+      SplunkSearchClient client =
+          SplunkSearchClient.connect(
+              stub.url(),
+              CREDENTIAL,
+              trustingEverySocketFactory(),
+              (host, session) -> true,
+              Duration.ofSeconds(10),
+              failing);
+      FailingConnection.failOutputFor("/services/search");
+      FailingConnection.failResponseCodeFor("/control");
+
+      assertThrows(IOException.class, () -> client.createJob("search index=main", null, null));
+      assertThrows(IOException.class, () -> client.cancel(SplunkStub.SID));
+      FailingConnection.reset();
+
+      assertEquals(
+          List.of(true, true),
+          List.of(
+              disconnected.stream().anyMatch(path -> path.endsWith("/jobs")),
+              disconnected.stream().anyMatch(path -> path.endsWith("/control"))));
+    }
+  }
+
+  private static SSLSocketFactory trustingEverySocketFactory() throws Exception {
+    SSLContext context = SSLContext.getInstance("TLSv1.3");
+    context.init(null, new TrustManager[] {new TrustAllManager()}, null);
+    return context.getSocketFactory();
+  }
+
+  /** A connection that fails where it is told to, and remembers that it was disconnected. */
+  private static final class FailingConnection extends HttpURLConnection {
+    private static volatile String failOutputFor = "\u0000";
+    private static volatile String failResponseCodeFor = "\u0000";
+    private final HttpURLConnection delegate;
+    private final List<String> disconnected;
+
+    FailingConnection(HttpURLConnection delegate, List<String> disconnected) {
+      super(delegate.getURL());
+      this.delegate = delegate;
+      this.disconnected = disconnected;
+      if (delegate instanceof HttpsURLConnection https) {
+        https.setHostnameVerifier((host, session) -> true);
+        try {
+          https.setSSLSocketFactory(trustingEverySocketFactory());
+        } catch (Exception e) {
+          throw new IllegalStateException(e);
+        }
+      }
+    }
+
+    static void failOutputFor(String path) {
+      failOutputFor = path;
+    }
+
+    static void failResponseCodeFor(String path) {
+      failResponseCodeFor = path;
+    }
+
+    static void reset() {
+      failOutputFor = "\u0000";
+      failResponseCodeFor = "\u0000";
+    }
+
+    @Override
+    public void setRequestMethod(String method) throws java.net.ProtocolException {
+      delegate.setRequestMethod(method);
+    }
+
+    @Override
+    public void setRequestProperty(String key, String value) {
+      delegate.setRequestProperty(key, value);
+    }
+
+    @Override
+    public void setDoOutput(boolean doOutput) {
+      delegate.setDoOutput(doOutput);
+    }
+
+    @Override
+    public void setFixedLengthStreamingMode(int length) {
+      delegate.setFixedLengthStreamingMode(length);
+    }
+
+    @Override
+    public void setInstanceFollowRedirects(boolean follow) {
+      delegate.setInstanceFollowRedirects(follow);
+    }
+
+    @Override
+    public void setUseCaches(boolean useCaches) {
+      delegate.setUseCaches(useCaches);
+    }
+
+    @Override
+    public void setConnectTimeout(int timeout) {
+      delegate.setConnectTimeout(timeout);
+    }
+
+    @Override
+    public void setReadTimeout(int timeout) {
+      delegate.setReadTimeout(timeout);
+    }
+
+    @Override
+    public OutputStream getOutputStream() throws IOException {
+      if (getURL().getPath().endsWith(failOutputFor)
+          || getURL().getPath().contains(failOutputFor + "/")) {
+        throw new IOException("the request could not be written");
+      }
+      return delegate.getOutputStream();
+    }
+
+    @Override
+    public int getResponseCode() throws IOException {
+      if (getURL().getPath().endsWith(failResponseCodeFor)) {
+        throw new IOException("the answer could not be read");
+      }
+      return delegate.getResponseCode();
+    }
+
+    @Override
+    public InputStream getInputStream() throws IOException {
+      return delegate.getInputStream();
+    }
+
+    @Override
+    public void connect() throws IOException {
+      delegate.connect();
+    }
+
+    @Override
+    public boolean usingProxy() {
+      return false;
+    }
+
+    @Override
+    public void disconnect() {
+      disconnected.add(getURL().getPath());
+      delegate.disconnect();
+    }
   }
 }
