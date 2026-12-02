@@ -41,7 +41,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
-import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
@@ -82,7 +81,7 @@ final class SplunkSearchClient implements AutoCloseable {
 
   private final String base;
   private final SSLSocketFactory socketFactory;
-  private final HostnameVerifier hostnameVerifier;
+  private final boolean validateCertificates;
   private final Duration readTimeout;
   private final ConnectionOpener opener;
   private String sessionKey;
@@ -91,12 +90,12 @@ final class SplunkSearchClient implements AutoCloseable {
   private SplunkSearchClient(
       String base,
       SSLSocketFactory socketFactory,
-      HostnameVerifier hostnameVerifier,
+      boolean validateCertificates,
       Duration readTimeout,
       ConnectionOpener opener) {
     this.base = base;
     this.socketFactory = socketFactory;
-    this.hostnameVerifier = hostnameVerifier;
+    this.validateCertificates = validateCertificates;
     this.readTimeout = readTimeout;
     this.opener = opener;
   }
@@ -123,26 +122,26 @@ final class SplunkSearchClient implements AutoCloseable {
         splunkUrl,
         credential,
         socketFactory(validateCertificates),
-        validateCertificates ? (host, session) -> false : (host, session) -> true,
+        validateCertificates,
         readTimeout);
   }
 
   /**
-   * @param hostnameVerifier decides a host name the certificate does not name; the connection
-   *     checks the names the certificate does name first
+   * @param socketFactory the TLS sockets of every connection
+   * @param validateCertificates whether a host name the certificate does not name is refused
    */
   static SplunkSearchClient connect(
       String splunkUrl,
       UsernamePasswordCredential credential,
       SSLSocketFactory socketFactory,
-      HostnameVerifier hostnameVerifier,
+      boolean validateCertificates,
       Duration readTimeout)
       throws IOException {
     return connect(
         splunkUrl,
         credential,
         socketFactory,
-        hostnameVerifier,
+        validateCertificates,
         readTimeout,
         url -> (HttpURLConnection) url.openConnection());
   }
@@ -151,13 +150,13 @@ final class SplunkSearchClient implements AutoCloseable {
       String splunkUrl,
       UsernamePasswordCredential credential,
       SSLSocketFactory socketFactory,
-      HostnameVerifier hostnameVerifier,
+      boolean validateCertificates,
       Duration readTimeout,
       ConnectionOpener opener)
       throws IOException {
     SplunkSearchClient client =
         new SplunkSearchClient(
-            base(splunkUrl), socketFactory, hostnameVerifier, readTimeout, opener);
+            base(splunkUrl), socketFactory, validateCertificates, readTimeout, opener);
     client.login(credential);
     client.v2SearchApi = client.hasV2SearchApi();
     return client;
@@ -371,7 +370,10 @@ final class SplunkSearchClient implements AutoCloseable {
     HttpURLConnection connection = opener.open(new URL(base + path + (get ? "?" + encoded : "")));
     if (connection instanceof HttpsURLConnection https) {
       https.setSSLSocketFactory(socketFactory);
-      https.setHostnameVerifier(hostnameVerifier);
+      // With checks off the context's trust manager checks neither the chain nor the host name.
+      if (validateCertificates) {
+        https.setHostnameVerifier((host, session) -> false);
+      }
     }
     connection.setInstanceFollowRedirects(false);
     connection.setUseCaches(false);

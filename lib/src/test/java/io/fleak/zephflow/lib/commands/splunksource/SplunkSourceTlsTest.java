@@ -174,11 +174,7 @@ class SplunkSourceTlsTest {
           new SplunkStub(List.of(), 0, authority.serverContextForDnsName(named))) {
         try {
           SplunkSearchClient.connect(
-                  stub.url(),
-                  credential,
-                  client.getSocketFactory(),
-                  (host, session) -> false,
-                  Duration.ofSeconds(10))
+                  stub.url(), credential, client.getSocketFactory(), true, Duration.ofSeconds(10))
               .close();
           outcomes.add("connected");
         } catch (IOException refused) {

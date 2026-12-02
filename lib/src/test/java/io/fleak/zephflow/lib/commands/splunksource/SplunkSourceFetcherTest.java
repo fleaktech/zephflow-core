@@ -20,14 +20,15 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.fleak.zephflow.lib.aws.TestCertificateAuthority;
 import io.fleak.zephflow.lib.commands.source.NoCommitStrategy;
 import io.fleak.zephflow.lib.commands.splunksource.SplunkStub.Request;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
-import io.fleak.zephflow.lib.utils.TrustAllManager;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.security.KeyStore;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -41,7 +42,7 @@ import java.util.stream.Stream;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
-import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -672,18 +673,18 @@ class SplunkSourceFetcherTest {
 
   @Test
   void aConnectionIsDisconnectedAlsoWhenItsCallFails() throws Exception {
-    try (SplunkStub stub = new SplunkStub(List.of(), 0)) {
+    TestCertificateAuthority authority = TestCertificateAuthority.create("splunk-test");
+    SSLSocketFactory trustingTheAuthority = trusting(authority);
+    try (SplunkStub stub =
+        new SplunkStub(List.of(), 0, authority.serverContextForDnsName("localhost"))) {
       List<String> disconnected = new CopyOnWriteArrayList<>();
       SplunkSearchClient.ConnectionOpener failing =
-          url -> new FailingConnection((HttpURLConnection) url.openConnection(), disconnected);
+          url ->
+              new FailingConnection(
+                  (HttpURLConnection) url.openConnection(), trustingTheAuthority, disconnected);
       SplunkSearchClient client =
           SplunkSearchClient.connect(
-              stub.url(),
-              CREDENTIAL,
-              trustingEverySocketFactory(),
-              (host, session) -> true,
-              Duration.ofSeconds(10),
-              failing);
+              stub.url(), CREDENTIAL, trustingTheAuthority, true, Duration.ofSeconds(10), failing);
       FailingConnection.failOutputFor("/services/search");
       FailingConnection.failResponseCodeFor("/control");
 
@@ -699,9 +700,15 @@ class SplunkSourceFetcherTest {
     }
   }
 
-  private static SSLSocketFactory trustingEverySocketFactory() throws Exception {
+  private static SSLSocketFactory trusting(TestCertificateAuthority authority) throws Exception {
+    KeyStore trusted = KeyStore.getInstance("PKCS12");
+    trusted.load(null, null);
+    trusted.setCertificateEntry("authority", authority.certificate());
+    TrustManagerFactory trust =
+        TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+    trust.init(trusted);
     SSLContext context = SSLContext.getInstance("TLSv1.3");
-    context.init(null, new TrustManager[] {new TrustAllManager()}, null);
+    context.init(null, trust.getTrustManagers(), null);
     return context.getSocketFactory();
   }
 
@@ -712,17 +719,13 @@ class SplunkSourceFetcherTest {
     private final HttpURLConnection delegate;
     private final List<String> disconnected;
 
-    FailingConnection(HttpURLConnection delegate, List<String> disconnected) {
+    FailingConnection(
+        HttpURLConnection delegate, SSLSocketFactory sockets, List<String> disconnected) {
       super(delegate.getURL());
       this.delegate = delegate;
       this.disconnected = disconnected;
       if (delegate instanceof HttpsURLConnection https) {
-        https.setHostnameVerifier((host, session) -> true);
-        try {
-          https.setSSLSocketFactory(trustingEverySocketFactory());
-        } catch (Exception e) {
-          throw new IllegalStateException(e);
-        }
+        https.setSSLSocketFactory(sockets);
       }
     }
 
