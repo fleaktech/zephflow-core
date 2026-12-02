@@ -252,8 +252,11 @@ final class SplunkSearchClient implements AutoCloseable {
   private static SSLContext sslContext(boolean validateCertificates) {
     try {
       SSLContext context = SSLContext.getInstance("TLS");
-      context.init(
-          null, validateCertificates ? null : new TrustManager[] {new TrustAllManager()}, null);
+      if (validateCertificates) {
+        context.init(null, null, null);
+        return context;
+      }
+      context.init(null, new TrustManager[] {new TrustAllManager()}, null);
       return context;
     } catch (GeneralSecurityException e) {
       throw new IllegalStateException("Failed to set up TLS for the Splunk source", e);
