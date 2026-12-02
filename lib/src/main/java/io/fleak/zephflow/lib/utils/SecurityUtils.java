@@ -68,7 +68,15 @@ public interface SecurityUtils {
   }
 
   private static boolean isPublicIpv6(byte[] bytes) {
-    if ((bytes[0] & 0xfe) == 0xfc) {
+    boolean uniqueLocal = (bytes[0] & 0xfe) == 0xfc;
+    boolean localUseNat64 =
+        bytes[0] == 0
+            && bytes[1] == 0x64
+            && (bytes[2] & 0xff) == 0xff
+            && (bytes[3] & 0xff) == 0x9b
+            && bytes[4] == 0
+            && bytes[5] == 1;
+    if (uniqueLocal || localUseNat64) {
       return false;
     }
     return !embedsIpv4(bytes) || isPublicIpv4(Arrays.copyOfRange(bytes, 12, 16));

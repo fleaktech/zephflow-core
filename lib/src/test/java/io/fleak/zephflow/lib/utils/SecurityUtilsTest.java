@@ -101,6 +101,8 @@ class SecurityUtilsTest {
         "fc00::1",
         "::a9fe:a9fe",
         "64:ff9b::a9fe:a9fe",
+        "64:ff9b:1::a9fe:a9fe",
+        "64:ff9b:1:ffff::1",
         "ff02::1",
       })
   void isPublicRefusesNonPublicAddress(String literal) throws Exception {
