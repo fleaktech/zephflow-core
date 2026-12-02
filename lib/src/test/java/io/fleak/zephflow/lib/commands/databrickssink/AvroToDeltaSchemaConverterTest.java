@@ -16,14 +16,130 @@ package io.fleak.zephflow.lib.commands.databrickssink;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.delta.kernel.types.*;
+import io.fleak.zephflow.api.ConfigurationIssue;
+import io.fleak.zephflow.api.ConfigurationPath;
+import io.fleak.zephflow.api.ConfigurationValidationException;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 class AvroToDeltaSchemaConverterTest {
+
+  @Test
+  void rejectsRecursiveRecordWithValidationError() {
+    String schema =
+        """
+        {"type":"record","name":"a","fields":[{"name":"n","type":["null","a"]}]}
+        """;
+
+    var failure =
+        assertThrows(
+            ConfigurationValidationException.class, () -> AvroToDeltaSchemaConverter.parse(schema));
+    assertRecursiveFailure(failure, ConfigurationPath.of("fields").index(0).field("type").index(1));
+  }
+
+  @ParameterizedTest
+  @MethodSource("recursiveFieldTypes")
+  void rejectsCyclesAtTheRevisitedRecord(String fieldType, ConfigurationPath expectedPath) {
+    String schema =
+        "{\"type\":\"record\",\"name\":\"a\",\"fields\":[{\"name\":\"n\",\"type\":"
+            + fieldType
+            + "}]}";
+    var failure =
+        assertThrows(
+            ConfigurationValidationException.class, () -> AvroToDeltaSchemaConverter.parse(schema));
+    assertRecursiveFailure(failure, expectedPath);
+  }
+
+  private static Stream<Arguments> recursiveFieldTypes() {
+    var type = ConfigurationPath.of("fields").index(0).field("type");
+    return Stream.of(
+        Arguments.of("\"a\"", type),
+        Arguments.of("[\"null\",\"a\"]", type.index(1)),
+        Arguments.of("[\"a\",\"null\"]", type.index(0)),
+        Arguments.of(
+            "{\"type\":\"record\",\"name\":\"b\",\"fields\":[{\"name\":\"parent\",\"type\":[\"null\",\"a\"]}]}",
+            type.field("fields").index(0).field("type").index(1)),
+        Arguments.of("{\"type\":\"array\",\"items\":\"a\"}", type.field("items")),
+        Arguments.of(
+            "{\"type\":\"map\",\"values\":[\"null\",\"a\"]}", type.field("values").index(1)),
+        Arguments.of(
+            "[\"null\",{\"type\":\"array\",\"items\":[\"null\",\"a\"]}]",
+            type.index(1).field("items").index(1)));
+  }
+
+  @Test
+  void rejectsRecursiveRecordFromMapAndSchema() {
+    Map<String, Object> schema =
+        Map.of(
+            "type", "record",
+            "name", "a",
+            "fields", List.of(Map.of("name", "n", "type", List.of("null", "a"))));
+    var path = ConfigurationPath.of("fields").index(0).field("type").index(1);
+    assertRecursiveFailure(
+        assertThrows(
+            ConfigurationValidationException.class, () -> AvroToDeltaSchemaConverter.parse(schema)),
+        path);
+    Schema parsed =
+        new Schema.Parser()
+            .parse(
+                "{\"type\":\"record\",\"name\":\"a\",\"fields\":[{\"name\":\"n\",\"type\":[\"null\",\"a\"]}]}");
+    assertRecursiveFailure(
+        assertThrows(
+            ConfigurationValidationException.class,
+            () -> AvroToDeltaSchemaConverter.convert(parsed)),
+        path);
+  }
+
+  @Test
+  void reusesRecordsAcrossBranchesAndSeparateConversions() {
+    Schema schema =
+        new Schema.Parser()
+            .parse(
+                """
+                {"type":"record","name":"parent","fields":[
+                  {"name":"first","type":{"type":"record","name":"child","fields":[{"name":"value","type":"string"}]}},
+                  {"name":"second","type":"child"},
+                  {"name":"array","type":{"type":"array","items":"child"}},
+                  {"name":"map","type":{"type":"map","values":"child"}},
+                  {"name":"optional","type":["null","child"]}
+                ]}
+                """);
+    var child = new StructType(List.of(new StructField("value", StringType.STRING, false)));
+    var expected =
+        new StructType(
+            List.of(
+                new StructField("first", child, false),
+                new StructField("second", child, false),
+                new StructField("array", new ArrayType(child, false), false),
+                new StructField("map", new MapType(StringType.STRING, child, false), false),
+                new StructField("optional", child, true)));
+    assertEquals(expected, AvroToDeltaSchemaConverter.convert(schema));
+    assertEquals(expected, AvroToDeltaSchemaConverter.convert(schema));
+    assertThrows(
+        ConfigurationValidationException.class,
+        () ->
+            AvroToDeltaSchemaConverter.parse(
+                "{\"type\":\"record\",\"name\":\"a\",\"fields\":[{\"name\":\"n\",\"type\":[\"null\",\"a\"]}]}"));
+    assertEquals(expected, AvroToDeltaSchemaConverter.convert(schema));
+  }
+
+  private static void assertRecursiveFailure(
+      ConfigurationValidationException failure, ConfigurationPath path) {
+    String message = "Recursive Avro schemas are not supported.";
+    assertEquals(message, failure.getMessage());
+    assertEquals(List.of(new ConfigurationIssue(path, message)), failure.issues());
+    assertInstanceOf(
+        AvroToDeltaSchemaConverter.RecursiveSchemaException.class, failure.originalFailure());
+    assertSame(failure.originalFailure(), failure.getCause());
+  }
 
   @Test
   void testPrimitiveTypes() {
