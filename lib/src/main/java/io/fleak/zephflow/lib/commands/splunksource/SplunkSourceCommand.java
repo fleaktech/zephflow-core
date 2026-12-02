@@ -43,8 +43,20 @@ public class SplunkSourceCommand extends SimpleSourceCommand<Map<String, String>
       String nodeId) {
     SplunkSourceDto.Config config = (SplunkSourceDto.Config) commandConfig;
 
-    Fetcher<Map<String, String>> fetcher =
-        new SplunkSourceFetcher(config, connect(config, jobContext));
+    SplunkSourceFetcher fetcher = new SplunkSourceFetcher(config, connect(config, jobContext));
+    try {
+      return executionContext(metricClientProvider, jobContext, nodeId, fetcher);
+    } catch (RuntimeException failure) {
+      fetcher.close();
+      throw failure;
+    }
+  }
+
+  private SourceExecutionContext<Map<String, String>> executionContext(
+      MetricClientProvider metricClientProvider,
+      JobContext jobContext,
+      String nodeId,
+      SplunkSourceFetcher fetcher) {
     RawDataEncoder<Map<String, String>> encoder = new MapRawDataEncoder();
     RawDataConverter<Map<String, String>> converter = new MapRawDataConverter();
 
@@ -86,9 +98,6 @@ public class SplunkSourceCommand extends SimpleSourceCommand<Map<String, String>
           lookupUsernamePasswordCredential(jobContext, config.getCredentialId());
       return SplunkSearchClient.connect(
           config.getSplunkUrl(), config.isValidateCertificates(), credential);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new RuntimeException("Connecting to Splunk was interrupted", e);
     } catch (Exception e) {
       throw new RuntimeException("Failed to connect to Splunk", e);
     }

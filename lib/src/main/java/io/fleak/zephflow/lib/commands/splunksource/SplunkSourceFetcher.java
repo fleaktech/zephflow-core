@@ -19,6 +19,7 @@ import io.fleak.zephflow.lib.commands.source.CommitStrategy;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.NoCommitStrategy;
 import io.fleak.zephflow.lib.commands.splunksource.SplunkSearchClient.JobStatus;
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
@@ -54,15 +55,12 @@ public class SplunkSourceFetcher implements Fetcher<Map<String, String>> {
       currentOffset += results.size();
       log.info("Fetched {} events from Splunk (offset now: {})", results.size(), currentOffset);
       return results;
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new RuntimeException("Splunk search job polling was interrupted", e);
     } catch (Exception e) {
       throw new RuntimeException("Failed to fetch data from Splunk", e);
     }
   }
 
-  private void initializeJob() throws Exception {
+  private void initializeJob() throws IOException {
     log.info("Creating Splunk search job for query: {}", config.getSearchQuery());
     sid =
         client.createJob(config.getSearchQuery(), config.getEarliestTime(), config.getLatestTime());
@@ -72,7 +70,11 @@ public class SplunkSourceFetcher implements Fetcher<Map<String, String>> {
     long startTime = System.currentTimeMillis();
 
     JobStatus status = client.jobStatus(sid);
-    while (!status.done()) {
+    while (!status.done() || status.failed()) {
+      if (status.failed()) {
+        throw new SplunkSourceFetcherError(
+            "The Splunk search job failed. Check the search query and the time range.");
+      }
       if (timeoutMs > 0 && System.currentTimeMillis() - startTime >= timeoutMs) {
         client.cancel(sid);
         throw new SplunkSourceFetcherError(
@@ -96,20 +98,25 @@ public class SplunkSourceFetcher implements Fetcher<Map<String, String>> {
     return NoCommitStrategy.INSTANCE;
   }
 
-  /** Cancels the job, then closes the client, also when the cancel fails. */
+  /**
+   * Cancels the job, then closes the client, also when the cancel fails. An interrupt of the thread
+   * is set aside for the cancel, so that the job is cancelled also when the source was interrupted,
+   * and set again after.
+   */
   @Override
   public void close() {
+    boolean interrupted = Thread.interrupted();
     try {
       if (sid != null) {
         client.cancel(sid);
       }
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      log.warn("Cancelling the Splunk search job was interrupted");
     } catch (Exception e) {
       log.warn("Cancelling the Splunk search job failed ({})", e.getClass().getSimpleName());
     } finally {
       client.close();
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
     }
   }
 }

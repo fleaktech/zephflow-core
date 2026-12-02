@@ -17,12 +17,12 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.fleak.zephflow.lib.commands.source.NoCommitStrategy;
 import io.fleak.zephflow.lib.commands.splunksource.SplunkStub.Request;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
-import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Stream;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -67,7 +68,7 @@ class SplunkSourceFetcherTest {
       batches.add(fetcher.fetch());
       fetcher.close();
 
-      String job = "/services/search/jobs/" + SplunkStub.SID;
+      String job = "/services/search/v2/jobs/" + SplunkStub.SID;
       assertAll(
           () ->
               assertEquals(
@@ -92,8 +93,10 @@ class SplunkSourceFetcherTest {
                               "output_mode",
                               "json")),
                       new Request(
+                          "GET", "/services/server/info", parameters("output_mode", "json")),
+                      new Request(
                           "POST",
-                          "/services/search/jobs",
+                          "/services/search/v2/jobs",
                           parameters(
                               "search",
                               "search index=main",
@@ -107,14 +110,30 @@ class SplunkSourceFetcherTest {
                       new Request("GET", job, parameters("output_mode", "json")),
                       new Request("GET", job, parameters("output_mode", "json")),
                       new Request(
-                          "GET",
+                          "POST",
                           job + "/results",
-                          parameters("offset", "0", "count", "2", "output_mode", "json")),
+                          parameters(
+                              "offset",
+                              "0",
+                              "count",
+                              "2",
+                              "output_mode",
+                              "json",
+                              "segmentation",
+                              "none")),
                       new Request(
-                          "GET",
+                          "POST",
                           job + "/results",
-                          parameters("offset", "2", "count", "2", "output_mode", "json")),
-                      cancel()),
+                          parameters(
+                              "offset",
+                              "2",
+                              "count",
+                              "2",
+                              "output_mode",
+                              "json",
+                              "segmentation",
+                              "none")),
+                      cancel(job)),
                   stub.requests()));
     }
   }
@@ -161,6 +180,7 @@ class SplunkSourceFetcherTest {
       SplunkSourceFetcher fetcher = fetcher(stub, config);
 
       RuntimeException failure = assertThrows(RuntimeException.class, fetcher::fetch);
+      boolean cancelledBeforeClose = stub.requests().contains(cancel());
       fetcher.close();
 
       assertAll(
@@ -168,7 +188,7 @@ class SplunkSourceFetcherTest {
               assertEquals(
                   "Splunk job timed out after 1500 ms (job ID: " + SplunkStub.SID + ")",
                   failure.getCause().getMessage()),
-          () -> assertTrue(stub.requests().contains(cancel())));
+          () -> assertTrue(cancelledBeforeClose));
     }
   }
 
@@ -200,7 +220,7 @@ class SplunkSourceFetcherTest {
       assertAll(
           () ->
               assertEquals(
-                  List.of("/services/auth/login"),
+                  List.of("/services/auth/login", "/services/server/info"),
                   stub.requests().stream().map(Request::path).toList()),
           () -> assertEquals(Set.of(), newLiveThreads(threadsBefore)));
     }
@@ -255,16 +275,195 @@ class SplunkSourceFetcherTest {
   }
 
   @Test
-  void baseKeepsTheSchemeHostAndPortOfTheUrl() {
+  void baseKeepsTheSchemeHostAndPortOfTheUrlAsTheValidatorReadsIt() {
     assertEquals(
         List.of(
-            URI.create("https://splunk.example.com:8089"),
-            URI.create("https://splunk.example.com"),
-            URI.create("http://splunk.example.com:8000")),
+            "https://splunk.example.com:8089",
+            "https://splunk.example.com",
+            "http://splunk.example.com:8000",
+            "https://splunk_local:8089"),
+        Stream.of(
+                "https://splunk.example.com:8089",
+                "https://splunk.example.com",
+                "http://splunk.example.com:8000/en-US/app",
+                "https://splunk_local:8089")
+            .map(url -> String.valueOf(SplunkSearchClient.base(url)))
+            .toList());
+  }
+
+  @Test
+  void aUrlWithoutAHostIsRefusedBeforeAnyConnection() {
+    Exception failure =
+        assertThrows(
+            Exception.class,
+            () -> SplunkSearchClient.connect("https:///services", false, CREDENTIAL));
+
+    assertEquals("The Splunk URL has no host.", failure.getMessage());
+  }
+
+  @Test
+  void theLegacySearchApiIsUsedBeforeTheVersionsThatHaveTheNewOne() throws Exception {
+    List<List<String>> paths = new ArrayList<>();
+    for (List<String> version :
         List.of(
-            SplunkSearchClient.base("https://splunk.example.com:8089"),
-            SplunkSearchClient.base("https://splunk.example.com"),
-            SplunkSearchClient.base("http://splunk.example.com:8000/en-US/app")));
+            List.of("9.0.1", "enterprise"),
+            List.of("9.0.2208", "cloud"),
+            List.of("9.0.2209", "cloud"),
+            List.of("9.0.2", "enterprise"))) {
+      try (SplunkStub stub =
+          new SplunkStub(List.of("{\"host\":\"web-1\"}"), 0)
+              .runningVersion(version.get(0), version.get(1))) {
+        SplunkSourceFetcher fetcher = fetcher(stub, config(stub));
+        List<Map<String, String>> records = fetcher.fetch();
+        fetcher.close();
+        paths.add(
+            List.of(
+                String.valueOf(records),
+                stub.requests().stream()
+                    .filter(request -> request.path().endsWith("/results"))
+                    .map(request -> request.method() + " " + request.path())
+                    .findFirst()
+                    .orElse("none")));
+      }
+    }
+
+    String legacy = "/services/search/jobs/" + SplunkStub.SID + "/results";
+    String v2 = "/services/search/v2/jobs/" + SplunkStub.SID + "/results";
+    assertEquals(
+        List.of(
+            List.of("[{host=web-1}]", "GET " + legacy),
+            List.of("[{host=web-1}]", "GET " + legacy),
+            List.of("[{host=web-1}]", "POST " + v2),
+            List.of("[{host=web-1}]", "POST " + v2)),
+        paths);
+  }
+
+  @Test
+  void aFailedJobFailsWithAFixedSentence() throws Exception {
+    try (SplunkStub stub = new SplunkStub(List.of(), 0)) {
+      stub.failTheJob();
+      SplunkSourceFetcher fetcher = fetcher(stub, config(stub));
+
+      RuntimeException failure =
+          assertTimeoutPreemptively(
+              Duration.ofSeconds(5), () -> assertThrows(RuntimeException.class, fetcher::fetch));
+      fetcher.close();
+
+      assertEquals(
+          "The Splunk search job failed. Check the search query and the time range.",
+          failure.getCause().getMessage());
+    }
+  }
+
+  @Test
+  void aStalledStatusOrCancelCannotHoldTheSourceBeyondTheReadTimeout() throws Exception {
+    try (SplunkStub stub = new SplunkStub(List.of(), 0)) {
+      stub.stallStatusFor(10_000);
+      stub.stallCancelFor(10_000);
+      SplunkSourceDto.Config config = config(stub);
+      config.setJobInitTimeoutMs(1_000L);
+      SplunkSourceFetcher fetcher =
+          new SplunkSourceFetcher(
+              config,
+              SplunkSearchClient.connect(stub.url(), false, CREDENTIAL, Duration.ofMillis(500)));
+
+      assertTimeoutPreemptively(
+          Duration.ofSeconds(5),
+          () -> {
+            assertThrows(RuntimeException.class, fetcher::fetch);
+            fetcher.close();
+          });
+    }
+  }
+
+  @Test
+  void aMalformedAnswerFailsWithoutItsText() throws Exception {
+    try (SplunkStub stub = new SplunkStub(List.of(), 0)) {
+      stub.answerLoginWithBody("<html>" + SplunkStub.BODY_MARKER + " proxy says no</html>");
+
+      Exception failure = assertThrows(Exception.class, () -> connect(stub));
+
+      assertAll(
+          () ->
+              assertEquals(
+                  "Splunk answered the login with something other than JSON.",
+                  failure.getMessage()),
+          () -> assertNoMarker(List.of(ExceptionUtils.getStackTrace(failure))));
+    }
+  }
+
+  @Test
+  void closeCancelsTheJobAlsoWhenTheThreadIsInterrupted() throws Exception {
+    try (SplunkStub stub = new SplunkStub(List.of(), Integer.MAX_VALUE)) {
+      SplunkSourceDto.Config config = config(stub);
+      config.setJobInitTimeoutMs(500L);
+      SplunkSourceFetcher fetcher = fetcher(stub, config);
+      assertThrows(RuntimeException.class, fetcher::fetch);
+      int cancelsBefore = (int) stub.requests().stream().filter(cancel()::equals).count();
+
+      Thread.currentThread().interrupt();
+      fetcher.close();
+      boolean stillInterrupted = Thread.interrupted();
+
+      assertEquals(
+          List.of(cancelsBefore + 1, true),
+          List.of(
+              (int) stub.requests().stream().filter(cancel()::equals).count(), stillInterrupted));
+    }
+  }
+
+  @Test
+  void credentialsWithSpecialCharactersAreSentAsTheyAre() throws Exception {
+    String username = "usér name&x=1+2%";
+    String password = "pässword &=+%/?#";
+    try (SplunkStub stub =
+        new SplunkStub(List.of("{\"host\":\"web-1\"}"), 0)
+            .acceptingCredential(username, password)) {
+      SplunkSourceFetcher fetcher =
+          new SplunkSourceFetcher(
+              config(stub),
+              SplunkSearchClient.connect(
+                  stub.url(), false, new UsernamePasswordCredential(username, password)));
+
+      List<Map<String, String>> records = fetcher.fetch();
+      fetcher.close();
+
+      assertEquals(List.of(Map.of("host", "web-1")), records);
+    }
+  }
+
+  @Test
+  void resultValuesThatAreNotStringsAreReadAsText() throws Exception {
+    try (SplunkStub stub =
+        new SplunkStub(
+            List.of(
+                "{\"host\":\"web-1\",\"bytes\":1024,\"ratio\":2.5,\"ok\":true,\"gone\":null,\"tags\":[1,\"a\",null]}"),
+            0)) {
+      SplunkSourceFetcher fetcher = fetcher(stub, config(stub));
+
+      List<Map<String, String>> records =
+          assertTimeoutPreemptively(Duration.ofSeconds(5), fetcher::fetch);
+      fetcher.close();
+
+      assertEquals(
+          List.of(
+              Map.of(
+                  "host", "web-1", "bytes", "1024", "ratio", "2.5", "ok", "true", "tags", "1,a")),
+          records);
+    }
+  }
+
+  @Test
+  void aStatusWithoutContentIsAskedAgain() throws Exception {
+    try (SplunkStub stub = new SplunkStub(List.of("{\"host\":\"web-1\"}"), 0)) {
+      stub.answerTheFirstStatusWithoutContent();
+      SplunkSourceFetcher fetcher = fetcher(stub, config(stub));
+
+      List<Map<String, String>> records = fetcher.fetch();
+      fetcher.close();
+
+      assertEquals(List.of(Map.of("host", "web-1")), records);
+    }
   }
 
   @Test
@@ -295,10 +494,12 @@ class SplunkSourceFetcherTest {
   }
 
   private static Request cancel() {
+    return cancel("/services/search/v2/jobs/" + SplunkStub.SID);
+  }
+
+  private static Request cancel(String job) {
     return new Request(
-        "POST",
-        "/services/search/jobs/" + SplunkStub.SID + "/control",
-        parameters("action", "cancel", "output_mode", "json"));
+        "POST", job + "/control", parameters("action", "cancel", "output_mode", "json"));
   }
 
   private static Map<String, String> parameters(String... keysAndValues) {

@@ -27,15 +27,19 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 
 /**
- * The part of the Splunk management API the Splunk source uses, over HTTPS on 127.0.0.1 with a
- * self-signed certificate that names {@code splunk-hec.invalid}, not the host the source dials.
- * Every answer that is not a success carries {@link #BODY_MARKER}.
+ * The part of the Splunk management API the Splunk source uses, over HTTPS on 127.0.0.1, by default
+ * with a self-signed certificate that names {@code splunk-hec.invalid}, not the host the source
+ * dials. It serves the search API of its version only: {@code search/v2/jobs}, with results by
+ * POST, from Enterprise 9.0.2 and Cloud 9.0.2209, and {@code search/jobs} before, as Splunk
+ * disables the legacy results endpoint on the newer versions. Every answer that is not a success
+ * carries {@link #BODY_MARKER}.
  */
 final class SplunkStub implements AutoCloseable {
 
@@ -53,26 +57,38 @@ final class SplunkStub implements AutoCloseable {
   private final int pollsBeforeDone;
   private final AtomicInteger polls = new AtomicInteger();
   private final List<Request> requests = new CopyOnWriteArrayList<>();
+  private volatile String version = "10.2.0";
+  private volatile String instanceType = "enterprise";
+  private volatile String username = USERNAME;
+  private volatile String password = PASSWORD;
   private volatile int loginStatus = 200;
+  private volatile String loginBody;
   private volatile int cancelStatus = 200;
+  private volatile boolean jobFailed;
+  private volatile boolean firstStatusWithoutContent;
+  private volatile long statusStallMillis;
+  private volatile long cancelStallMillis;
 
   /**
    * @param results the results of the job, each a JSON object
    * @param pollsBeforeDone how many status checks answer that the job is still running
    */
   SplunkStub(List<String> results, int pollsBeforeDone) throws Exception {
+    this(results, pollsBeforeDone, selfSignedForAnotherHost());
+  }
+
+  SplunkStub(List<String> results, int pollsBeforeDone, SSLContext serverContext)
+      throws IOException {
     this.results = results;
     this.pollsBeforeDone = pollsBeforeDone;
     server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-    server.setHttpsConfigurator(new HttpsConfigurator(serverContext()));
+    server.setHttpsConfigurator(new HttpsConfigurator(serverContext));
+    server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
     server.createContext("/", this::handle);
     server.start();
   }
 
-  /**
-   * The URL the source is given: {@code https://localhost:<port>}, which the certificate does not
-   * name.
-   */
+  /** The URL the source is given: {@code https://localhost:<port>}. */
   String url() {
     return "https://localhost:" + server.getAddress().getPort();
   }
@@ -81,13 +97,73 @@ final class SplunkStub implements AutoCloseable {
     return List.copyOf(requests);
   }
 
+  /** The version and instance type {@code /services/server/info} names. */
+  SplunkStub runningVersion(String version, String instanceType) {
+    this.version = version;
+    this.instanceType = instanceType;
+    return this;
+  }
+
+  SplunkStub acceptingCredential(String username, String password) {
+    this.username = username;
+    this.password = password;
+    return this;
+  }
+
   /** Answers the login with this status, and a redirect elsewhere for a 3xx status. */
   void answerLoginWith(int status) {
     loginStatus = status;
   }
 
+  /** Answers the login with this body and status 200. */
+  void answerLoginWithBody(String body) {
+    loginBody = body;
+  }
+
   void answerCancelWith(int status) {
     cancelStatus = status;
+  }
+
+  /** Every status check says the job failed. */
+  void failTheJob() {
+    jobFailed = true;
+  }
+
+  /** The first status check is answered with 204 and no body. */
+  void answerTheFirstStatusWithoutContent() {
+    firstStatusWithoutContent = true;
+  }
+
+  void stallStatusFor(long millis) {
+    statusStallMillis = millis;
+  }
+
+  void stallCancelFor(long millis) {
+    cancelStallMillis = millis;
+  }
+
+  /** The base path of the jobs, as the version serves them. */
+  String jobsPath() {
+    return v2() ? "/services/search/v2/jobs" : "/services/search/jobs";
+  }
+
+  private boolean v2() {
+    return "cloud".equalsIgnoreCase(instanceType)
+        ? atLeast(version, "9.0.2209")
+        : atLeast(version, "9.0.2");
+  }
+
+  private static boolean atLeast(String version, String least) {
+    String[] parts = version.split("\\.");
+    String[] leastParts = least.split("\\.");
+    for (int index = 0; index < Math.max(parts.length, leastParts.length); index++) {
+      int part = index < parts.length ? Integer.parseInt(parts[index]) : 0;
+      int leastPart = index < leastParts.length ? Integer.parseInt(leastParts[index]) : 0;
+      if (part != leastPart) {
+        return part > leastPart;
+      }
+    }
+    return true;
   }
 
   private void handle(HttpExchange exchange) throws IOException {
@@ -104,27 +180,50 @@ final class SplunkStub implements AutoCloseable {
         answer(exchange, 401, BODY_MARKER);
         return;
       }
-      String jobPath = "/services/search/jobs/" + SID;
-      if (path.equals("/services/search/jobs")) {
-        answer(exchange, 201, "{\"sid\":\"" + SID + "\"}");
-      } else if (path.equals(jobPath)) {
-        boolean done = polls.incrementAndGet() > pollsBeforeDone;
+      String jobPath = jobsPath() + "/" + SID;
+      String method = exchange.getRequestMethod();
+      if (path.equals("/services/server/info")) {
         answer(
             exchange,
             200,
-            "{\"entry\":[{\"content\":{\"isDone\":"
-                + done
-                + ",\"resultCount\":"
-                + (done ? results.size() : 0)
-                + "}}]}");
-      } else if (path.equals(jobPath + "/results")) {
+            "{\"entry\":[{\"content\":{\"version\":\""
+                + version
+                + "\",\"instance_type\":\""
+                + instanceType
+                + "\"}}]}");
+      } else if (path.equals(jobsPath()) && method.equals("POST")) {
+        answer(exchange, 201, "{\"sid\":\"" + SID + "\"}");
+      } else if (path.equals(jobPath) && method.equals("GET")) {
+        status(exchange);
+      } else if (path.equals(jobPath + "/results") && method.equals(v2() ? "POST" : "GET")) {
         answer(exchange, 200, page(parameters));
-      } else if (path.equals(jobPath + "/control")) {
+      } else if (path.equals(jobPath + "/control") && method.equals("POST")) {
+        sleep(cancelStallMillis);
         answer(exchange, cancelStatus, cancelStatus == 200 ? "{}" : BODY_MARKER);
       } else {
         answer(exchange, 404, BODY_MARKER);
       }
     }
+  }
+
+  private void status(HttpExchange exchange) throws IOException {
+    sleep(statusStallMillis);
+    int poll = polls.incrementAndGet();
+    if (firstStatusWithoutContent && poll == 1) {
+      exchange.sendResponseHeaders(204, -1);
+      return;
+    }
+    boolean done = poll > pollsBeforeDone;
+    String content =
+        jobFailed
+            ? "\"isDone\":false,\"isFailed\":true,\"dispatchState\":\"FAILED\",\"resultCount\":0"
+            : "\"isDone\":"
+                + done
+                + ",\"isFailed\":false,\"dispatchState\":\""
+                + (done ? "DONE" : "RUNNING")
+                + "\",\"resultCount\":"
+                + (done ? results.size() : 0);
+    answer(exchange, 200, "{\"entry\":[{\"content\":{" + content + "}}]}");
   }
 
   private void login(HttpExchange exchange, Map<String, String> parameters) throws IOException {
@@ -135,8 +234,12 @@ final class SplunkStub implements AutoCloseable {
       answer(exchange, loginStatus, BODY_MARKER);
       return;
     }
+    if (loginBody != null) {
+      answer(exchange, 200, loginBody);
+      return;
+    }
     boolean known =
-        USERNAME.equals(parameters.get("username")) && PASSWORD.equals(parameters.get("password"));
+        username.equals(parameters.get("username")) && password.equals(parameters.get("password"));
     if (loginStatus != 200 || !known) {
       answer(exchange, loginStatus != 200 ? loginStatus : 401, BODY_MARKER);
       return;
@@ -183,7 +286,18 @@ final class SplunkStub implements AutoCloseable {
     exchange.getResponseBody().write(bytes);
   }
 
-  private static SSLContext serverContext() throws Exception {
+  private static void sleep(long millis) {
+    if (millis <= 0) {
+      return;
+    }
+    try {
+      Thread.sleep(millis);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private static SSLContext selfSignedForAnotherHost() throws Exception {
     char[] password = "changeit".toCharArray();
     KeyStore keyStore = KeyStore.getInstance("PKCS12");
     try (InputStream in =

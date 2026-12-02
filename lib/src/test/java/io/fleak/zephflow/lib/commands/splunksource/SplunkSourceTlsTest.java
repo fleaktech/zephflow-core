@@ -23,26 +23,35 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.splunk.HttpService;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.SourceEventAcceptor;
+import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.TestUtils;
+import io.fleak.zephflow.lib.aws.TestCertificateAuthority;
 import io.fleak.zephflow.lib.commands.OperatorCommandRegistry;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import io.fleak.zephflow.lib.utils.MiscUtils;
+import java.io.IOException;
 import java.lang.reflect.Field;
+import java.security.KeyStore;
+import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManagerFactory;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -114,6 +123,73 @@ class SplunkSourceTlsTest {
         () -> assertEquals(before, JvmTlsState.current()));
   }
 
+  @Test
+  void aFailureAfterTheLoginLeavesNoClientThreadRunning() throws Exception {
+    Set<Thread> before = Thread.getAllStackTraces().keySet();
+    SplunkSourceCommand command = source(false);
+
+    assertThrows(
+        RuntimeException.class,
+        () ->
+            command.initialize(
+                new MetricClientProvider.NoopMetricClientProvider() {
+                  @Override
+                  public FleakCounter counter(String name, Map<String, String> tags) {
+                    throw new IllegalStateException("metrics unavailable");
+                  }
+                }));
+
+    List<String> lingering = new ArrayList<>();
+    for (Thread thread : Thread.getAllStackTraces().keySet()) {
+      if (!before.contains(thread) && thread.getName().startsWith("HttpClient")) {
+        thread.join(5_000);
+        if (thread.isAlive()) {
+          lingering.add(thread.getName());
+        }
+      }
+    }
+    assertEquals(List.of(), lingering);
+  }
+
+  /**
+   * With checks on, a certificate of a trusted authority is accepted only for the host it names:
+   * trust and host name are checked apart.
+   */
+  @Test
+  void checksOnRefuseATrustedCertificateForAnotherHost() throws Exception {
+    TestCertificateAuthority authority = TestCertificateAuthority.create("splunk-test");
+    KeyStore trusted = KeyStore.getInstance("PKCS12");
+    trusted.load(null, null);
+    trusted.setCertificateEntry("authority", authority.certificate());
+    TrustManagerFactory trust =
+        TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+    trust.init(trusted);
+    SSLContext client = SSLContext.getInstance("TLS");
+    client.init(null, trust.getTrustManagers(), null);
+    UsernamePasswordCredential credential =
+        new UsernamePasswordCredential(SplunkStub.USERNAME, SplunkStub.PASSWORD);
+    List<Object> outcomes = new ArrayList<>();
+    for (String named : List.of("splunk.invalid", "localhost")) {
+      try (SplunkStub stub =
+          new SplunkStub(List.of(), 0, authority.serverContextForDnsName(named))) {
+        try {
+          SplunkSearchClient.connect(
+                  stub.url(),
+                  credential,
+                  client.getSocketFactory(),
+                  (host, session) -> false,
+                  Duration.ofSeconds(10))
+              .close();
+          outcomes.add("connected");
+        } catch (IOException refused) {
+          outcomes.add(refused.getMessage());
+        }
+      }
+    }
+
+    assertEquals(List.of("HTTPS hostname wrong:  should be <localhost>", "connected"), outcomes);
+  }
+
   private void assertHandshakeRefused(SplunkSourceCommand command) {
     RuntimeException failure =
         assertThrows(
@@ -171,7 +247,8 @@ class SplunkSourceTlsTest {
       SSLSocketFactory splunkSocketFactory,
       boolean splunkValidatesCertificates,
       SSLSocketFactory defaultSocketFactory,
-      HostnameVerifier defaultHostnameVerifier) {
+      HostnameVerifier defaultHostnameVerifier,
+      SSLContext defaultContext) {
 
     static JvmTlsState current() {
       try {
@@ -181,8 +258,9 @@ class SplunkSourceTlsTest {
             HttpService.getSSLSocketFactory(),
             validate.getBoolean(null),
             HttpsURLConnection.getDefaultSSLSocketFactory(),
-            HttpsURLConnection.getDefaultHostnameVerifier());
-      } catch (ReflectiveOperationException e) {
+            HttpsURLConnection.getDefaultHostnameVerifier(),
+            SSLContext.getDefault());
+      } catch (ReflectiveOperationException | NoSuchAlgorithmException e) {
         throw new IllegalStateException(e);
       }
     }
