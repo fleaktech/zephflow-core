@@ -607,10 +607,11 @@ class SplunkSourceFetcherTest {
   @Test
   void theSearchApiIsChosenSafelyFromWhatTheServerInfoSays() {
     assertEquals(
-        List.of(false, false, true, true, false, true, true, false),
+        List.of(false, true, false, true, true, false, true, true, false),
         Stream.of(
                 Arrays.asList(null, "enterprise"),
-                Arrays.asList("9.0.2208", null),
+                Arrays.asList("9.0.10", null),
+                Arrays.asList("9.0.1", null),
                 Arrays.asList(" 9.0.10 ", "enterprise"),
                 Arrays.asList("v9.0.10", "enterprise"),
                 Arrays.asList("2\nbuild", "enterprise"),

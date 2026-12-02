@@ -318,14 +318,15 @@ final class SplunkSearchClient implements AutoCloseable {
 
   /**
    * Whether a server of this version and instance type has the v2 search API: Splunk Cloud from
-   * 9.0.2209, Splunk Enterprise from 9.0.2, as Splunk SDK 1.9.5 decides. Without a version or an
-   * instance type the legacy API, which every version has, is the safe choice.
+   * 9.0.2209, Splunk Enterprise from 9.0.2, as Splunk SDK 1.9.5 decides; a server that names no
+   * instance type is Enterprise, as for the SDK. Without a version the legacy API, which every
+   * version has, is the safe choice.
    */
   static boolean searchApiIsV2(String version, String instanceType) {
-    if (StringUtils.isBlank(version) || StringUtils.isBlank(instanceType)) {
+    if (StringUtils.isBlank(version)) {
       return false;
     }
-    return "cloud".equalsIgnoreCase(instanceType.trim())
+    return "cloud".equalsIgnoreCase(StringUtils.trimToEmpty(instanceType))
         ? versionAtLeast(version, "9.0.2209")
         : versionAtLeast(version, "9.0.2");
   }
