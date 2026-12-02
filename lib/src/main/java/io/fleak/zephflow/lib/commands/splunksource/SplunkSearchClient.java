@@ -15,54 +15,78 @@ package io.fleak.zephflow.lib.commands.splunksource;
 
 import static io.fleak.zephflow.lib.utils.JsonUtils.OBJECT_MAPPER;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.splunk.Event;
 import com.splunk.ResultsReaderJson;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import io.fleak.zephflow.lib.utils.TrustAllManager;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.URI;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.MalformedURLException;
+import java.net.URL;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
 /**
- * The Splunk management API calls of the Splunk source, over an HTTP client of its own. The
- * certificate setting goes into that client's SSLContext only: no JVM-wide TLS default and no
- * static Splunk SDK setting is read or changed. Redirects are not followed, so the credential never
- * goes to another host. A failure names the step and the status, never what Splunk answered.
+ * The Splunk management API calls of the Splunk source. Every connection gets the source's own
+ * socket factory and host name verifier: no JVM-wide TLS default and no static Splunk SDK setting
+ * is read or changed. Redirects are not followed, so the credential never goes to another host.
+ * Every call has a connect and a read timeout. A failure names the step and the status, never what
+ * Splunk answered.
+ *
+ * <p>As Splunk SDK 1.9.5 does, the client asks {@code /services/server/info} after the login and
+ * uses the {@code search/v2/jobs} API, with results by POST, on Splunk Enterprise 9.0.2 and Splunk
+ * Cloud 9.0.2209 and later, and {@code search/jobs} before.
  */
 @Slf4j
 final class SplunkSearchClient implements AutoCloseable {
 
   private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(30);
-  private static final String JOBS_PATH = "/services/search/jobs";
+  private static final Duration READ_TIMEOUT = Duration.ofSeconds(60);
+  private static final String LEGACY_JOBS_PATH = "/services/search/jobs";
+  private static final String V2_JOBS_PATH = "/services/search/v2/jobs";
 
-  /** Whether the job is done, and how many results it has once it is. */
-  record JobStatus(boolean done, long resultCount) {}
+  /** Whether the job is done or failed, and how many results it has once it is done. */
+  record JobStatus(boolean done, boolean failed, long resultCount) {}
 
-  private final URI base;
-  private final HttpClient httpClient;
+  private final String base;
+  private final SSLSocketFactory socketFactory;
+  private final HostnameVerifier hostnameVerifier;
+  private final Duration readTimeout;
   private String sessionKey;
+  private boolean v2SearchApi;
 
-  private SplunkSearchClient(URI base, HttpClient httpClient) {
+  private SplunkSearchClient(
+      String base,
+      SSLSocketFactory socketFactory,
+      HostnameVerifier hostnameVerifier,
+      Duration readTimeout) {
     this.base = base;
-    this.httpClient = httpClient;
+    this.socketFactory = socketFactory;
+    this.hostnameVerifier = hostnameVerifier;
+    this.readTimeout = readTimeout;
   }
 
   /**
@@ -73,34 +97,66 @@ final class SplunkSearchClient implements AutoCloseable {
    */
   static SplunkSearchClient connect(
       String splunkUrl, boolean validateCertificates, UsernamePasswordCredential credential)
-      throws IOException, InterruptedException {
-    SplunkSearchClient client =
-        new SplunkSearchClient(
-            base(splunkUrl),
-            HttpClient.newBuilder()
-                .connectTimeout(CONNECT_TIMEOUT)
-                .followRedirects(HttpClient.Redirect.NEVER)
-                .sslContext(sslContext(validateCertificates))
-                .build());
-    try {
-      client.login(credential);
-      return client;
-    } catch (IOException | InterruptedException | RuntimeException failure) {
-      client.close();
-      throw failure;
-    }
+      throws IOException {
+    return connect(splunkUrl, validateCertificates, credential, READ_TIMEOUT);
   }
 
-  /** The scheme, host and port of the URL; its path is not used. */
-  static URI base(String splunkUrl) {
-    URI url = URI.create(splunkUrl);
-    return URI.create(
-        url.getScheme() + "://" + url.getHost() + (url.getPort() < 0 ? "" : ":" + url.getPort()));
+  static SplunkSearchClient connect(
+      String splunkUrl,
+      boolean validateCertificates,
+      UsernamePasswordCredential credential,
+      Duration readTimeout)
+      throws IOException {
+    return connect(
+        splunkUrl,
+        credential,
+        socketFactory(validateCertificates),
+        validateCertificates ? (host, session) -> false : (host, session) -> true,
+        readTimeout);
+  }
+
+  /**
+   * @param hostnameVerifier decides a host name the certificate does not name; the connection
+   *     checks the names the certificate does name first
+   */
+  static SplunkSearchClient connect(
+      String splunkUrl,
+      UsernamePasswordCredential credential,
+      SSLSocketFactory socketFactory,
+      HostnameVerifier hostnameVerifier,
+      Duration readTimeout)
+      throws IOException {
+    SplunkSearchClient client =
+        new SplunkSearchClient(base(splunkUrl), socketFactory, hostnameVerifier, readTimeout);
+    client.login(credential);
+    client.v2SearchApi = client.hasV2SearchApi();
+    return client;
+  }
+
+  /**
+   * The scheme, host and port of the URL, read as the source's validator reads it, so that a host
+   * such as {@code splunk_local} stays as it is; its path is not used.
+   *
+   * @throws SplunkSourceFetcherError when the URL has no host
+   */
+  static String base(String splunkUrl) {
+    URL url;
+    try {
+      url = new URL(splunkUrl);
+    } catch (MalformedURLException invalid) {
+      throw new SplunkSourceFetcherError("The Splunk URL is not a URL.");
+    }
+    if (StringUtils.isBlank(url.getHost())) {
+      throw new SplunkSourceFetcherError("The Splunk URL has no host.");
+    }
+    return url.getProtocol()
+        + "://"
+        + url.getHost()
+        + (url.getPort() < 0 ? "" : ":" + url.getPort());
   }
 
   /** Creates a search job and returns its id. */
-  String createJob(String search, String earliestTime, String latestTime)
-      throws IOException, InterruptedException {
+  String createJob(String search, String earliestTime, String latestTime) throws IOException {
     Map<String, String> form = new LinkedHashMap<>();
     form.put("search", search);
     if (StringUtils.isNotBlank(earliestTime)) {
@@ -110,7 +166,8 @@ final class SplunkSearchClient implements AutoCloseable {
       form.put("latest_time", latestTime);
     }
     form.put("output_mode", "json");
-    String sid = json(post(JOBS_PATH, form), "creating the search job").path("sid").asText("");
+    String sid =
+        json(send("POST", jobsPath(), form), "creating the search job").path("sid").asText("");
     if (sid.isEmpty()) {
       throw new SplunkSourceFetcherError(
           "Splunk answered creating the search job without a job id.");
@@ -118,121 +175,236 @@ final class SplunkSearchClient implements AutoCloseable {
     return sid;
   }
 
-  JobStatus jobStatus(String sid) throws IOException, InterruptedException {
+  JobStatus jobStatus(String sid) throws IOException {
     JsonNode content =
-        json(get(jobPath(sid), Map.of("output_mode", "json")), "checking the search job")
+        json(send("GET", jobPath(sid), Map.of("output_mode", "json")), "checking the search job")
             .path("entry")
             .path(0)
             .path("content");
     return new JobStatus(
-        content.path("isDone").asBoolean(false), content.path("resultCount").asLong(0));
+        content.path("isDone").asBoolean(false),
+        content.path("isFailed").asBoolean(false)
+            || "FAILED".equals(content.path("dispatchState").asText()),
+        content.path("resultCount").asLong(0));
   }
 
-  /** Reads up to {@code count} results from {@code offset}, flattened by the Splunk SDK reader. */
-  List<Map<String, String>> results(String sid, int offset, int count)
-      throws IOException, InterruptedException {
-    Map<String, String> query = new LinkedHashMap<>();
-    query.put("offset", String.valueOf(offset));
-    query.put("count", String.valueOf(count));
-    query.put("output_mode", "json");
-    HttpResponse<InputStream> response = get(jobPath(sid) + "/results", query);
-    try (InputStream body = requireSuccess(response, "reading the search results")) {
-      ResultsReaderJson reader = new ResultsReaderJson(body);
+  /**
+   * Reads up to {@code count} results from {@code offset}, flattened by the Splunk SDK reader. A
+   * value that is not text is read as its text first, since the reader reads text only.
+   */
+  List<Map<String, String>> results(String sid, int offset, int count) throws IOException {
+    Map<String, String> parameters = new LinkedHashMap<>();
+    parameters.put("offset", String.valueOf(offset));
+    parameters.put("count", String.valueOf(count));
+    parameters.put("output_mode", "json");
+    parameters.put("segmentation", "none");
+    byte[] page =
+        textValues(
+            body(
+                send(v2SearchApi ? "POST" : "GET", jobPath(sid) + "/results", parameters),
+                "reading the search results"));
+    try {
+      ResultsReaderJson reader = new ResultsReaderJson(new ByteArrayInputStream(page));
       List<Map<String, String>> results = new ArrayList<>();
       for (Event event = reader.getNextEvent(); event != null; event = reader.getNextEvent()) {
         results.add(new HashMap<>(event));
       }
       return results;
+    } catch (IOException | RuntimeException unreadable) {
+      throw new SplunkSourceFetcherError(
+          "Splunk answered reading the search results with results that cannot be read ("
+              + unreadable.getClass().getSimpleName()
+              + ").");
     }
   }
 
   /** Cancels the job; a job Splunk no longer knows counts as cancelled. */
-  void cancel(String sid) throws IOException, InterruptedException {
-    HttpResponse<InputStream> response =
-        post(jobPath(sid) + "/control", Map.of("action", "cancel", "output_mode", "json"));
-    if (response.statusCode() == 404) {
-      response.body().close();
+  void cancel(String sid) throws IOException {
+    HttpURLConnection connection =
+        send("POST", jobPath(sid) + "/control", Map.of("action", "cancel", "output_mode", "json"));
+    if (connection.getResponseCode() == 404) {
+      connection.disconnect();
       return;
     }
-    requireSuccess(response, "cancelling the search job").close();
+    body(connection, "cancelling the search job");
   }
 
-  /** Drops the session and stops the HTTP client's threads. */
+  /** Drops the session; the client holds no other resource. */
   @Override
   public void close() {
     sessionKey = null;
-    httpClient.close();
   }
 
-  private void login(UsernamePasswordCredential credential)
-      throws IOException, InterruptedException {
+  private void login(UsernamePasswordCredential credential) throws IOException {
     Map<String, String> form = new LinkedHashMap<>();
     form.put("username", credential.getUsername());
     form.put("password", credential.getPassword());
     form.put("output_mode", "json");
-    sessionKey =
-        json(post("/services/auth/login", form), "the login").path("sessionKey").asText("");
-    if (sessionKey.isEmpty()) {
+    String key =
+        json(send("POST", "/services/auth/login", form), "the login").path("sessionKey").asText("");
+    if (key.isEmpty()) {
       throw new SplunkSourceFetcherError("Splunk answered the login without a session key.");
     }
+    sessionKey = key;
   }
 
-  private static String jobPath(String sid) {
-    return JOBS_PATH + "/" + URLEncoder.encode(sid, StandardCharsets.UTF_8);
+  /** Whether the server has the v2 search API, as Splunk SDK 1.9.5 decides it. */
+  private boolean hasV2SearchApi() throws IOException {
+    JsonNode content =
+        json(send("GET", "/services/server/info", Map.of("output_mode", "json")), "the server info")
+            .path("entry")
+            .path(0)
+            .path("content");
+    String version = content.path("version").asText("");
+    return "cloud".equalsIgnoreCase(content.path("instance_type").asText(""))
+        ? versionAtLeast(version, "9.0.2209")
+        : versionAtLeast(version, "9.0.2");
   }
 
-  private HttpResponse<InputStream> post(String path, Map<String, String> form)
-      throws IOException, InterruptedException {
-    return send(
-        request(path, "")
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .POST(HttpRequest.BodyPublishers.ofString(encode(form))));
-  }
-
-  private HttpResponse<InputStream> get(String path, Map<String, String> query)
-      throws IOException, InterruptedException {
-    return send(request(path, "?" + encode(query)).GET());
-  }
-
-  private HttpRequest.Builder request(String path, String query) {
-    HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(base + path + query));
-    if (sessionKey != null) {
-      request.header("Authorization", "Splunk " + sessionKey);
+  /** Compares dotted versions part by part as numbers; a missing or unreadable part counts as 0. */
+  static boolean versionAtLeast(String version, String least) {
+    String[] parts = version.split("\\.");
+    String[] leastParts = least.split("\\.");
+    for (int index = 0; index < Math.max(parts.length, leastParts.length); index++) {
+      long part = index < parts.length ? leadingNumber(parts[index]) : 0;
+      long leastPart = index < leastParts.length ? leadingNumber(leastParts[index]) : 0;
+      if (part != leastPart) {
+        return part > leastPart;
+      }
     }
-    return request;
+    return true;
   }
 
-  private HttpResponse<InputStream> send(HttpRequest.Builder request)
-      throws IOException, InterruptedException {
-    return httpClient.send(request.build(), HttpResponse.BodyHandlers.ofInputStream());
+  private static long leadingNumber(String part) {
+    String digits = part.replaceFirst("^(\\d*).*$", "$1");
+    return digits.isEmpty() || digits.length() > 18 ? 0 : Long.parseLong(digits);
   }
 
-  private static JsonNode json(HttpResponse<InputStream> response, String step) throws IOException {
-    try (InputStream body = requireSuccess(response, step)) {
-      return OBJECT_MAPPER.readTree(body);
-    }
+  private String jobsPath() {
+    return v2SearchApi ? V2_JOBS_PATH : LEGACY_JOBS_PATH;
   }
 
-  /** The body of a 2xx answer; any other answer is closed unread and fails with its status. */
-  private static InputStream requireSuccess(HttpResponse<InputStream> response, String step)
+  private String jobPath(String sid) {
+    return jobsPath() + "/" + URLEncoder.encode(sid, StandardCharsets.UTF_8);
+  }
+
+  private HttpURLConnection send(String method, String path, Map<String, String> parameters)
       throws IOException {
-    int status = response.statusCode();
-    if (status / 100 == 2) {
-      return response.body();
+    String encoded = encode(parameters);
+    boolean get = method.equals("GET");
+    HttpURLConnection connection =
+        (HttpURLConnection) new URL(base + path + (get ? "?" + encoded : "")).openConnection();
+    if (connection instanceof HttpsURLConnection https) {
+      https.setSSLSocketFactory(socketFactory);
+      https.setHostnameVerifier(hostnameVerifier);
     }
-    response.body().close();
-    if (status / 100 == 3) {
+    connection.setInstanceFollowRedirects(false);
+    connection.setUseCaches(false);
+    connection.setConnectTimeout((int) CONNECT_TIMEOUT.toMillis());
+    connection.setReadTimeout((int) readTimeout.toMillis());
+    connection.setRequestMethod(method);
+    if (sessionKey != null) {
+      connection.setRequestProperty("Authorization", "Splunk " + sessionKey);
+    }
+    if (!get) {
+      byte[] form = encoded.getBytes(StandardCharsets.UTF_8);
+      connection.setDoOutput(true);
+      connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+      connection.setFixedLengthStreamingMode(form.length);
+      try (OutputStream out = connection.getOutputStream()) {
+        out.write(form);
+      }
+    }
+    return connection;
+  }
+
+  private static JsonNode json(HttpURLConnection connection, String step) throws IOException {
+    byte[] body = body(connection, step);
+    if (body.length == 0) {
+      return OBJECT_MAPPER.missingNode();
+    }
+    try {
+      return OBJECT_MAPPER.readTree(body);
+    } catch (JsonProcessingException unreadable) {
       throw new SplunkSourceFetcherError(
-          "Splunk answered "
-              + step
-              + " with a redirect (HTTP "
-              + status
-              + "), which is not followed.");
+          "Splunk answered " + step + " with something other than JSON.");
     }
-    if (status == 401) {
-      throw new SplunkSourceFetcherError("Splunk refused the username or password (HTTP 401).");
+  }
+
+  /** The body of a 2xx answer; any other answer is discarded unread and fails with its status. */
+  private static byte[] body(HttpURLConnection connection, String step) throws IOException {
+    try {
+      int status = connection.getResponseCode();
+      if (status / 100 == 2) {
+        try (InputStream body = connection.getInputStream()) {
+          return body.readAllBytes();
+        }
+      }
+      if (status / 100 == 3) {
+        throw new SplunkSourceFetcherError(
+            "Splunk answered "
+                + step
+                + " with a redirect (HTTP "
+                + status
+                + "), which is not followed.");
+      }
+      if (status == 401) {
+        throw new SplunkSourceFetcherError("Splunk refused the username or password (HTTP 401).");
+      }
+      throw new SplunkSourceFetcherError("Splunk answered " + step + " with HTTP " + status + ".");
+    } finally {
+      connection.disconnect();
     }
-    throw new SplunkSourceFetcherError("Splunk answered " + step + " with HTTP " + status + ".");
+  }
+
+  /**
+   * The page with every value of its results that is not text turned into its text and every null
+   * left out: the Splunk SDK reader never returns on a number, a boolean or a null.
+   */
+  private static byte[] textValues(byte[] page) {
+    JsonNode tree;
+    try {
+      tree = OBJECT_MAPPER.readTree(page);
+    } catch (IOException unreadable) {
+      throw new SplunkSourceFetcherError(
+          "Splunk answered reading the search results with something other than JSON.");
+    }
+    if (!(tree.path("results") instanceof ArrayNode results)) {
+      return page;
+    }
+    for (JsonNode result : results) {
+      if (result instanceof ObjectNode row) {
+        textValues(row);
+      }
+    }
+    try {
+      return OBJECT_MAPPER.writeValueAsBytes(tree);
+    } catch (JsonProcessingException unwritable) {
+      throw new IllegalStateException(unwritable);
+    }
+  }
+
+  private static void textValues(ObjectNode row) {
+    for (Iterator<Map.Entry<String, JsonNode>> fields = row.fields(); fields.hasNext(); ) {
+      Map.Entry<String, JsonNode> field = fields.next();
+      JsonNode value = field.getValue();
+      if (value.isNull()) {
+        fields.remove();
+      } else if (value.isValueNode() && !value.isTextual()) {
+        field.setValue(row.textNode(value.asText()));
+      } else if (value instanceof ArrayNode array) {
+        ArrayNode texts = row.arrayNode();
+        array.forEach(
+            element -> {
+              if (!element.isNull()) {
+                texts.add(element.isValueNode() ? row.textNode(element.asText()) : element);
+              }
+            });
+        field.setValue(texts);
+      } else if (value instanceof ObjectNode nested) {
+        textValues(nested);
+      }
+    }
   }
 
   private static String encode(Map<String, String> parameters) {
@@ -246,18 +418,18 @@ final class SplunkSearchClient implements AutoCloseable {
   }
 
   /**
-   * A context of this client's own. With checks on it trusts what the JVM's trust store trusts,
-   * without reading a default context someone else may have replaced.
+   * The socket factory of this client's own context. With checks on it trusts what the JVM's trust
+   * store trusts, without reading a default context someone else may have replaced.
    */
-  private static SSLContext sslContext(boolean validateCertificates) {
+  private static SSLSocketFactory socketFactory(boolean validateCertificates) {
     try {
       SSLContext context = SSLContext.getInstance("TLS");
       if (validateCertificates) {
         context.init(null, null, null);
-        return context;
+        return context.getSocketFactory();
       }
       context.init(null, new TrustManager[] {new TrustAllManager()}, null);
-      return context;
+      return context.getSocketFactory();
     } catch (GeneralSecurityException e) {
       throw new IllegalStateException("Failed to set up TLS for the Splunk source", e);
     }
