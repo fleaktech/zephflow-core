@@ -68,6 +68,7 @@ final class SplunkStub implements AutoCloseable {
   private volatile boolean firstStatusWithoutContent;
   private volatile long statusStallMillis;
   private volatile long cancelStallMillis;
+  private volatile String doneStatusContent;
 
   /**
    * @param results the results of the job, each a JSON object
@@ -132,6 +133,11 @@ final class SplunkStub implements AutoCloseable {
   /** The first status check is answered with 204 and no body. */
   void answerTheFirstStatusWithoutContent() {
     firstStatusWithoutContent = true;
+  }
+
+  /** Answers a status check of the done job with these fields of its content. */
+  void answerDoneStatusWith(String content) {
+    doneStatusContent = content;
   }
 
   void stallStatusFor(long millis) {
@@ -214,6 +220,10 @@ final class SplunkStub implements AutoCloseable {
       return;
     }
     boolean done = poll > pollsBeforeDone;
+    if (done && doneStatusContent != null) {
+      answer(exchange, 200, "{\"entry\":[{\"content\":{" + doneStatusContent + "}}]}");
+      return;
+    }
     String content =
         jobFailed
             ? "\"isDone\":false,\"isFailed\":true,\"dispatchState\":\"FAILED\",\"resultCount\":0"

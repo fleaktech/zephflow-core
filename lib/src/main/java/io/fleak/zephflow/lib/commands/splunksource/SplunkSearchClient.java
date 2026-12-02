@@ -68,13 +68,23 @@ final class SplunkSearchClient implements AutoCloseable {
   private static final String LEGACY_JOBS_PATH = "/services/search/jobs";
   private static final String V2_JOBS_PATH = "/services/search/v2/jobs";
 
-  /** Whether the job is done or failed, and how many results it has once it is done. */
+  /** Opens the connection of one call; other than the plain one only for tests. */
+  @FunctionalInterface
+  interface ConnectionOpener {
+    HttpURLConnection open(URL url) throws IOException;
+  }
+
+  /**
+   * Whether the job is done or failed, and how many results it has once it is done; -1 when Splunk
+   * does not say.
+   */
   record JobStatus(boolean done, boolean failed, long resultCount) {}
 
   private final String base;
   private final SSLSocketFactory socketFactory;
   private final HostnameVerifier hostnameVerifier;
   private final Duration readTimeout;
+  private final ConnectionOpener opener;
   private String sessionKey;
   private boolean v2SearchApi;
 
@@ -82,11 +92,13 @@ final class SplunkSearchClient implements AutoCloseable {
       String base,
       SSLSocketFactory socketFactory,
       HostnameVerifier hostnameVerifier,
-      Duration readTimeout) {
+      Duration readTimeout,
+      ConnectionOpener opener) {
     this.base = base;
     this.socketFactory = socketFactory;
     this.hostnameVerifier = hostnameVerifier;
     this.readTimeout = readTimeout;
+    this.opener = opener;
   }
 
   /**
@@ -126,8 +138,26 @@ final class SplunkSearchClient implements AutoCloseable {
       HostnameVerifier hostnameVerifier,
       Duration readTimeout)
       throws IOException {
+    return connect(
+        splunkUrl,
+        credential,
+        socketFactory,
+        hostnameVerifier,
+        readTimeout,
+        url -> (HttpURLConnection) url.openConnection());
+  }
+
+  static SplunkSearchClient connect(
+      String splunkUrl,
+      UsernamePasswordCredential credential,
+      SSLSocketFactory socketFactory,
+      HostnameVerifier hostnameVerifier,
+      Duration readTimeout,
+      ConnectionOpener opener)
+      throws IOException {
     SplunkSearchClient client =
-        new SplunkSearchClient(base(splunkUrl), socketFactory, hostnameVerifier, readTimeout);
+        new SplunkSearchClient(
+            base(splunkUrl), socketFactory, hostnameVerifier, readTimeout, opener);
     client.login(credential);
     client.v2SearchApi = client.hasV2SearchApi();
     return client;
@@ -181,11 +211,27 @@ final class SplunkSearchClient implements AutoCloseable {
             .path("entry")
             .path(0)
             .path("content");
+    JsonNode resultCount = content.path("resultCount");
     return new JobStatus(
-        content.path("isDone").asBoolean(false),
-        content.path("isFailed").asBoolean(false)
-            || "FAILED".equals(content.path("dispatchState").asText()),
-        content.path("resultCount").asLong(0));
+        flag(content.path("isDone")),
+        flag(content.path("isFailed")) || "FAILED".equals(content.path("dispatchState").asText()),
+        resultCount.isNumber() || resultCount.isTextual() && resultCount.asText().matches("\\d+")
+            ? resultCount.asLong()
+            : -1);
+  }
+
+  /**
+   * A flag Splunk may give as a boolean, a number or the text {@code 1}, {@code 0} or {@code true}.
+   */
+  private static boolean flag(JsonNode value) {
+    if (value.isBoolean()) {
+      return value.booleanValue();
+    }
+    if (value.isNumber()) {
+      return value.asLong() != 0;
+    }
+    String text = value.asText("").trim();
+    return text.equals("1") || text.equalsIgnoreCase("true");
   }
 
   /**
@@ -222,7 +268,14 @@ final class SplunkSearchClient implements AutoCloseable {
   void cancel(String sid) throws IOException {
     HttpURLConnection connection =
         send("POST", jobPath(sid) + "/control", Map.of("action", "cancel", "output_mode", "json"));
-    if (connection.getResponseCode() == 404) {
+    int status;
+    try {
+      status = connection.getResponseCode();
+    } catch (IOException | RuntimeException failed) {
+      connection.disconnect();
+      throw failed;
+    }
+    if (status == 404) {
       connection.disconnect();
       return;
     }
@@ -245,6 +298,10 @@ final class SplunkSearchClient implements AutoCloseable {
     if (key.isEmpty()) {
       throw new SplunkSourceFetcherError("Splunk answered the login without a session key.");
     }
+    if (!key.chars().allMatch(character -> character > ' ' && character < 0x7f)) {
+      throw new SplunkSourceFetcherError(
+          "Splunk answered the login with a session key that cannot be sent.");
+    }
     sessionKey = key;
   }
 
@@ -255,15 +312,30 @@ final class SplunkSearchClient implements AutoCloseable {
             .path("entry")
             .path(0)
             .path("content");
-    String version = content.path("version").asText("");
-    return "cloud".equalsIgnoreCase(content.path("instance_type").asText(""))
+    return searchApiIsV2(
+        content.path("version").asText(null), content.path("instance_type").asText(null));
+  }
+
+  /**
+   * Whether a server of this version and instance type has the v2 search API: Splunk Cloud from
+   * 9.0.2209, Splunk Enterprise from 9.0.2, as Splunk SDK 1.9.5 decides. Without a version or an
+   * instance type the legacy API, which every version has, is the safe choice.
+   */
+  static boolean searchApiIsV2(String version, String instanceType) {
+    if (StringUtils.isBlank(version) || StringUtils.isBlank(instanceType)) {
+      return false;
+    }
+    return "cloud".equalsIgnoreCase(instanceType.trim())
         ? versionAtLeast(version, "9.0.2209")
         : versionAtLeast(version, "9.0.2");
   }
 
-  /** Compares dotted versions part by part as numbers; a missing or unreadable part counts as 0. */
+  /**
+   * Compares dotted versions part by part as numbers, after blanks and a leading {@code v}; each
+   * part counts by its leading digits, and a missing or unreadable part counts as 0.
+   */
   static boolean versionAtLeast(String version, String least) {
-    String[] parts = version.split("\\.");
+    String[] parts = StringUtils.removeStartIgnoreCase(version.trim(), "v").split("\\.");
     String[] leastParts = least.split("\\.");
     for (int index = 0; index < Math.max(parts.length, leastParts.length); index++) {
       long part = index < parts.length ? leadingNumber(parts[index]) : 0;
@@ -276,8 +348,11 @@ final class SplunkSearchClient implements AutoCloseable {
   }
 
   private static long leadingNumber(String part) {
-    String digits = part.replaceFirst("^(\\d*).*$", "$1");
-    return digits.isEmpty() || digits.length() > 18 ? 0 : Long.parseLong(digits);
+    int end = 0;
+    while (end < part.length() && end < 18 && Character.isDigit(part.charAt(end))) {
+      end++;
+    }
+    return end == 0 ? 0 : Long.parseLong(part.substring(0, end));
   }
 
   private String jobsPath() {
@@ -292,8 +367,7 @@ final class SplunkSearchClient implements AutoCloseable {
       throws IOException {
     String encoded = encode(parameters);
     boolean get = method.equals("GET");
-    HttpURLConnection connection =
-        (HttpURLConnection) new URL(base + path + (get ? "?" + encoded : "")).openConnection();
+    HttpURLConnection connection = opener.open(new URL(base + path + (get ? "?" + encoded : "")));
     if (connection instanceof HttpsURLConnection https) {
       https.setSSLSocketFactory(socketFactory);
       https.setHostnameVerifier(hostnameVerifier);
@@ -313,6 +387,9 @@ final class SplunkSearchClient implements AutoCloseable {
       connection.setFixedLengthStreamingMode(form.length);
       try (OutputStream out = connection.getOutputStream()) {
         out.write(form);
+      } catch (IOException | RuntimeException failed) {
+        connection.disconnect();
+        throw failed;
       }
     }
     return connection;
@@ -384,27 +461,34 @@ final class SplunkSearchClient implements AutoCloseable {
     }
   }
 
+  /**
+   * Turns every value of the row into text the Splunk SDK reader reads as one value: a number or a
+   * boolean into its text, an object into its JSON text, and a list into a list of such texts. The
+   * reader never returns on a nested list or object inside a list, and splits a row at an object.
+   */
   private static void textValues(ObjectNode row) {
     for (Iterator<Map.Entry<String, JsonNode>> fields = row.fields(); fields.hasNext(); ) {
       Map.Entry<String, JsonNode> field = fields.next();
       JsonNode value = field.getValue();
       if (value.isNull()) {
         fields.remove();
-      } else if (value.isValueNode() && !value.isTextual()) {
-        field.setValue(row.textNode(value.asText()));
       } else if (value instanceof ArrayNode array) {
         ArrayNode texts = row.arrayNode();
         array.forEach(
             element -> {
               if (!element.isNull()) {
-                texts.add(element.isValueNode() ? row.textNode(element.asText()) : element);
+                texts.add(text(element));
               }
             });
         field.setValue(texts);
-      } else if (value instanceof ObjectNode nested) {
-        textValues(nested);
+      } else if (!value.isTextual()) {
+        field.setValue(row.textNode(text(value)));
       }
     }
+  }
+
+  private static String text(JsonNode value) {
+    return value.isContainerNode() ? value.toString() : value.asText();
   }
 
   private static String encode(Map<String, String> parameters) {

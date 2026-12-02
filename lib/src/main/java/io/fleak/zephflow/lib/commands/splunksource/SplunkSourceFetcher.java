@@ -13,8 +13,6 @@
  */
 package io.fleak.zephflow.lib.commands.splunksource;
 
-import static io.fleak.zephflow.lib.utils.MiscUtils.threadSleep;
-
 import io.fleak.zephflow.lib.commands.source.CommitStrategy;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.NoCommitStrategy;
@@ -53,6 +51,9 @@ public class SplunkSourceFetcher implements Fetcher<Map<String, String>> {
       List<Map<String, String>> results = client.results(sid, currentOffset, config.getBatchSize());
 
       currentOffset += results.size();
+      if (totalResultCount < 0 && results.size() < config.getBatchSize()) {
+        totalResultCount = currentOffset;
+      }
       log.info("Fetched {} events from Splunk (offset now: {})", results.size(), currentOffset);
       return results;
     } catch (Exception e) {
@@ -80,12 +81,22 @@ public class SplunkSourceFetcher implements Fetcher<Map<String, String>> {
         throw new SplunkSourceFetcherError(
             String.format("Splunk job timed out after %d ms (job ID: %s)", timeoutMs, sid));
       }
-      threadSleep(POLL_INTERVAL_MS);
+      waitBeforeThePoll();
       status = client.jobStatus(sid);
     }
 
     totalResultCount = status.resultCount();
     log.info("Job completed. Total result count: {}", totalResultCount);
+  }
+
+  /** Waits before the next poll; an interrupt ends the polling and stays set. */
+  private static void waitBeforeThePoll() {
+    try {
+      Thread.sleep(POLL_INTERVAL_MS);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new SplunkSourceFetcherError("Polling the Splunk search job was interrupted.");
+    }
   }
 
   @Override
