@@ -15,9 +15,6 @@ package io.fleak.zephflow.lib.commands.splunksource;
 
 import static io.fleak.zephflow.lib.utils.MiscUtils.*;
 
-import com.splunk.HttpService;
-import com.splunk.Service;
-import com.splunk.ServiceArgs;
 import io.fleak.zephflow.api.*;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
@@ -25,7 +22,6 @@ import io.fleak.zephflow.lib.commands.source.*;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
-import java.net.URL;
 import java.util.Map;
 import java.util.Optional;
 
@@ -47,8 +43,8 @@ public class SplunkSourceCommand extends SimpleSourceCommand<Map<String, String>
       String nodeId) {
     SplunkSourceDto.Config config = (SplunkSourceDto.Config) commandConfig;
 
-    Service service = createSplunkService(config, jobContext);
-    Fetcher<Map<String, String>> fetcher = new SplunkSourceFetcher(config, service);
+    Fetcher<Map<String, String>> fetcher =
+        new SplunkSourceFetcher(config, connect(config, jobContext));
     RawDataEncoder<Map<String, String>> encoder = new MapRawDataEncoder();
     RawDataConverter<Map<String, String>> converter = new MapRawDataConverter();
 
@@ -84,24 +80,15 @@ public class SplunkSourceCommand extends SimpleSourceCommand<Map<String, String>
         dlqWriter);
   }
 
-  private Service createSplunkService(SplunkSourceDto.Config config, JobContext jobContext) {
+  private SplunkSearchClient connect(SplunkSourceDto.Config config, JobContext jobContext) {
     try {
       UsernamePasswordCredential credential =
           lookupUsernamePasswordCredential(jobContext, config.getCredentialId());
-
-      if (!config.isValidateCertificates()) {
-        HttpService.setValidateCertificates(false);
-      }
-
-      URL url = new URL(config.getSplunkUrl());
-      ServiceArgs loginArgs = new ServiceArgs();
-      loginArgs.setHost(url.getHost());
-      loginArgs.setPort(url.getPort());
-      loginArgs.setScheme(url.getProtocol());
-      loginArgs.setUsername(credential.getUsername());
-      loginArgs.setPassword(credential.getPassword());
-
-      return Service.connect(loginArgs);
+      return SplunkSearchClient.connect(
+          config.getSplunkUrl(), config.isValidateCertificates(), credential);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new RuntimeException("Connecting to Splunk was interrupted", e);
     } catch (Exception e) {
       throw new RuntimeException("Failed to connect to Splunk", e);
     }

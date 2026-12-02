@@ -15,19 +15,14 @@ package io.fleak.zephflow.lib.commands.splunksource;
 
 import static io.fleak.zephflow.lib.utils.MiscUtils.threadSleep;
 
-import com.splunk.*;
 import io.fleak.zephflow.lib.commands.source.CommitStrategy;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.NoCommitStrategy;
-import java.io.IOException;
-import java.io.InputStream;
-import java.util.ArrayList;
-import java.util.HashMap;
+import io.fleak.zephflow.lib.commands.splunksource.SplunkSearchClient.JobStatus;
 import java.util.List;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.lang3.StringUtils;
 
 @Slf4j
 @RequiredArgsConstructor
@@ -36,16 +31,16 @@ public class SplunkSourceFetcher implements Fetcher<Map<String, String>> {
   private static final int POLL_INTERVAL_MS = 1000;
 
   private final SplunkSourceDto.Config config;
-  private final Service service;
+  private final SplunkSearchClient client;
 
-  private Job job;
+  private String sid;
   private int currentOffset = 0;
   private long totalResultCount = -1;
 
   @Override
   public List<Map<String, String>> fetch() {
     try {
-      if (job == null) {
+      if (sid == null) {
         initializeJob();
       }
 
@@ -54,19 +49,7 @@ public class SplunkSourceFetcher implements Fetcher<Map<String, String>> {
       }
 
       log.debug("Fetching batch at offset {} (total: {})", currentOffset, totalResultCount);
-      JobResultsArgs resultsArgs = new JobResultsArgs();
-      resultsArgs.setOffset(currentOffset);
-      resultsArgs.setCount(config.getBatchSize());
-      resultsArgs.setOutputMode(JobResultsArgs.OutputMode.JSON);
-
-      List<Map<String, String>> results = new ArrayList<>();
-      try (InputStream resultsStream = job.getResults(resultsArgs)) {
-        ResultsReaderJson reader = new ResultsReaderJson(resultsStream);
-        HashMap<String, String> event;
-        while ((event = reader.getNextEvent()) != null) {
-          results.add(new HashMap<>(event));
-        }
-      }
+      List<Map<String, String>> results = client.results(sid, currentOffset, config.getBatchSize());
 
       currentOffset += results.size();
       log.info("Fetched {} events from Splunk (offset now: {})", results.size(), currentOffset);
@@ -79,35 +62,27 @@ public class SplunkSourceFetcher implements Fetcher<Map<String, String>> {
     }
   }
 
-  private void initializeJob() throws InterruptedException {
+  private void initializeJob() throws Exception {
     log.info("Creating Splunk search job for query: {}", config.getSearchQuery());
+    sid =
+        client.createJob(config.getSearchQuery(), config.getEarliestTime(), config.getLatestTime());
 
-    JobArgs jobArgs = new JobArgs();
-    if (StringUtils.isNotBlank(config.getEarliestTime())) {
-      jobArgs.setEarliestTime(config.getEarliestTime());
-    }
-    if (StringUtils.isNotBlank(config.getLatestTime())) {
-      jobArgs.setLatestTime(config.getLatestTime());
-    }
-
-    job = service.getJobs().create(config.getSearchQuery(), jobArgs);
-
-    log.info("Polling for job completion (job ID: {})", job.getSid());
+    log.info("Polling for job completion (job ID: {})", sid);
     long timeoutMs = config.getJobInitTimeoutMs();
     long startTime = System.currentTimeMillis();
 
-    while (!job.isDone()) {
+    JobStatus status = client.jobStatus(sid);
+    while (!status.done()) {
       if (timeoutMs > 0 && System.currentTimeMillis() - startTime >= timeoutMs) {
-        job.cancel();
+        client.cancel(sid);
         throw new SplunkSourceFetcherError(
-            String.format(
-                "Splunk job timed out after %d ms (job ID: %s)", timeoutMs, job.getSid()));
+            String.format("Splunk job timed out after %d ms (job ID: %s)", timeoutMs, sid));
       }
       threadSleep(POLL_INTERVAL_MS);
-      job.refresh();
+      status = client.jobStatus(sid);
     }
 
-    totalResultCount = job.getResultCount();
+    totalResultCount = status.resultCount();
     log.info("Job completed. Total result count: {}", totalResultCount);
   }
 
@@ -121,13 +96,20 @@ public class SplunkSourceFetcher implements Fetcher<Map<String, String>> {
     return NoCommitStrategy.INSTANCE;
   }
 
+  /** Cancels the job, then closes the client, also when the cancel fails. */
   @Override
-  public void close() throws IOException {
-    if (job != null) {
-      job.cancel();
-    }
-    if (service != null) {
-      service.logout();
+  public void close() {
+    try {
+      if (sid != null) {
+        client.cancel(sid);
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      log.warn("Cancelling the Splunk search job was interrupted");
+    } catch (Exception e) {
+      log.warn("Cancelling the Splunk search job failed ({})", e.getClass().getSimpleName());
+    } finally {
+      client.close();
     }
   }
 }
