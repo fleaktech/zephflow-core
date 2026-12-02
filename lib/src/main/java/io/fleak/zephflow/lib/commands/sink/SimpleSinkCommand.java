@@ -274,6 +274,14 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     }
   }
 
+  @Override
+  public DeliveryCheck markDelivery() throws Exception {
+    if (getExecutionContext() instanceof SinkExecutionContext<?> sinkContext) {
+      return sinkContext.flusher().markDelivery();
+    }
+    return DeliveryCheck.DELIVERED;
+  }
+
   private SinkResult writeBoundedBatch(
       List<RecordFleakData> batch, Map<String, String> tags, SinkExecutionContext<T> context) {
     context.inputMessageCounter().increase(batch.size(), tags);
@@ -572,6 +580,16 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
 
     /** Waits for writes that {@link #flush} returned before the target system confirmed. */
     default void awaitDeliveryConfirmation() throws Exception {}
+
+    default DeliveryCheck markDelivery() throws Exception {
+      awaitDeliveryConfirmation();
+      return DeliveryCheck.DELIVERED;
+    }
+
+    /** Records {@link #flush} has taken that are not delivered yet, such as ones held in memory. */
+    default int undeliveredRecords() {
+      return 0;
+    }
 
     /** Discards unsent records before closing resources. Buffered implementations override this. */
     default void abort() throws java.io.IOException {

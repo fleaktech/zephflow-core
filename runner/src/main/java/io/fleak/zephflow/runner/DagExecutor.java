@@ -184,6 +184,11 @@ public record DagExecutor(
             }
 
             @Override
+            public DeliveryCheck markDelivery() {
+              return noSourceDagRunner.markDelivery();
+            }
+
+            @Override
             public void accept(List<RecordFleakData> recordFleakData) {
               try {
                 noSourceDagRunner.run(

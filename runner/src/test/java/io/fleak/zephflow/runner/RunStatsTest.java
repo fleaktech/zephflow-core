@@ -21,6 +21,7 @@ import static org.mockito.Mockito.when;
 import io.fleak.zephflow.api.OperatorCommand;
 import io.fleak.zephflow.api.ScalarSinkCommand;
 import io.fleak.zephflow.api.SourceCommand;
+import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
 import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
@@ -137,6 +138,13 @@ class RunStatsTest {
   }
 
   @Test
+  void recordsASinkHoldsInMemoryMakeTheBufferPending() {
+    assertEquals(
+        RunStats.BufferState.PENDING,
+        RunStats.bufferState(List.of(sink(mock(SinkStoreForward.class), 2)), true));
+  }
+
+  @Test
   void aWriterBlockedOnAFullBufferIsWaitingForSpace() {
     SinkStoreForward storeForward = mock(SinkStoreForward.class);
     when(storeForward.isBuffering()).thenReturn(true);
@@ -238,11 +246,17 @@ class RunStatsTest {
   }
 
   private static OperatorCommand sink(SinkStoreForward storeForward) {
+    return sink(storeForward, 0);
+  }
+
+  private static OperatorCommand sink(SinkStoreForward storeForward, int undeliveredRecords) {
+    SimpleSinkCommand.Flusher<Object> flusher = mock();
+    when(flusher.undeliveredRecords()).thenReturn(undeliveredRecords);
     OperatorCommand sink = mock(OperatorCommand.class);
     when(sink.isInitialized()).thenReturn(true);
     when(sink.getExecutionContext())
         .thenReturn(
-            new SinkExecutionContext<>(null, null, storeForward, null, null, null, null, null));
+            new SinkExecutionContext<>(flusher, null, storeForward, null, null, null, null, null));
     return sink;
   }
 
