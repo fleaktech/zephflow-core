@@ -19,8 +19,11 @@ import io.delta.kernel.types.*;
 import io.fleak.zephflow.api.ConfigurationPath;
 import io.fleak.zephflow.lib.utils.JsonUtils;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.apache.avro.AvroRuntimeException;
 import org.apache.avro.Schema;
 
@@ -52,7 +55,15 @@ public class AvroToDeltaSchemaConverter {
           "Avro schema must have type record.");
     }
 
-    return convertRecord(avroSchema, ConfigurationPath.root());
+    Set<Schema> activeRecords = Collections.newSetFromMap(new IdentityHashMap<>());
+    return convertRecord(avroSchema, ConfigurationPath.root(), activeRecords);
+  }
+
+  /** The cause of rejecting a cycle while converting an Avro record schema. */
+  public static final class RecursiveSchemaException extends IllegalArgumentException {
+    private RecursiveSchemaException() {
+      super("Recursive Avro schemas are not supported.");
+    }
   }
 
   public static StructType parse(String avroSchemaJson) {
@@ -82,7 +93,8 @@ public class AvroToDeltaSchemaConverter {
     return parse(json);
   }
 
-  private static DataType convertType(Schema avroSchema, ConfigurationPath path) {
+  private static DataType convertType(
+      Schema avroSchema, ConfigurationPath path, Set<Schema> activeRecords) {
     Schema effectiveSchema = unwrapNullable(avroSchema, path);
     ConfigurationPath effectivePath =
         avroSchema.getType() == Schema.Type.UNION
@@ -98,17 +110,19 @@ public class AvroToDeltaSchemaConverter {
       case BYTES, FIXED -> convertBinary(effectiveSchema, effectivePath);
       case ARRAY -> {
         DataType elementType =
-            convertType(effectiveSchema.getElementType(), effectivePath.field("items"));
+            convertType(
+                effectiveSchema.getElementType(), effectivePath.field("items"), activeRecords);
         boolean elementsNullable = isNullable(effectiveSchema.getElementType());
         yield new ArrayType(elementType, elementsNullable);
       }
       case MAP -> {
         DataType valueType =
-            convertType(effectiveSchema.getValueType(), effectivePath.field("values"));
+            convertType(
+                effectiveSchema.getValueType(), effectivePath.field("values"), activeRecords);
         boolean valuesNullable = isNullable(effectiveSchema.getValueType());
         yield new MapType(StringType.STRING, valueType, valuesNullable);
       }
-      case RECORD -> convertRecord(effectiveSchema, effectivePath);
+      case RECORD -> convertRecord(effectiveSchema, effectivePath, activeRecords);
       case UNION ->
           throw at(
               effectivePath,
@@ -129,14 +143,26 @@ public class AvroToDeltaSchemaConverter {
     return PRIMITIVE_TYPES.get(schema.getType());
   }
 
-  private static StructType convertRecord(Schema schema, ConfigurationPath path) {
-    List<StructField> fields = new ArrayList<>();
-    for (Schema.Field field : schema.getFields()) {
-      DataType fieldType =
-          convertType(field.schema(), path.field("fields").index(field.pos()).field("type"));
-      fields.add(new StructField(field.name(), fieldType, isNullable(field.schema())));
+  private static StructType convertRecord(
+      Schema schema, ConfigurationPath path, Set<Schema> activeRecords) {
+    if (!activeRecords.add(schema)) {
+      var failure = new RecursiveSchemaException();
+      throw at(path, failure, failure.getMessage());
     }
-    return new StructType(fields);
+    try {
+      List<StructField> fields = new ArrayList<>();
+      for (Schema.Field field : schema.getFields()) {
+        DataType fieldType =
+            convertType(
+                field.schema(),
+                path.field("fields").index(field.pos()).field("type"),
+                activeRecords);
+        fields.add(new StructField(field.name(), fieldType, isNullable(field.schema())));
+      }
+      return new StructType(fields);
+    } finally {
+      activeRecords.remove(schema);
+    }
   }
 
   private static DataType convertBinary(Schema effectiveSchema, ConfigurationPath path) {

@@ -87,6 +87,30 @@ class DatabricksSinkConfigValidatorTest {
   }
 
   @Test
+  void rejectsRecursiveSchemaBeforeCreatingClient() {
+    Config config =
+        validConfigBuilder()
+            .avroSchema(
+                Map.of(
+                    "type", "record",
+                    "name", "a",
+                    "fields", List.of(Map.of("name", "n", "type", List.of("null", "a")))))
+            .build();
+    var localValidator =
+        new DatabricksSinkConfigValidator(
+            credential -> fail("A recursive schema must be rejected before creating a client"));
+
+    var failure =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> localValidator.validateConfig(config, "test-node", jobContext));
+
+    assertEquals(
+        "Databricks sink configuration errors: avroSchema is invalid: Recursive Avro schemas are not supported.",
+        failure.getMessage());
+  }
+
+  @Test
   void testValidConfigWithTwoPartTableName() {
     Config config = validConfigBuilder().tableName("schema.table").build();
 
