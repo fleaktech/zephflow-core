@@ -1,0 +1,27 @@
+{
+  "sourceCommits": {
+    "elastic": "337d3bb6b94b1c790428cab9c3718f76d576b67e",
+    "loghub": "dd61d0952749ee7963bde24220d1be5ede023033",
+    "syslog-ng": "170a0643aa5c3988782c33e9c44b699ca57e4b03"
+  },
+  "scenario": "https://app.notion.com/p/41d191cafe9a8138bdefed34289f876f",
+  "files": {
+    "structural-cases.json": "73d63a2b46792eecfcc922426e78bde36bd09106afda77857d5883cc5cc17c52",
+    "other-format-controls.jsonl": "6e2529ec4b6c37b2bf8d9212abacd90a84ab8d26c4d536bf19499f592099bcc9",
+    "payload-controls.json": "bd35467f680e152b32ef413c6dbcefca2dd20b9102c05df2b1ba30d9c7a6fd4d",
+    "customer-feed.log": "4d2d5785bcbf9c7a662b84c9f9f27f476d7dc01ccb528032a5bd7d18cde57f2e",
+    "customer-feed-100.log": "93c6558dfb0332b01f2be65cbec69d7819d27854a499d42116ce16c634f18130",
+    "syslog-ng-test_scan_timestamp.c": "15b084c4adb5b4d68497375d6d94d5cd1ff08c863f0ea4ae947ab075b9925658",
+    "Linux_2k.log": "b3e20bc1afe732ab1bf3ed1de4bf9c809e4194e02f7dea911d918e5342e8e173",
+    "Mac_2k.log": "d9ea495488728d8c989dc942fca3324a3cc7b19b0a6f409a5fd568ad547fd931",
+    "OpenSSH_2k.log": "1e4912727fa88245113d41b16a0cd25ceadba7f931e1c406542885b91254264f",
+    "Linux-README.md": "c79c90d192b4d3aab4559a75c9e84deb186acd092cfa35fae74c2eff47e530a8",
+    "Mac-README.md": "c6037b0b7e0747789c575ee4d534e7b2dc0a8e8600026a59f6003aaa6de34f37",
+    "OpenSSH-README.md": "49ba1285a035cbc6928bb4446a925687f1835739f5cf76da55b1a65d765770fc",
+    "timestamp-tokens.json": "55e28cb4a0485f1d397790f35a761791fb3a5ad17c17f0402f01180908cee3b9",
+    "syslog-ng-test_syslog_format.c": "c8577945d76e90611830a1cbbba0179c50220e10bd2c85269aa399670e43c7a3",
+    "structured-data-tokens.json": "ec0846152e9c85c334deb444dc2e990d2053557acee81be6d094aa0dec895600",
+    "citrix_netscaler_waf-54527f7b08.log": "1fdfe8e32cdd35b776c265dcdf070b682c00b715c462924698e2b99eb8fae594",
+    "header-variant-cases.json": "80729ac93958a94ce0c2fcf01d3ffedd961060bfb9a7a98f5f6e9a0cb9cb3cbc"
+  }
+}

@@ -1,0 +1,230 @@
+[
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/iptables/data_stream/log/_dev/test/pipeline/test-iptables-raw.log",
+    "file": "corpus/linux_iptables-f902321c31.log",
+    "line": 27,
+    "text": "[7231651.123123] [RULE_IN-2001-A] IN=eth0 OUT=eth1 MAC=00:1b:11:bc:c7:ba:11:11:00:4a:b3:d0:08:00 SRC=10.10.10.10 DST=10.11.11.11 LEN=84 TOS=0x00 PREC=0x00 TTL=22 ID=13121 DF PROTO=UDP SPT=43304 DPT=51 LEN=22"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 1,
+    "text": "device=\"SFW\" date=2017-01-31 time=14:16:19 timezone=\"IST\" device_name=\"CR750iNG-XP\" device_id=C44313350024- P29PUA log_id=010101600001 log_type=\"Firewall\" log_component=\"Firewall Rule\" log_subtype=\"Allowed\" status=\"Allow\" priority=Information duration=30 fw_rule_id=2 policy_type=2 user_name=\"gaurav\" user_gp=\"Open Group\" iap=1 ips_policy_id=0 appfilter_policy_id=1 application=\"Youtube Video Streaming\" application_risk=3 application_technology=\"Browser Based\" application_category=\"Streaming Media\" in_interface=\"PortA\" out_interface=\"PortB\" src_mac=00:00:00:00:00:00 src_ip=10.198.47.71 src_country_code=R1 dst_ip=81.2.69.143 dst_country_code=USA protocol=\"UDP\" src_port=59859 dst_port=53 sent_pkts=1 recv_pkts=1 sent_bytes=77 recv_bytes=105 tran_src_ip=81.2.69.144 tran_src_port=0 tran_dst_ip= tran_dst_port=0 srczonetype=\"LAN\" srczone=\"LAN\" dstzonetype=\"WAN\" dstzone=\"WAN\" dir_disp=\"\" connevent=\"Stop\" connid=\"185246656\" vconnid=\"\" hb_health=\"No Heartbeat\""
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 2,
+    "text": "device=\"SFW\" date=2018-05-30 time=13:14:26 timezone=\"IST\" device_name=\"XG125w\" device_id=SFDemo-763180a log_id=010102600002 log_type=\"Firewall\" log_component=\"Firewall Rule\" log_subtype=\"Denied\" status=\"Deny\" priority=Information duration=0 fw_rule_id=1 policy_type=1 user_name=\"\" user_gp=\"\" iap=2 ips_policy_id=0 appfilter_policy_id=0 application=\"\" application_risk=0 application_technology=\"\" application_category=\"\" in_interface=\"Port1\" out_interface=\"Port2.531\" src_mac=b8:97:5a:5b:0f:fd src_ip=10.198.32.19 src_country_code= dst_ip=1.128.3.4 dst_country_code= protocol=\"ICMP\" icmp_type=8 icmp_code=0 sent_pkts=0 recv_pkts=0 sent_bytes=0 recv_bytes=0 tran_src_ip= tran_src_port=0 tran_dst_ip= tran_dst_port=0 srczonetype=\"\" srczone=\"\" dstzonetype=\"\" dstzone=\"\" dir_disp=\"\" connid=\"\" vconnid=\"\" hb_health=\"No Heartbeat\" message=\"\" appresolvedby=\"Signature"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 3,
+    "text": "device=\"SFW\" date=2018-06-01 time=10:55:41 timezone=\"BST\" device_name=\"XG310\" device_id=SFDemo-9a04c43 log_id=016602600003 log_type=\"Firewall\" log_component=\"Heartbeat\" log_subtype=\"Denied\" status=\"Deny\" priority=Information duration=0 fw_rule_id=16 policy_type=1 user_name=\"\" user_gp=\"\" iap=2 ips_policy_id=0 appfilter_policy_id=0 application=\"\" application_risk=0 application_technology=\"\" application_category=\"\" in_interface=\"Port3.611\" out_interface=\"\" src_mac=08:00:27:4c:49:e3 src_ip=10.198.37.57 src_country_code= dst_ip=175.16.199.1 dst_country_code= protocol=\"ICMP\" icmp_type=8 icmp_code=0 sent_pkts=0 recv_pkts=0 sent_bytes=0 recv_bytes=0 tran_src_ip= tran_src_port=0 tran_dst_ip= tran_dst_port=0 srczonetype=\"\" srczone=\"\" dstzonetype=\"\" dstzone=\"\" dir_disp=\"\" connid=\"\" vconnid=\"\" hb_health=\"Red\" message=\"\" appresolvedby=\"Signature\" app_is_cloud=0"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 4,
+    "text": "device=\"SFW\" date=2018-05-30 time=17:55:09 timezone=\"IST\" device_name=\"XG125w\" device_id=SFDemo-763180a log_id=018202500004 log_type=\"Firewall\" log_component=\"ICMP ERROR MESSAGE\" log_subtype=\"Denied\" status=\"Deny\" priority=Notice duration=0 fw_rule_id=1 policy_type=1 user_name=\"\" user_gp=\"\" iap=0 ips_policy_id=0 appfilter_policy_id=0 application=\"\" application_risk=0 application_technology=\"\" application_category=\"\" in_interface=\"Port2.531\" out_interface=\"\" src_mac=00:1a:8c:50:6a:8c src_ip=216.160.83.61 src_country_code= dst_ip=10.198.232.48 dst_country_code= protocol=\"ICMP\" icmp_type=11 icmp_code=0 sent_pkts=0 recv_pkts=0 sent_bytes=0 recv_bytes=0 tran_src_ip= tran_src_port=0 tran_dst_ip= tran_dst_port=0 srczonetype=\"\" srczone=\"\" dstzonetype=\"\" dstzone=\"\" dir_disp=\"\" connid=\"1084482152\" vconnid=\"\" hb_health=\" No Heartbeat\" message=\"\" appresolvedby=\"Signature\""
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 5,
+    "text": "device=\"SFW\" date=2018-05-30 time=18:03:43 timezone=\"IST\" device_name=\"XG125w\" device_id=SFDemo-763180a log_id=018201500005 log_type=\"Firewall\" log_component=\"ICMP ERROR MESSAGE\" log_subtype=\"Allowed\" status=\"Allow\" priority=Notice duration=0 fw_rule_id=1 policy_type=1 user_name=\"\" user_gp=\"\" iap=0 ips_policy_id=0 appfilter_policy_id=0 application=\"\" application_risk=0 application_technology=\"\" application_category=\"\" in_interface=\"Port2.531\" out_interface=\"\" src_mac=00:1a:8c:50:6a:8c src_ip=172.29.250.33 src_country_code= dst_ip=10.198.232.48 dst_country_code= protocol=\"ICMP\" icmp_type=11 icmp_code=0 sent_pkts=0 recv_pkts=0 sent_bytes=0 recv_bytes=0 tran_src_ip= tran_src_port=0 tran_dst_ip= tran_dst_port=0 srczonetype=\"\" srczone=\"\" dstzonetype=\"\" dstzone=\"\" dir_disp=\"\" connevent=\"Interim\" connid=\"14310965\" vconnid=\"\" hb_health=\"No Heartbeat\" message=\"\" appresolvedby=\"Signature\""
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 6,
+    "text": "device=\"SFW\" date=2018-06-01 time=10:57:55 timezone=\"BST\" device_name=\"XG310\" device_id=SFDemo-9a04c43 log_id=016602600006 log_type=\"Firewall\" log_component=\"Heartbeat\" log_subtype=\"Denied\" status=\"Deny\" priority=Information duration=0 fw_rule_id=16 policy_type=1 user_name=\"\" user_gp=\"\" iap=2 ips_policy_id=0 appfilter_policy_id=0 application=\"\" application_risk=0 application_technology=\"\" application_category=\"\" in_interface=\"Port3.611\" out_interface=\"\" src_mac=08:00:27:4c:49:e3 src_ip=10.198.37.57 src_country_code= dst_ip=10.198.32.19 dst_country_code= protocol=\"ICMP\" icmp_type=8 icmp_code=0 sent_pkts=0 recv_pkts=0 sent_bytes=0 recv_bytes=0 tran_src_ip= tran_src_port=0 tran_dst_ip= tran_dst_port=0 srczonetype=\"\" srczone=\"\" dstzonetype=\"\" dstzone=\"\" dir_disp=\"\" connid=\"\" vconnid=\"\" hb_health=\"Red\" message=\"\" appresolvedby=\"Signature\" app_is_cloud=0"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 7,
+    "text": "device=\"SFW\" date=2018-05-30 time=13:26:37 timezone=\"IST\" device_name=\"XG125w\" device_id=SFDemo-763180a log_id=010202601001 log_type=\"Firewall\" log_component=\"Invalid Traffic\" log_subtype=\"Denied\" status=\"Deny\" priority=Information duration=0 fw_rule_id=0 policy_type=0 user_name=\"\" user_gp=\"\" iap=0 ips_policy_id=0 appfilter_policy_id=0 application=\"\" application_risk=0 application_technology=\"\" application_category=\"\" in_interface=\"\" out_interface=\"\" src_mac= src_ip=10.198.32.19 src_country_code= dst_ip=1.128.3.4 dst_country_code= protocol=\"UDP\" src_port=1353 dst_port=0 sent_pkts=0 recv_pkts=0 sent_bytes=0 recv_bytes=0 tran_src_ip= tran_src_port=0 tran_dst_ip= tran_dst_port=0 srczonetype=\"\" srczone=\"\" dstzonetype=\"\" dstzone=\"\" dir_disp=\"\" connid=\"\" vconnid=\"\" hb_health=\"No Heartbeat\" message=\"Invalid UDP destination.\" appresolvedby=\"Signature\""
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 8,
+    "text": "device=\"SFW\" date=2018-06-04 time=17:20:24 timezone=\"IST\" device_name=\"XG125w\" device_id=SFDemo-763180a log_id=011402601301 log_type=\"Firewall\" log_component=\"Fragmented Traffic\" log_subtype=\"Denied\" status=\"Deny\" priority=Information duration=0 fw_rule_id=0 policy_type=0 user_name=\"\" user_gp=\"\" iap=0 ips_policy_id=0 appfilter_policy_id=0 application=\"\" application_risk=0 application_technology=\"\" application_category=\"\" in_interface=\"\" out_interface=\"\" src_mac= src_ip=0.0.0.0 src_country_code= dst_ip=0.0.0.0 dst_country_code= protocol=\"0\" src_port=0 dst_port=0 sent_pkts=0 recv_pkts=0 sent_bytes=0 recv_bytes=0 tran_src_ip= tran_src_port=0 tran_dst_ip= tran_dst_port=0 srczonetype=\"\" srczone=\"\" dstzonetype=\"\" dstzone=\"\" dir_disp=\"\" connid=\"\" vconnid=\"\" hb_health=\"No Heartbeat\" message=\"\" appresolvedby=\"Signature\""
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 9,
+    "text": "device=\"SFW\" date=2018-05-30 time=14:01:32 timezone=\"IST\" device_name=\"XG125w\" device_id=SFDemo-763180a log_id=010302602002 log_type=\"Firewall\" log_component=\"Appliance Access\" log_subtype=\"Denied\" status=\"Deny\" priority=Information duration=0 fw_rule_id=2 policy_type=0 user_name=\"\" user_gp=\"\" iap=0 ips_policy_id=0 appfilter_policy_id=0 application=\"\" application_risk=0 application_technology=\"\" application_category=\"\" in_interface=\"Port2.611\" out_interface=\"\" src_mac=c8:5b:76:ab:72:d3 src_ip=10.198.38.184 src_country_code= dst_ip=10.198.39.255 dst_country_code= protocol=\"UDP\" src_port=137 dst_port=137 sent_pkts=0 recv_pkts=0 sent_bytes=0 recv_bytes=0 tran_src_ip= tran_src_port=0 tran_dst_ip= tran_dst_port=0 srczonetype=\"\" srczone=\"\" dstzonetype=\"\" dstzone=\"\" dir_disp=\"\" connid=\"\" vconnid=\"\" hb_health=\"No Heartbeat\" message=\"\" appresolvedby=\"Signature\""
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 10,
+    "text": "device=\"SFW\" date=2018-05-30 time=14:17:17 timezone=\"IST\" device_name=\"XG125w\" device_id=SFDemo-763180a log_id=010402403001 log_type=\"Firewall\" log_component=\"DoS Attack\" log_subtype=\"Denied\" status=\"Deny\" priority=Warning duration=0 fw_rule_id=0 policy_type=0 user_name=\"\" user_gp=\"\" iap=0 ips_policy_id=0 appfilter_policy_id=0 application=\"\" application_risk=0 application_technology=\"\" application_category=\"\" in_interface=\"Port1\" out_interface=\"\" src_mac=b8:97:5a:5b:0f:fd src_ip=10.198.32.19 src_country_code= dst_ip=10.198.32.48 dst_country_code= protocol=\"TCP\" src_port=41960 dst_port=22 sent_pkts=0 recv_pkts=0 sent_bytes=0 recv_bytes=0 tran_src_ip= tran_src_port=0 tran_dst_ip= tran_dst_port=0 srczonetype=\"\" srczone=\"\" dstzonetype=\"\" dstzone=\"\" dir_disp=\"\" connid=\"\" vconnid=\"\" hb_health=\"No Heartbeat\" message=\"\" appresolvedby=\"Signature\""
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 11,
+    "text": "device=\"SFW\" date=2018-06-05 time=14:30:31 timezone=\"IST\" device_name=\"XG125w\" device_id=SFDemo-763180a log_id=010502604001 log_type=\"Firewall\" log_component=\"ICMP Redirection\" log_subtype=\"Denied\" status=\"Deny\" priority=Information duration=0 fw_rule_id=0 policy_type=0 user_name=\"\" user_gp=\"\" iap=0 ips_policy_id=0 appfilter_policy_id=0 application=\"\" application_risk=0 application_technology=\"\" application_category=\"\" in_interface=\"\" out_interface=\"\" src_mac= src_ip=10.198.37.23 src_country_code= dst_ip=10.198.36.48 dst_country_code= protocol=\"ICMP\" icmp_type=5 icmp_code=1 sent_pkts=0 recv_pkts=0 sent_bytes=0 recv_bytes=0 tran_src_ip= tran_src_port=0 tran_dst_ip= tran_dst_port=0 srczonetype=\"\" srczone=\"\" dstzonetype=\"\" dstzone=\"\" dir_disp=\"\" connid=\"\" vconnid=\"\" hb_health=\"No Heartbeat\" message=\"\" appresolvedby=\" Signature\""
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 12,
+    "text": "device=\"SFW\" date=2018-05-31 time=17:05:14 timezone=\"IST\" device_name=\"XG125w\" device_id=SFDemo-763180a log_id=010602605001 log_type=\"Firewall\" log_component=\"Source Routed\" log_subtype=\"Denied\" status=\"Deny\" priority=Information duration=0 fw_rule_id=1 policy_type=1 user_name=\"\" user_gp=\"\" iap=0 ips_policy_id=0 appfilter_policy_id=0 application=\"\" application_risk=0 application_technology=\"\" application_category=\"\" in_interface=\"\" out_interface=\"\" src_mac= src_ip=10.198.12.19 src_country_code= dst_ip=1.128.3.4 dst_country_code= protocol=\"TCP\" src_port=1571 dst_port=80 sent_pkts=0 recv_pkts=0 sent_bytes=0 recv_bytes=0 tran_src_ip= tran_src_port=0 tran_dst_ip= tran_dst_port=0 srczonetype=\"\" srczone=\"\" dstzonetype=\"\" dstzone=\"\" dir_disp=\"\" connid=\"\" vconnid=\"\" hb_health=\"No Heartbeat\" message=\"\" appresolvedby=\" Signature\""
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 13,
+    "text": "device=\"SFW\" date=2018-05-30 time=15:09:51 timezone=\"IST\" device_name=\"XG125w\" device_id=SFDemo-763180a log_id=011702605051 log_type=\"Firewall\" log_component=\"MAC Filter\" log_subtype=\"Denied\" status=\"Deny\" priority=Information duration=0 fw_rule_id=0 policy_type=0 user_name=\"\" user_gp=\"\" iap=0 ips_policy_id=0 appfilter_policy_id=0 application=\"\" application_risk=0 application_technology=\"\" application_category=\"\" in_interface=\"Port2.531\" out_interface=\"\" src_mac=1e:3a:5a:5b:23:ab src_ip=fe80::59f5:3ce8:c98e:5062 src_country_code= dst_ip=ff02::1:2 dst_country_code= protocol=\"UDP\" src_port=546 dst_port=547 sent_pkts=0 recv_pkts=0 sent_bytes=0 recv_bytes=0 tran_src_ip= tran_src_port=0 tran_dst_ip= tran_dst_port=0 srczonetype=\"\" srczone=\"\" dstzonetype=\"\" dstzone=\"\" dir_disp=\"\" connid=\"\" vconnid=\"\" hb_health=\"No Heartbeat\" message=\"\" appresolvedby=\"Signature\""
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 14,
+    "text": "device=\"SFW\" date=2018-05-30 time=15:12:45 timezone=\"IST\" device_name=\"XG125w\" device_id=SFDemo-763180a log_id=011802605101 log_type=\"Firewall\" log_component=\"IPMAC Filter\" log_subtype=\"Denied\" status=\"Deny\" priority=Information duration=0 fw_rule_id=0 policy_type=0 user_name=\"\" user_gp=\"\" iap=0 ips_policy_id=0 appfilter_policy_id=0 application=\"\" application_risk=0 application_technology=\"\" application_category=\"\" in_interface=\"Port1\" out_interface=\"\" src_mac=b8:97:5a:5b:0f:fd src_ip=10.198.32.15 src_country_code= dst_ip=216.160.83.57 dst_country_code= protocol=\"ICMP\" icmp_type=8 icmp_code=0 sent_pkts=0 recv_pkts=0 sent_bytes=0 recv_bytes=0 tran_src_ip= tran_src_port=0 tran_dst_ip= tran_dst_port=0 srczonetype=\"\" srczone=\"\" dstzonetype=\"\" dstzone=\"\" dir_disp=\"\" connid=\"\" vconnid=\"\" hb_health=\"No Heartbeat\" message=\"\" appresolvedby=\"Signature\""
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 15,
+    "text": "device=\"SFW\" date=2018-05-30 time=14:04:25 timezone=\"IST\" device_name=\"XG125w\" device_id=SFDemo-763180a log_id=011902605151 log_type=\"Firewall\" log_component=\"IP Spoof\" log_subtype=\"Denied\" status=\"Deny\" priority=Information duration=0 fw_rule_id=0 policy_type=0 user_name=\"\" user_gp=\"\" iap=0 ips_policy_id=0 appfilter_policy_id=0 application=\"\" application_risk=0 application_technology=\"\" application_category=\"\" in_interface=\"\" out_interface=\"\" src_mac= src_ip=169.254.234.5 src_country_code= dst_ip=127.0.0.1 dst_country_code= protocol=\"ICMP\" icmp_type=0 icmp_code=0"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/sophos/data_stream/xg/_dev/test/pipeline/test-sophos-18-5-firewall.log",
+    "file": "corpus/sophos_firewall-385e0cfa5f.log",
+    "line": 16,
+    "text": "device=\"SFW\" date=2020-06-05 time=03:45:23 timezone=\"CEST\" device_name=\"SF01V\" device_id=SFDemo-ta-vm-55 log_id=010101600001 log_type=\"Firewall\" log_component=\"Firewall Rule\" log_subtype=\"Allowed\" status=\"Allow\" priority=Information duration=0 fw_rule_id=5 nat_rule_id=2 policy_type=1 user_name=\"\" user_gp=\"\" iap=13 ips_policy_id=0 appfilter_policy_id=0 application=\"\" application_risk=0 application_technology=\"\" application_category=\"\" vlan_id=\"\" ether_type=Unknown (0x0000) bridge_name=\"\" bridge_display_name=\"\" in_interface=\"Port2\" in_display_interface=\"Port2\" out_interface=\"Port1\" out_display_interface=\"Port1\" src_mac=00:50:56:99:51:94 dst_mac=00:50:56:99:3D:AC src_ip=10.146.13.30 src_country_code= dst_ip=10.8.142.181 dst_country_code= protocol=\"TCP\" src_port=45294 dst_port=443 sent_pkts=0 recv_pkts=0 sent_bytes=0 recv_bytes=0 tran_src_ip=10.8.13.110 tran_src_port=0 tran_dst_ip= tran_dst_port=0 srczonetype=\" LAN\" srczone=\"LAN\" dstzonetype=\"WAN\" dstzone=\"WAN\" dir_disp=\"\" connevent=\"Start\" connid=\"2674291981\" vconnid=\"\" hb_health=\"No Heartbeat\" message=\"\" appresolvedby=\"Signature\" app_is_cloud=0 log_occurrence=1"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 1,
+    "text": "vectra_json_v2 -: {\"count\": 1436, \"version\": \"7.1\", \"detection_id\": 131, \"category\": \"COMMAND & CONTROL\", \"reason\":\"TEST\", \"severity\": 1.8, \"threat\": 18, \"certainty\": 21, \"d_type\": \"hidden_dns_tunnel_cnc\", \"d_type_vname\": \"Hidden DNS Tunnel\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"http_method\": \"put\", \"response_code\": \"200\", \"dvchost\": \"x29-1-37.sc.tvec\", \"href\": \"https://x29-1-37.sc.tvec/detections/131?detail_id=499\", \"dd_dst_ip\": \"89.160.20.112\", \"dd_dst_port\": 53, \"proxied_dst\":\"foo.com\", \"service_info\": \"[{\\\"count\\\": 278409, \\\"host_luid\\\": \\\"VwoPqKGG\\\", \\\"account_uid\\\": \\\"adm-roger@corp.example.com\\\"}, {\\\"count\\\": 230990, \\\"host_luid\\\": \\\"VboPqJ.p\\\", \\\"account_uid\\\": \\\"adm-eve@corp.example.com\\\"}, {\\\"count\\\": 228832, \\\"host_luid\\\": \\\"VmIPqJc9\\\", \\\"account_uid\\\": \\\"adm-kate@corp.example.com\\\"}]\", \"service_name\":\"ERMSRV/azure-replica-dc6.corp.example.com\", \"dst_ports\":\"4444\", \"tunnel_type\":\"type1\", \"dd_dst_dns\": \"abcdomain\", \"bytes_sent\":123, \"bytes_received\":234, \"dd_bytes_sent\": 216156, \"dd_bytes_rcvd\": 252056, \"host_name\": \"IP-89.160.20.112\", \"host_ip\": \"89.160.20.112\", \"dd_proto\": \"udp\", \"account_name\":\"deacon@lab.tme.local\", \"role\":\"DNS Server\", \"vectra_timestamp\": \"1676341882\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 2,
+    "text": "vectra_json_v2 -: {\"bytes_sent\": 30085, \"bytes_received\": 521525, \"dst_ports\": \"[445, 4444]\", \"version\": \"7.4\", \"detection_id\": 126, \"category\": \"LATERAL MOVEMENT\", \"severity\": \"8.8\", \"threat\": 88, \"certainty\": 88, \"d_type\": \"stage_loader\", \"d_type_vname\": \"Internal Stage Loader\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"dvchost\": \"x29-1-13.sc.tvec\", \"href\": \"https://x29-1-13.sc.tvec/detections/126?detail_id=840\", \"dd_dst_ip\": \"89.160.20.112\", \"dd_dst_port\": 445, \"dd_dst_dns\": \"\", \"dd_bytes_sent\": 0, \"dd_bytes_rcvd\": 0, \"host_name\": \"Deacon-desktop\", \"host_ip\": \"89.160.20.112\", \"dd_proto\": \"\", \"vectra_timestamp\": \"1678026758\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 3,
+    "text": "vectra_json_v2 -: {\"bytes_sent\": 18889, \"bytes_received\": 420544, \"dst_ports\": \"[445, 4444]\", \"version\": \"7.4\", \"detection_id\": 32, \"category\": \"LATERAL MOVEMENT\", \"severity\": \"8.9\", \"threat\": 89, \"certainty\": 92, \"d_type\": \"stage_loader\", \"d_type_vname\": \"Internal Stage Loader\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"dvchost\": \"x29-1-13.sc.tvec\", \"href\": \"https://x29-1-13.sc.tvec/detections/32?detail_id=754\", \"dd_dst_ip\": \"89.160.20.112\", \"dd_dst_port\": 445, \"dd_dst_dns\": \"\", \"dd_bytes_sent\": 0, \"dd_bytes_rcvd\": 0, \"host_name\": \"Piper-desktop\", \"host_ip\": \"89.160.20.112\", \"dd_proto\": \"\", \"vectra_timestamp\": \"1678020626\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 4,
+    "text": "vectra_json_v2 -: {\"bytes_sent\": 30801, \"bytes_received\": 521891, \"dst_ports\": \"[445, 4444]\", \"version\": \"7.4\", \"detection_id\": 126, \"category\": \"LATERAL MOVEMENT\", \"severity\": \"8.9\", \"threat\": 89, \"certainty\": 88, \"d_type\": \"stage_loader\", \"d_type_vname\": \"Internal Stage Loader\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"dvchost\": \"x29-1-13.sc.tvec\", \"href\": \"https://x29-1-13.sc.tvec/detections/126?detail_id=810\", \"dd_dst_ip\": \"89.160.20.112\", \"dd_dst_port\": 445, \"dd_dst_dns\": \"\", \"dd_bytes_sent\": 0, \"dd_bytes_rcvd\": 0, \"host_name\": \"Deacon-desktop\", \"host_ip\": \"89.160.20.112\", \"dd_proto\": \"\", \"vectra_timestamp\": \"1678026215\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 5,
+    "text": "vectra_json_v2 -: {\"version\": \"7.4\", \"detection_id\": 3, \"category\": \"INFO\", \"severity\": 0, \"threat\": 0, \"certainty\": 0, \"d_type\": \"si_novel_ports\", \"d_type_vname\": \"Novel External Destination Port\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"dvchost\": \"x29-1-13.sc.tvec\", \"href\": \"https://x29-1-13.sc.tvec/detections/3?detail_id=841\", \"dd_dst_ip\": \"89.160.20.112\", \"dd_dst_port\": 443, \"dd_dst_dns\": \"ts01-b.cloudsink.net\", \"dd_bytes_sent\": 333242, \"dd_bytes_rcvd\": 87541, \"host_name\": \"cs_client\", \"host_ip\": \"89.160.20.112\", \"dd_proto\": \"tcp\", \"vectra_timestamp\": \"1678026849\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 6,
+    "text": "vectra_json_v2 -: {\"num_attempts\": 512, \"dst_ips\": \"89.160.20.112/28, 67.43.156.0/24\", \"version\": \"7.4\", \"detection_id\": 120, \"category\": \"RECONNAISSANCE\", \"severity\": \"4.4\", \"threat\": 44, \"certainty\": 61, \"d_type\": \"port_sweep\", \"d_type_vname\": \"Port Sweep\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"dvchost\": \"x29-1-13.sc.tvec\", \"href\": \"https://x29-1-13.sc.tvec/detections/120?detail_id=792\", \"dd_dst_ip\": \"0.0.0.0\", \"dd_dst_port\": 445, \"dd_dst_dns\": \"\", \"dd_bytes_sent\": 0, \"dd_bytes_rcvd\": 0, \"host_name\": \"Deacon-desktop\", \"host_ip\": \"89.160.20.112\", \"dd_proto\": \"tcp\", \"vectra_timestamp\": \"1678024619\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 7,
+    "text": "vectra_json_v2 -: {\"num_attempts\": 489, \"dst_ips\": \"89.160.20.112/28\", \"version\": \"7.4\", \"detection_id\": 106, \"category\": \"RECONNAISSANCE\", \"severity\": \"6.0\", \"threat\": 60, \"certainty\": 80, \"d_type\": \"port_sweep\", \"d_type_vname\": \"Port Sweep\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"dvchost\": \"x29-1-13.sc.tvec\", \"href\": \"https://x29-1-13.sc.tvec/detections/106?detail_id=633\", \"dd_dst_ip\": \"0.0.0.0\", \"dd_dst_port\": 445, \"dd_dst_dns\": \"\", \"dd_bytes_sent\": 0, \"dd_bytes_rcvd\": 0, \"host_name\": \"IP-89.160.20.112\", \"host_ip\": \"89.160.20.112\", \"dd_proto\": \"tcp\", \"vectra_timestamp\": \"1677994466\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 8,
+    "text": "vectra_json_v2 -: {\"count\": 6, \"user_agent\":\"aws-cli/1.16.310 Python/3.8.1 Darwin/18.7.0 botocore/1.13.46\", \"accounts\": \"fguillot,guest\", \"shares\": \"\\\\\\\\81.2.69.142\\\\sysvol,nmap-share-test,\\\\\\\\81.2.69.142\\\\c$,\\\\\\\\81.2.69.142\\\\ipc$,\\\\\\\\81.2.69.142\\\\netlogon,\\\\\\\\81.2.69.142\\\\admin$\", \"version\": \"7.4\", \"detection_id\": 128, \"category\": \"RECONNAISSANCE\", \"severity\": \"7.0\", \"threat\": 70, \"certainty\": 10, \"d_type\": \"smb_enum_share\", \"d_type_vname\": \"File Share Enumeration\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"dvchost\": \"x29-1-13.sc.tvec\", \"href\": \"https://x29-1-13.sc.tvec/detections/128?detail_id=834\", \"dd_dst_ip\": \"89.160.20.112\", \"dd_dst_port\": 445, \"dd_dst_dns\": \"\", \"dd_bytes_sent\": 0, \"dd_bytes_rcvd\": 0, \"host_name\": \"dc2-aws-us-west-01\", \"host_ip\": \"89.160.20.112\", \"dd_proto\": \"\", \"vectra_timestamp\": \"1678026487\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 9,
+    "text": "vectra_json_v2 -: {\"count\": 1, \"version\": \"7.1\", \"detection_id\": 80, \"category\": \"BOTNET ACTIVITY\", \"severity\": 1.0, \"threat\": 10, \"certainty\": 90, \"d_type\": \"bitcoin\", \"d_type_vname\": \"Cryptocurrency Mining\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"dvchost\": \"x29-1-37.sc.tvec\", \"href\": \"https://x29-1-37.sc.tvec/detections/80?detail_id=302\", \"dd_dst_ip\": \"89.160.20.112\", \"dd_dst_port\": 80, \"dd_dst_dns\": \"api.groupfabric.com\", \"dd_bytes_sent\": 512, \"dd_bytes_rcvd\": 4323, \"host_name\": \"IP-89.160.20.112\", \"host_ip\": \"89.160.20.112\", \"dd_proto\": \"tcp\", \"vectra_timestamp\": \"1678014749\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 10,
+    "text": "vectra_json_v2 -: {\"version\": \"7.4\", \"detection_id\": 3, \"category\": \"INFO\", \"severity\": 0, \"threat\": 0, \"certainty\": 0, \"d_type\": \"si_novel_ports\", \"d_type_vname\": \"Novel External Destination Port\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"dvchost\": \"x29-1-13.sc.tvec\", \"href\": \"https://x29-1-13.sc.tvec/detections/3?detail_id=723\", \"dd_dst_ip\": \"89.160.20.112\", \"dd_dst_port\": 443, \"dd_dst_dns\": \"ts01-b.cloudsink.net\", \"dd_bytes_sent\": 298773, \"dd_bytes_rcvd\": 78811, \"host_name\": \"cs_client\", \"host_ip\": \"89.160.20.112\", \"dd_proto\": \"tcp\", \"vectra_timestamp\": \"1678014226\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 11,
+    "text": "vectra_json_v2 -: {\"base_object\": \"DC=corp,DC=example,DC=com\", \"request\": \"(&(objectCategory=person)(objectClass=user)(&(objectCategory=person)(objectClass=user)(&(samAccountType=805306368)(admincount=1))))\", \"response_code\": \"success\", \"count\": 67, \"detection_id\": 361, \"category\": \"RECONNAISSANCE\", \"severity\": \"2.4\", \"threat\": 24, \"certainty\": 25, \"d_type\": \"ldap_recon\", \"d_type_vname\": \"Suspicious LDAP Query\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"dvchost\": \"89.160.20.112\", \"href\": \"https://89.160.20.112/detections/361?detail_id=1252\", \"dd_dst_ip\": \"81.2.69.142\", \"dd_dst_port\": 389, \"dd_dst_dns\": \"\", \"dd_bytes_sent\": 0, \"dd_bytes_rcvd\": 275, \"host_name\": \"IP-81.2.69.142\", \"host_ip\": \"81.2.69.142\", \"dd_proto\": \"\", \"version\": \"7.6\", \"vectra_timestamp\": \"1682552348\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 12,
+    "text": "vectra_json -: {\"version\": \"7.8\", \"detection_id\": 10427, \"category\": \"LATERAL MOVEMENT\", \"severity\": 8.0, \"threat\": 80, \"certainty\": 95, \"d_type\": \"brute_force_i2i\", \"d_type_vname\": \"Brute-Force\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"dvchost\": \"89.160.20.112\", \"href\": \"https://89.160.20.112/detections/10427?detail_id=81308\", \"dd_dst_ip\": \"89.160.20.112\", \"dd_dst_port\": 443, \"dd_dst_dns\": \"\", \"dd_bytes_sent\": 0, \"dd_bytes_rcvd\": 0, \"host_name\": \"IP-89.160.20.112\", \"host_ip\": \"89.160.20.112\", \"dd_proto\": \"\", \"vectra_timestamp\": \"1703151131\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 13,
+    "text": "vectra_json -: {\"version\": \"7.8\", \"detection_id\": 3369, \"category\": \"INFO\", \"severity\": 0, \"threat\": 0, \"certainty\": 0, \"d_type\": \"si_novel_ports\", \"d_type_vname\": \"Novel External Destination Port\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"dvchost\": \"89.160.20.112\", \"href\": \"https://89.160.20.112/detections/3369?detail_id=81307\", \"dd_dst_ip\": \"89.160.20.112\", \"dd_dst_port\": 2652, \"dd_dst_dns\": \"\", \"dd_bytes_sent\": 10901301, \"dd_bytes_rcvd\": 1256615, \"host_name\": \"IP-89.160.20.112\", \"host_ip\": \"89.160.20.112\", \"dd_proto\": \"udp\", \"vectra_timestamp\": \"1703151070\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 14,
+    "text": "vectra_json -: {\"version\": \"7.8\", \"detection_id\": 3400, \"category\": \"RECONNAISSANCE\", \"severity\": 6.0, \"threat\": 60, \"certainty\": 80, \"d_type\": \"port_scan\", \"d_type_vname\": \"Port Scan\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"dvchost\": \"89.160.20.112\", \"href\": \"https://89.160.20.112/detections/3400?detail_id=81296\", \"dd_dst_ip\": \"89.160.20.112\", \"dd_dst_port\": 0, \"dd_dst_dns\": \"\", \"dd_bytes_sent\": 0, \"dd_bytes_rcvd\": 0, \"host_name\": \"IP-89.160.20.112\", \"host_ip\": \"89.160.20.112\", \"dd_proto\": \"tcp\", \"vectra_timestamp\": \"1703151039\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 15,
+    "text": "vectra_json -: {\"version\": \"7.8\", \"detection_id\": 3390, \"category\": \"EXFILTRATION\", \"severity\": 6.9, \"threat\": 69, \"certainty\": 73, \"d_type\": \"hidden_dns_tunnel_exfil\", \"d_type_vname\": \"Hidden DNS Tunnel\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"dvchost\": \"89.160.20.112\", \"href\": \"https://89.160.20.112/detections/3390?detail_id=81305\", \"dd_dst_ip\": \"89.160.20.112\", \"dd_dst_port\": 53, \"dd_dst_dns\": \"trendmicro.com\", \"dd_bytes_sent\": 182689, \"dd_bytes_rcvd\": 293832, \"host_name\": \"IP-89.160.20.112\", \"host_ip\": \"89.160.20.112\", \"dd_proto\": \"udp\", \"vectra_timestamp\": \"1703151039\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vectra_detect/data_stream/log/_dev/test/pipeline/test-host-detection.log",
+    "file": "corpus/vectra_detect-ce02550b1f.log",
+    "line": 16,
+    "text": "vectra_json -: {\"version\": \"7.8\", \"detection_id\": 23842, \"category\": \"BOTNET ACTIVITY\", \"severity\": 5.0, \"threat\": 50, \"certainty\": 95, \"d_type\": \"out_port_sweep\", \"d_type_vname\": \"Outbound Port Sweep\", \"triaged\": false, \"headend_addr\": \"89.160.20.112\", \"dvchost\": \"89.160.20.112\", \"href\": \"https://89.160.20.112/detections/23842?detail_id=81221\", \"dd_dst_ip\": \"0.0.0.0\", \"dd_dst_port\": 52311, \"dd_dst_dns\": \"\", \"dd_bytes_sent\": 0, \"dd_bytes_rcvd\": 0, \"host_name\": \"nuhiemvpapp01\", \"host_ip\": \"89.160.20.112\", \"dd_proto\": \"udp\", \"vectra_timestamp\": \"1703150143\"}"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vsphere/data_stream/log/_dev/test/pipeline/test-format-common.log",
+    "file": "corpus/vmware_vcenter-cb0ec9fdf4.log",
+    "line": 14,
+    "text": " (2021-09-06T14:40:29.190Z cpu3:2097472)]"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/vsphere/data_stream/log/_dev/test/pipeline/test-format-common.log",
+    "file": "corpus/vmware_vcenter-cb0ec9fdf4.log",
+    "line": 15,
+    "text": " (2021-09-06T14:40:29.190Z cpu3:2097472)']"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/fortinet_fortigate/data_stream/log/_dev/test/pipeline/test-fortinet.log",
+    "file": "additional/fortinet_fortigate-test-fortinet.log",
+    "line": 48,
+    "text": "date= desc=\"Object update request from device of FortiClient received\" msg=\"Send new version object to device (sn:FSAxxxxxxxxx, ip=127.0.0.1): objid=0000000000, curr_ver=00091.03310\""
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/haproxy/data_stream/log/_dev/test/pipeline/test-tcplog.log",
+    "file": "additional/haproxy-test-tcplog.log",
+    "line": 4,
+    "text": "10.0.1.1:63569 [14/Jun/2023:13:33:29.574] public_ssl be_tcp:eck:elasticsearch-ingest/pod:elasticsearch-es-hot-data-nodes-2:elasticsearch-es-ingest-nodes:https:10.142.10.10:9200 199/1/205 2635 -- 29/29/5/3/0 0/0"
+  },
+  {
+    "source": "https://raw.githubusercontent.com/elastic/integrations/337d3bb6b94b1c790428cab9c3718f76d576b67e/packages/haproxy/data_stream/log/_dev/test/pipeline/test-tcplog.log",
+    "file": "additional/haproxy-test-tcplog.log",
+    "line": 5,
+    "text": "172.21.0.1:52214 [12/Oct/2023:21:11:56.796] myfrontend webservers/s2 1/0/18391 11462 cD 1/1/0/0/0 0/0"
+  }
+]

@@ -1,0 +1,58 @@
+[
+  {
+    "text": "[foo bar=\"]",
+    "expected": "invalid",
+    "source": "syslog-ng-test_syslog_format.c",
+    "test": "test_sdata_invalid_value",
+    "line": 439
+  },
+  {
+    "text": "[foo bar=\"baz\"",
+    "expected": "invalid",
+    "source": "syslog-ng-test_syslog_format.c",
+    "test": "test_sdata_missing_closing_bracket",
+    "line": 534
+  },
+  {
+    "text": "[foo bar=\"baz\"]",
+    "expected": "canonical",
+    "source": "syslog-ng-test_syslog_format.c",
+    "test": "test_sdata_simple_id_and_param",
+    "line": 400
+  },
+  {
+    "text": "[foo bar=\"\\\"\"]",
+    "expected": "canonical",
+    "source": "syslog-ng-test_syslog_format.c",
+    "test": "test_sdata_param_value_escape_quote",
+    "line": 483
+  },
+  {
+    "text": "[foo bar=\"\\]\"]",
+    "expected": "canonical",
+    "source": "syslog-ng-test_syslog_format.c",
+    "test": "test_sdata_param_value_escape_bracket",
+    "line": 493
+  },
+  {
+    "text": "[foo bar=\"\\\\\"]",
+    "expected": "canonical",
+    "source": "syslog-ng-test_syslog_format.c",
+    "test": "test_sdata_param_value_escape_backslash",
+    "line": 503
+  },
+  {
+    "text": "[foo bar=baz]",
+    "expected": "opaque",
+    "source": "syslog-ng-test_syslog_format.c",
+    "test": "test_sdata_unquoted_value",
+    "line": 447
+  },
+  {
+    "text": "[Originator@6876 sub=Vimsvc.ha-eventmgr opID=esxui-13c6-6b16 sid=5214bde6 user=root]",
+    "expected": "opaque",
+    "source": "syslog-ng-test_syslog_format.c",
+    "test": "test_sdata_unquoted_value",
+    "line": 452
+  }
+]
