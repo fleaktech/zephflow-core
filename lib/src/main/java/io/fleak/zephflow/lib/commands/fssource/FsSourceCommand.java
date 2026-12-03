@@ -199,7 +199,7 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
       case "file" -> new LocalFsBackendConfig(config.getRoot());
       case "s3" -> s3BackendConfig(config.getBackendConfig(), jobContext);
       case "gs" -> gcsBackendConfig(config.getBackendConfig());
-      case "azblob" -> azureBackendConfig(config.getRoot(), config.getBackendConfig(), jobContext);
+      case "azblob" -> azureBackendConfig(config.getBackendConfig(), jobContext);
       case "sftp" ->
           SftpBackendConfig.from(config.getRoot(), config.getBackendConfig(), jobContext);
       default -> throw new IllegalArgumentException("Unsupported backend: " + config.getBackend());
@@ -233,9 +233,9 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
     return new GcsBackendConfig(serviceAccountJson);
   }
 
-  static AzureBackendConfig azureBackendConfig(
-      String root, Map<String, Object> backendConfigMap, JobContext jobContext) {
-    if (backendConfigMap == null) backendConfigMap = Map.of();
+  private static AzureBackendConfig azureBackendConfig(
+      java.util.Map<String, Object> backendConfigMap, JobContext jobContext) {
+    if (backendConfigMap == null) backendConfigMap = java.util.Map.of();
     String connectionString = (String) backendConfigMap.get("connectionString");
     if (connectionString != null && !connectionString.isBlank()) {
       return new AzureBackendConfig(connectionString, null, null);
@@ -245,33 +245,10 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
       io.fleak.zephflow.lib.credentials.UsernamePasswordCredential credential =
           io.fleak.zephflow.lib.utils.MiscUtils.lookupUsernamePasswordCredential(
               jobContext, credentialId);
-      String tenantId = (String) backendConfigMap.get("tenantId");
-      if (tenantId != null && !tenantId.isBlank()) {
-        // Entra ID: the credential is the app registration (clientId / clientSecret); the
-        // storage account is the one the root URL names.
-        return AzureBackendConfig.servicePrincipal(
-            accountNameFromRoot(root),
-            tenantId,
-            credential.getUsername(),
-            credential.getPassword());
-      }
       return new AzureBackendConfig(null, credential.getUsername(), credential.getPassword());
     }
     throw new IllegalArgumentException(
         "azblob backend requires either 'connectionString' or 'credentialId' in backendConfig");
-  }
-
-  /** {@code https://ACCOUNT.blob.core.windows.net/container/prefix} -> {@code ACCOUNT}. */
-  static String accountNameFromRoot(String root) {
-    String host = root == null ? null : java.net.URI.create(root.trim()).getHost();
-    int dot = host == null ? -1 : host.indexOf('.');
-    if (dot <= 0) {
-      throw new IllegalArgumentException(
-          "azblob root must look like https://<account>.blob.core.windows.net/<container>/...,"
-              + " got: "
-              + root);
-    }
-    return host.substring(0, dot);
   }
 
   @Override

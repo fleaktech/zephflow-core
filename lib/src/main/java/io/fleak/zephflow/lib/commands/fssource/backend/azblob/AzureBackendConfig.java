@@ -15,42 +15,5 @@ package io.fleak.zephflow.lib.commands.fssource.backend.azblob;
 
 import io.fleak.zephflow.lib.commands.fssource.api.FsBackendConfig;
 
-/**
- * How the azblob backend reaches the storage account. Exactly one of: a connection string; an
- * account name + key; or an Entra ID service principal ({@code tenantId}, {@code clientId}, {@code
- * clientSecret}) on {@code accountName}.
- */
-public record AzureBackendConfig(
-    String connectionString,
-    String accountName,
-    String accountKey,
-    String tenantId,
-    String clientId,
-    String clientSecret)
-    implements FsBackendConfig {
-
-  public AzureBackendConfig(String connectionString, String accountName, String accountKey) {
-    this(connectionString, accountName, accountKey, null, null, null);
-  }
-
-  public static AzureBackendConfig servicePrincipal(
-      String accountName, String tenantId, String clientId, String clientSecret) {
-    return new AzureBackendConfig(null, accountName, null, tenantId, clientId, clientSecret);
-  }
-
-  public boolean usesServicePrincipal() {
-    return tenantId != null && !tenantId.isBlank();
-  }
-
-  @Override
-  public String toString() {
-    // Never print the key, secret or connection string (it embeds the key).
-    return "AzureBackendConfig[accountName="
-        + accountName
-        + ", tenantId="
-        + tenantId
-        + ", clientId="
-        + clientId
-        + "]";
-  }
-}
+public record AzureBackendConfig(String connectionString, String accountName, String accountKey)
+    implements FsBackendConfig {}

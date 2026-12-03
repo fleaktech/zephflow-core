@@ -29,7 +29,7 @@ import java.util.HashMap;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
-/** Which Azure client the sink builds for each way of authenticating. */
+/** Which Azure client the sink builds, and how it names blobs. */
 class AzureBlobSinkCommandTest {
 
   private static final Map<String, Object> JSON_LINES =
@@ -41,31 +41,6 @@ class AzureBlobSinkCommandTest {
     run(factory, Map.of("containerName", "logs", "credentialId", "cred1", "encoding", JSON_LINES));
 
     verify(factory).createBlobServiceClientFromAccountKey("principal", "secret");
-    verify(factory, never())
-        .createBlobServiceClientFromClientSecret(
-            anyString(), anyString(), anyString(), anyString());
-  }
-
-  @Test
-  void tenantIdBuildsAnEntraIdClientOnTheNamedAccount() throws Exception {
-    AzureClientFactory factory = factory();
-    run(
-        factory,
-        Map.of(
-            "containerName",
-            "logs",
-            "credentialId",
-            "cred1",
-            "tenantId",
-            "tenant-1",
-            "accountName",
-            "fleakstorage",
-            "encoding",
-            JSON_LINES));
-
-    verify(factory)
-        .createBlobServiceClientFromClientSecret("fleakstorage", "tenant-1", "principal", "secret");
-    verify(factory, never()).createBlobServiceClientFromAccountKey(anyString(), anyString());
   }
 
   @Test
@@ -81,9 +56,6 @@ class AzureBlobSinkCommandTest {
     BlobServiceClient service = mock();
     when(service.getBlobContainerClient(anyString())).thenReturn(mock(BlobContainerClient.class));
     when(factory.createBlobServiceClientFromAccountKey(anyString(), anyString()))
-        .thenReturn(service);
-    when(factory.createBlobServiceClientFromClientSecret(
-            anyString(), anyString(), anyString(), anyString()))
         .thenReturn(service);
     return factory;
   }

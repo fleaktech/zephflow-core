@@ -127,13 +127,6 @@ public class AzureBlobSinkCommand extends SimpleSinkCommand<RecordFleakData> {
     }
     UsernamePasswordCredential credential =
         lookupUsernamePasswordCredential(jobContext, config.getCredentialId());
-    if (StringUtils.isNotBlank(config.getTenantId())) {
-      return azureClientFactory.createBlobServiceClientFromClientSecret(
-          config.getAccountName(),
-          config.getTenantId(),
-          credential.getUsername(),
-          credential.getPassword());
-    }
     return azureClientFactory.createBlobServiceClientFromAccountKey(
         credential.getUsername(), credential.getPassword());
   }

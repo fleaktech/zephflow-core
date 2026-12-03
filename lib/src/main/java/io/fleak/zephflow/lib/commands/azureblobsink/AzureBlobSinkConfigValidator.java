@@ -63,14 +63,6 @@ public class AzureBlobSinkConfigValidator implements ConfigValidator {
                           of(field), "Either connectionString or credentialId must be provided"))
               .toList());
     }
-    if (StringUtils.isBlank(config.getConnectionString())
-        && StringUtils.isNotBlank(config.getTenantId())) {
-      require(
-          StringUtils.isNotBlank(config.getAccountName()),
-          of("accountName"),
-          "accountName is required when tenantId is set.",
-          "accountName is required with tenantId");
-    }
 
     if (config.getBatchSize() != null) {
       require(

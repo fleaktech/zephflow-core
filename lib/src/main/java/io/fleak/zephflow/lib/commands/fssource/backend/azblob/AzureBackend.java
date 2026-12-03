@@ -48,10 +48,6 @@ public final class AzureBackend implements FsBackend {
     if (cfg.connectionString() != null && !cfg.connectionString().isBlank()) {
       return FACTORY.createBlobServiceClientFromConnectionString(cfg.connectionString());
     }
-    if (cfg.usesServicePrincipal()) {
-      return FACTORY.createBlobServiceClientFromClientSecret(
-          cfg.accountName(), cfg.tenantId(), cfg.clientId(), cfg.clientSecret());
-    }
     return FACTORY.createBlobServiceClientFromAccountKey(cfg.accountName(), cfg.accountKey());
   }
 }

@@ -73,16 +73,6 @@ class AzureBlobSinkConfigValidatorTest {
   }
 
   @Test
-  void entraIdNeedsTheAccountName() {
-    Map<String, Object> config = config(Map.of("format", JSON_LINES));
-    config.put("tenantId", "tenant-1");
-    assertRefused(config, "accountName is required with tenantId");
-
-    config.put("accountName", "fleakstorage");
-    assertAccepted(config);
-  }
-
-  @Test
   void nonPositiveFlushIntervalIsRefused() {
     Map<String, Object> config = config(Map.of("format", JSON_LINES));
     config.put("flushIntervalMillis", 0);

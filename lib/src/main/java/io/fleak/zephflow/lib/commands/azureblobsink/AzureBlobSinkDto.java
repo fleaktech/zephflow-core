@@ -24,10 +24,8 @@ public interface AzureBlobSinkDto {
   String DEFAULT_BLOB_NAME_PREFIX = "events";
 
   /**
-   * Where and how to write. Auth, first match wins: {@code connectionString}; {@code tenantId} +
-   * {@code accountName} + {@code credentialId} (an Entra ID service principal: username = client
-   * ID, password = client secret); {@code credentialId} alone (username = storage account name,
-   * password = account key).
+   * Where and how to write. Auth: {@code connectionString}, else {@code credentialId} (username =
+   * storage account name, password = account key).
    */
   @Data
   @Builder
@@ -41,12 +39,6 @@ public interface AzureBlobSinkDto {
 
     /** ID of a stored UsernamePasswordCredential; see the class doc for what it holds. */
     private String credentialId;
-
-    /** Storage account name. Required with {@code tenantId}. */
-    private String accountName;
-
-    /** Entra ID tenant. When set, {@code credentialId} is a service principal. */
-    private String tenantId;
 
     /** Folder inside the container. Defaults to {@link #DEFAULT_BLOB_NAME_PREFIX}. */
     private String blobNamePrefix;
