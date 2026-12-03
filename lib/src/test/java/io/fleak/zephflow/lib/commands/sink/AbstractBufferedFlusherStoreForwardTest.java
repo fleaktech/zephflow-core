@@ -82,7 +82,7 @@ class AbstractBufferedFlusherStoreForwardTest {
   @Test
   void timerFlushWithADestinationFailureStoresTheRecords(@TempDir Path dir) throws Exception {
     FakeFlusher flusher = new FakeFlusher(10);
-    ChronicleStoreForward store = store(dir, 1_000_000);
+    ChronicleStoreForward store = store(dir, 1_000_000, flusher);
     enable(flusher, store);
     store.start(replayTarget(flusher));
     flusher.failure = new IOException("connection refused");
@@ -105,7 +105,7 @@ class AbstractBufferedFlusherStoreForwardTest {
   void closeTimeFlushWithADestinationFailureKeepsTheRecordsOnDisk(@TempDir Path dir)
       throws Exception {
     FakeFlusher flusher = new FakeFlusher(10);
-    ChronicleStoreForward store = store(dir, 1_000_000);
+    ChronicleStoreForward store = store(dir, 1_000_000, flusher);
     enable(flusher, store);
     store.start(replayTarget(flusher));
     flusher.initialize();
@@ -118,7 +118,7 @@ class AbstractBufferedFlusherStoreForwardTest {
     assertEquals(new Counts(0, 0, 0, 2, 0, 0), counts());
     assertFalse(lostRecordsLogged());
     List<RecordFleakData> delivered = new CopyOnWriteArrayList<>();
-    ChronicleStoreForward reopened = store(dir, 1_000_000);
+    ChronicleStoreForward reopened = store(dir, 1_000_000, flusher);
     reopened.start(delivered::addAll);
     await(() -> !reopened.isBuffering());
     assertEquals(List.of(record(1), record(2)), delivered);
@@ -128,7 +128,7 @@ class AbstractBufferedFlusherStoreForwardTest {
   @Test
   void recordProblemIsCountedAndNotStored(@TempDir Path dir) throws Exception {
     FakeFlusher flusher = new FakeFlusher(10);
-    ChronicleStoreForward store = store(dir, 1_000_000);
+    ChronicleStoreForward store = store(dir, 1_000_000, flusher);
     enable(flusher, store);
     store.start(replayTarget(flusher));
     flusher.failure = new IllegalArgumentException("malformed record");
@@ -146,7 +146,7 @@ class AbstractBufferedFlusherStoreForwardTest {
   @Test
   void batchesWhileBufferingAreStoredBehindTheBacklog(@TempDir Path dir) throws Exception {
     FakeFlusher flusher = new FakeFlusher(10);
-    ChronicleStoreForward store = store(dir, 1_000_000);
+    ChronicleStoreForward store = store(dir, 1_000_000, flusher);
     enable(flusher, store);
     CountDownLatch destinationBack = new CountDownLatch(1);
     SinkStoreForward.ReplayTarget target = replayTarget(flusher);
@@ -176,7 +176,7 @@ class AbstractBufferedFlusherStoreForwardTest {
   @Test
   void recordsTheFullStoreCannotTakeAreErrors(@TempDir Path dir) throws Exception {
     FakeFlusher flusher = new FakeFlusher(2);
-    ChronicleStoreForward store = store(dir, 20);
+    ChronicleStoreForward store = store(dir, 20, flusher);
     enable(flusher, store);
     store.start(replayTarget(flusher));
     flusher.failure = new IOException("connection refused");
@@ -196,22 +196,26 @@ class AbstractBufferedFlusherStoreForwardTest {
   void recordErrorsOfADestinationFailureStayErrorsAndTheRestIsStored(@TempDir Path dir)
       throws Exception {
     FakeFlusher flusher = new FakeFlusher(2);
-    ChronicleStoreForward store = store(dir, 1_000_000);
+    ChronicleStoreForward store = store(dir, 1_000_000, flusher);
     enable(flusher, store);
     store.start(replayTarget(flusher));
-    ErrorOutput rejected = new ErrorOutput(record(1), "missing __raw__");
-    flusher.failure =
-        new DestinationFailureException(new IOException("no such bucket"), List.of(rejected));
+    try {
+      ErrorOutput rejected = new ErrorOutput(record(1), "missing __raw__");
+      flusher.failure =
+          new DestinationFailureException(new IOException("no such bucket"), List.of(rejected));
 
-    SimpleSinkCommand.FlushResult result = flusher.flush(events(1, 2), Map.of());
+      SimpleSinkCommand.FlushResult result = flusher.flush(events(1, 2), Map.of());
 
-    assertEquals(new SimpleSinkCommand.FlushResult(0, 0, List.of(rejected)), result);
-    assertEquals(new Counts(0, 0, 0, 1, 0, 0), counts());
-    flusher.failure = null;
-    await(() -> !store.isBuffering());
-    assertEquals(List.of(record(2)), flusher.sentRecords());
-    store.close();
-    flusher.close();
+      assertEquals(new SimpleSinkCommand.FlushResult(0, 0, List.of(rejected)), result);
+      await(() -> flusher.sendAttempts.get() >= 3 || dropped.total() > 0);
+      assertEquals(new Counts(0, 0, 0, 1, 0, 0), counts());
+      flusher.failure = null;
+      await(() -> !store.isBuffering());
+      assertEquals(List.of(record(2)), flusher.sentRecords());
+    } finally {
+      store.close();
+      flusher.close();
+    }
   }
 
   @Test
@@ -270,10 +274,10 @@ class AbstractBufferedFlusherStoreForwardTest {
         (event, ts) -> event, sinkOutput, outputSize, sinkError, preprocessError);
   }
 
-  private ChronicleStoreForward store(Path dir, long maxBytes) {
+  private ChronicleStoreForward store(Path dir, long maxBytes, FakeFlusher flusher) {
     return new ChronicleStoreForward(
         new ChronicleStoreForward.Config(dir, maxBytes, 50, 10, "node"),
-        IO_IS_DESTINATION::isDestinationFailure,
+        flusher::keepsForReplay,
         buffered,
         replayed,
         dropped);
