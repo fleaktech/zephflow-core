@@ -102,6 +102,8 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         processFetchedData(
             convertedResults, sourceEventAcceptor, committer, dlqWriter, encoder, commitStrategy);
       }
+    } catch (DeliveryNotConfirmedException e) {
+      throw e;
     } catch (Exception e) {
       log.error("Fleak Source unexpected exception", e);
     } finally {

@@ -137,7 +137,6 @@ public final class KafkaClientProperties {
     props.put(ProducerConfig.BUFFER_MEMORY_CONFIG, "67108864");
     props.put(ProducerConfig.COMPRESSION_TYPE_CONFIG, "lz4");
     props.put(ProducerConfig.ACKS_CONFIG, waitForBrokerAcks ? "all" : "1");
-    props.put(ProducerConfig.RETRIES_CONFIG, "3");
     props.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, "5");
     return props;
   }
@@ -145,13 +144,16 @@ public final class KafkaClientProperties {
   private static void enableIdempotenceIfConfigurationAllows(Properties producerProperties) {
     Object acks = producerProperties.get(ProducerConfig.ACKS_CONFIG);
     Integer retries = producerPropertyAsInteger(producerProperties, ProducerConfig.RETRIES_CONFIG);
+    // Unset retries means Kafka's default: retry until delivery.timeout.ms expires.
+    boolean retriesEnabled =
+        !producerProperties.containsKey(ProducerConfig.RETRIES_CONFIG)
+            || (retries != null && retries > 0);
     Integer maxInFlightRequests =
         producerPropertyAsInteger(
             producerProperties, ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION);
     boolean idempotenceSupported =
         ("all".equals(acks) || "-1".equals(acks))
-            && retries != null
-            && retries > 0
+            && retriesEnabled
             && maxInFlightRequests != null
             && maxInFlightRequests <= 5
             && !producerProperties.containsKey(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG);

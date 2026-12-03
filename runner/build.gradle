@@ -1,5 +1,6 @@
 dependencies {
   api project(":lib")
+  testImplementation libs.kafka.clients
 }
 
 tasks.named('test') {

@@ -19,6 +19,7 @@ import static io.fleak.zephflow.runner.DagResult.sinkResultToOutputEvent;
 
 import com.google.common.base.Preconditions;
 import io.fleak.zephflow.api.CommitBarrierSink;
+import io.fleak.zephflow.api.DeliveryNotConfirmedException;
 import io.fleak.zephflow.api.EndOfInputFlushable;
 import io.fleak.zephflow.api.ExecutionContext;
 import io.fleak.zephflow.api.KeyedStatefulCommand;
@@ -329,10 +330,8 @@ public class NoSourceDagRunner {
       }
       try {
         sink.awaitDeliveryConfirmation();
-      } catch (NodeExecutionException e) {
-        throw e;
       } catch (Exception e) {
-        throw new NodeExecutionException(node.getId(), command.commandName(), e.getMessage(), e);
+        throw new DeliveryNotConfirmedException(node.getId(), e);
       }
     }
   }

@@ -1449,9 +1449,8 @@ class NoSourceDagRunnerTest {
         mock(ScalarSinkCommand.class, withSettings().extraInterfaces(CommitBarrierSink.class));
     when(barrierSink.isInitialized()).thenReturn(true);
     when(barrierSink.commandName()).thenReturn(SINK_CMD_NAME);
-    doThrow(new IllegalStateException("not acknowledged"))
-        .when((CommitBarrierSink) barrierSink)
-        .awaitDeliveryConfirmation();
+    IllegalStateException notAcknowledged = new IllegalStateException("not acknowledged");
+    doThrow(notAcknowledged).when((CommitBarrierSink) barrierSink).awaitDeliveryConfirmation();
     Dag<OperatorCommand> dag =
         new Dag<>(
             List.of(Node.<OperatorCommand>builder().id(SINK_ID).nodeContent(barrierSink).build()),
@@ -1464,9 +1463,11 @@ class NoSourceDagRunnerTest {
             mockCounters,
             false);
 
-    NodeExecutionException thrown =
-        assertThrows(NodeExecutionException.class, noSourceDagRunner::awaitDeliveryConfirmation);
+    DeliveryNotConfirmedException thrown =
+        assertThrows(
+            DeliveryNotConfirmedException.class, noSourceDagRunner::awaitDeliveryConfirmation);
 
     assertEquals(SINK_ID, thrown.getNodeId());
+    assertSame(notAcknowledged, thrown.getCause());
   }
 }
