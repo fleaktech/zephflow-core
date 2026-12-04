@@ -19,6 +19,7 @@ import static io.fleak.zephflow.runner.DagResult.sinkResultToOutputEvent;
 
 import com.google.common.base.Preconditions;
 import io.fleak.zephflow.api.CommitBarrierSink;
+import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.DeliveryNotConfirmedException;
 import io.fleak.zephflow.api.EndOfInputFlushable;
 import io.fleak.zephflow.api.ExecutionContext;
@@ -323,13 +324,27 @@ public class NoSourceDagRunner {
   }
 
   public void awaitDeliveryConfirmation() {
+    forEachInitializedBarrierSink(CommitBarrierSink::awaitDeliveryConfirmation);
+  }
+
+  public DeliveryCheck markDelivery() {
+    List<DeliveryCheck> checks = new ArrayList<>();
+    forEachInitializedBarrierSink(sink -> checks.add(sink.markDelivery()));
+    return DeliveryCheck.allOf(checks);
+  }
+
+  private interface BarrierSinkAction {
+    void apply(CommitBarrierSink sink) throws Exception;
+  }
+
+  private void forEachInitializedBarrierSink(BarrierSinkAction action) {
     for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
       OperatorCommand command = node.getNodeContent();
       if (!(command instanceof CommitBarrierSink sink) || !command.isInitialized()) {
         continue;
       }
       try {
-        sink.awaitDeliveryConfirmation();
+        action.apply(sink);
       } catch (Exception e) {
         throw new DeliveryNotConfirmedException(node.getId(), e);
       }

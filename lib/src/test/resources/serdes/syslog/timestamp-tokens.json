@@ -1,0 +1,12 @@
+[
+  {
+    "text": "Dec  3 09:10:12,987",
+    "source": "syslog-ng-test_scan_timestamp.c",
+    "line": 149
+  },
+  {
+    "text": "Dec  3 09:10:12 2019 ",
+    "source": "syslog-ng-test_scan_timestamp.c",
+    "line": 152
+  }
+]

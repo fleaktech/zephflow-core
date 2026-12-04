@@ -57,6 +57,7 @@ class KafkaSourceCommitTest {
             .toList();
     when(consumer.poll(Duration.ofMillis(1000)))
         .thenReturn(new ConsumerRecords<>(Map.of(PARTITION, polled)));
+    when(consumer.assignment()).thenReturn(Set.of(PARTITION));
     KafkaSourceFetcher fetcher =
         new KafkaSourceFetcher(consumer, null, BatchCommitStrategy.ofBatchSize(100));
 

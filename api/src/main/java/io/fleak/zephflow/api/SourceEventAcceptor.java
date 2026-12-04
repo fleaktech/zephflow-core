@@ -27,4 +27,14 @@ public interface SourceEventAcceptor extends Consumer<List<RecordFleakData>> {
    * in which case the source must stop without committing and let the exception end the run.
    */
   default void beforeCommit() {}
+
+  /**
+   * Called when the source reaches a read position it can commit later, after newer fetches. The
+   * returned check reports when the records handed over so far have reached their sinks; the source
+   * commits the position only then. Throws as {@link #beforeCommit} does.
+   */
+  default DeliveryCheck markDelivery() {
+    beforeCommit();
+    return DeliveryCheck.DELIVERED;
+  }
 }

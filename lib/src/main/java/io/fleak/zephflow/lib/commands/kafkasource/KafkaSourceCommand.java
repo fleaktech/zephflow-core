@@ -107,7 +107,8 @@ public class KafkaSourceCommand extends SimpleSourceCommand<SerializedEvent> {
     var monitoring = kafkaConsumerClientFactory.createAndStartHealthMonitor(consumerProps);
 
     CommitStrategy commitStrategy = createCommitStrategy(config);
-    return new KafkaSourceFetcher(consumer, monitoring, commitStrategy);
+    return new KafkaSourceFetcher(
+        consumer, monitoring, commitStrategy, KafkaHeaderMetadata::fromHeaders);
   }
 
   private RawDataConverter<SerializedEvent> createRawDataConverter(KafkaSourceDto.Config config) {

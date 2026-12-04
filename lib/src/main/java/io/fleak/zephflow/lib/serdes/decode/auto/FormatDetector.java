@@ -46,11 +46,14 @@ public final class FormatDetector {
       }
     } catch (IOException | IllegalArgumentException exception) {
     }
-    String syslogBody = LogRecognition.syslogBody(content);
-    if (LogRecognition.cef(content) || (syslogBody != null && LogRecognition.cef(syslogBody))) {
+    if (LogRecognition.cef(content)) {
       return textual(DetectedFormat.SYSLOG_CEF, text);
     }
-    if (syslogBody != null) {
+    var syslog = LogRecognition.syslog(content);
+    if (syslog != null) {
+      if (syslog.bodyStart() >= 0 && LogRecognition.cef(content.substring(syslog.bodyStart()))) {
+        return textual(DetectedFormat.SYSLOG_CEF, text);
+      }
       return textual(DetectedFormat.SYSLOG_PLAIN, text);
     }
     if (YamlRecognition.matches(content, text.getBytes(StandardCharsets.UTF_8).length)) {

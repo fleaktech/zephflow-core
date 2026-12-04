@@ -28,8 +28,8 @@ import java.util.Locale;
 /**
  * What the run stats file carries. A null backlog, partition count or consumed count means unknown;
  * consumedRecords counts every record the source has consumed since the run started. The buffer is
- * PENDING while any sink's store-and-forward buffer holds records, and WAITING_FOR_SPACE while a
- * writer is blocked on a full one.
+ * PENDING while any sink's store-and-forward buffer or in-memory batch holds undelivered records,
+ * and WAITING_FOR_SPACE while a writer is blocked on a full store.
  */
 public record RunStats(
     List<SourceStats> sources,
@@ -96,7 +96,9 @@ public record RunStats(
       if (storeForward.isWaitingForSpace()) {
         return BufferState.WAITING_FOR_SPACE;
       }
-      if (storeForward.isBuffering() || storeForward.pendingRecords() > 0) {
+      if (storeForward.isBuffering()
+          || storeForward.pendingRecords() > 0
+          || (sinkContext.flusher() != null && sinkContext.flusher().undeliveredRecords() > 0)) {
         state = BufferState.PENDING;
       }
     }

@@ -76,4 +76,29 @@ public interface Fetcher<T> extends Closeable {
       commit();
     }
   }
+
+  /**
+   * A committer whose read positions can still be committed after newer fetches. A position may
+   * cover only the partitions read since the one taken before it, so the source commits every
+   * position in the order taken, each once the sinks have delivered every record before it; a sink
+   * that holds records in memory never has them committed away.
+   */
+  interface PositionCommitter extends Committer {
+
+    /**
+     * The read position just past the first {@code handledRecords} records of the latest fetch.
+     * Called on the fetching thread; the position is committed later on the same thread.
+     */
+    Position positionThrough(int handledRecords);
+
+    @Override
+    default void commitThrough(int handledRecords) throws Exception {
+      positionThrough(handledRecords).commit();
+    }
+  }
+
+  @FunctionalInterface
+  interface Position {
+    void commit() throws Exception;
+  }
 }

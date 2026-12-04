@@ -102,6 +102,62 @@ class LowMemoryDecodeTest {
   }
 
   @Test
+  void automaticSyslogFileFarLargerThanTheHeap() {
+    String line = "Nov 23 10:00:01 host app[123]: msg=x: y,\"" + PAD + "\n";
+    long records = TARGET_BYTES / line.length();
+    assertEquals(
+        Map.of("Decoded", records),
+        count(
+            decoder("{\"format\":{\"type\":\"auto\"}}"),
+            generated(records, index -> line, "", ""),
+            LIMITS));
+  }
+
+  @Test
+  void automaticOversizedSyslogKeepsTheNextRecord() {
+    InputStream input =
+        generated(
+            TARGET_BYTES / 1000,
+            index -> "a".repeat(1000),
+            "Nov 23 10:00:01 host app: msg=x: y,\"",
+            "\nNov 23 10:00:02 host app: next\n");
+    assertEquals(
+        Map.of("Oversized", 1L, "Decoded", 1L),
+        count(decoder("{\"format\":{\"type\":\"auto\"}}"), input, LIMITS));
+  }
+
+  @Test
+  void automaticCefValidationBeyondBudgetDoesNotRetainTheBody() {
+    for (String prefix : List.of("", "Nov 23 10:00:00 host app: first\n")) {
+      InputStream input =
+          generated(
+              TARGET_BYTES / 1000,
+              index -> "a".repeat(1000),
+              prefix + "2026-11-03T10:11:12Z h CEF:0|v|p|1|id|n|5|msg=x: y,\"",
+              "\nNov 23 10:00:02 host app: next\n");
+      assertEquals(
+          Map.of("Oversized", 1L, "Decoded", prefix.isEmpty() ? 1L : 2L),
+          count(decoder("{\"format\":{\"type\":\"auto\"}}"), input, LIMITS));
+    }
+  }
+
+  @Test
+  void automaticStructuredCefHeaderFarLargerThanTheHeap() {
+    InputStream input =
+        generated(
+            TARGET_BYTES / 34,
+            index -> {
+              String identifier = Long.toHexString(index);
+              return "[id" + "0".repeat(30 - identifier.length()) + identifier + "]";
+            },
+            "2026-11-03T10:11:12Z h CEF:0|v|p|1|id|n|5|msg=a,\" b c ",
+            "\nNov 23 10:00:02 host app: next\n");
+    assertEquals(
+        Map.of("Oversized", 1L, "Decoded", 1L),
+        count(decoder("{\"format\":{\"type\":\"auto\"}}"), input, LIMITS));
+  }
+
+  @Test
   void jsonArrayFarLargerThanTheHeap() {
     long records = TARGET_BYTES / 220;
     InputStream input =
