@@ -28,4 +28,15 @@ public interface CommitBarrierSink {
    * @throws Exception if some write may not have been delivered and the source must not commit
    */
   void awaitDeliveryConfirmation() throws Exception;
+
+  /**
+   * Marks every write made so far, for a source that commits the matching read position only once
+   * the returned check reports them delivered. The default waits for confirmation now.
+   *
+   * @throws Exception if some write may not have been delivered and the source must not commit
+   */
+  default DeliveryCheck markDelivery() throws Exception {
+    awaitDeliveryConfirmation();
+    return DeliveryCheck.DELIVERED;
+  }
 }

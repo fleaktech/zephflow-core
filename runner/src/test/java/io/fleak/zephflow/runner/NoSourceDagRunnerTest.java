@@ -1444,6 +1444,29 @@ class NoSourceDagRunnerTest {
   }
 
   @Test
+  void markDelivery_combinesTheMarksOfInitializedCommitBarrierSinks() throws Exception {
+    ScalarSinkCommand barrierSink =
+        mock(ScalarSinkCommand.class, withSettings().extraInterfaces(CommitBarrierSink.class));
+    ScalarSinkCommand idleBarrierSink =
+        mock(ScalarSinkCommand.class, withSettings().extraInterfaces(CommitBarrierSink.class));
+    DeliveryCheck pending = mock(DeliveryCheck.class);
+    when(barrierSink.isInitialized()).thenReturn(true);
+    when(((CommitBarrierSink) barrierSink).markDelivery()).thenReturn(pending);
+    Dag<OperatorCommand> dag =
+        new Dag<>(
+            List.of(
+                Node.<OperatorCommand>builder().id(SINK_ID).nodeContent(barrierSink).build(),
+                Node.<OperatorCommand>builder().id(NODE_ID_2).nodeContent(idleBarrierSink).build()),
+            List.of());
+    noSourceDagRunner =
+        new NoSourceDagRunner(edgesFromSource, dag, mockMetricProvider, mockCounters, false);
+
+    assertSame(pending, noSourceDagRunner.markDelivery());
+
+    verify((CommitBarrierSink) idleBarrierSink, never()).markDelivery();
+  }
+
+  @Test
   void deliveryConfirmation_failureNamesTheSinkNode() throws Exception {
     ScalarSinkCommand barrierSink =
         mock(ScalarSinkCommand.class, withSettings().extraInterfaces(CommitBarrierSink.class));

@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.commands.sink;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
+import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.execution.EffectOutcome;
@@ -61,6 +62,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   protected final FleakCounter sinkErrorCounter;
 
   private BufferedWriter<Pair<RecordFleakData, T>> bufferedWriter;
+  private final DeliveryTracker<Pair<RecordFleakData, T>> deliveryTracker = new DeliveryTracker<>();
   private volatile SinkStoreForward storeForward = SinkStoreForward.noop();
   private volatile DestinationFailureClassifier destinationFailureClassifier;
   private volatile boolean closing;
@@ -284,6 +286,8 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     // Ensure BufferedWriter is initialized (lazy initialization for tests that don't call init)
     ensureBufferedWriterInitialized();
 
+    // Tracked before buffering, so a commit barrier never sees a buffered record as delivered
+    deliveryTracker.accepted(preparedInputEvents.rawAndPreparedList());
     // Add to buffer without auto-flush (we control when to flush)
     bufferedWriter.write(preparedInputEvents.rawAndPreparedList(), false);
 
@@ -379,8 +383,40 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     }
     List<Pair<RecordFleakData, T>> pending = swapBufferIfNotEmpty();
     if (!pending.isEmpty()) {
-      handleOutOfBandFlushErrors(storeBatch(pending, List.of()));
+      try {
+        handleOutOfBandFlushErrors(storeBatch(pending, List.of()));
+      } finally {
+        deliveryTracker.finished(pending);
+      }
     }
+  }
+
+  @Override
+  public final DeliveryCheck markDelivery() {
+    long mark = deliveryTracker.mark();
+    if (deliveryTracker.isDeliveredThrough(mark)) {
+      return DeliveryCheck.DELIVERED;
+    }
+    return new DeliveryCheck() {
+      @Override
+      public boolean isDelivered() {
+        return deliveryTracker.isDeliveredThrough(mark);
+      }
+
+      @Override
+      public void awaitDelivered() throws InterruptedException {
+        List<Pair<RecordFleakData, T>> held = swapBufferIfNotEmpty();
+        if (!held.isEmpty()) {
+          executeScheduledFlushInternal(held);
+        }
+        deliveryTracker.awaitDeliveredThrough(mark);
+      }
+    };
+  }
+
+  @Override
+  public final int undeliveredRecords() {
+    return deliveryTracker.undeliveredRecords();
   }
 
   public final SinkStoreForward.ReplayTarget replayTarget(
@@ -532,18 +568,21 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     if (batch.isEmpty()) {
       return new SimpleSinkCommand.FlushResult(0, 0, List.of());
     }
-
-    if (storesFailures() && storeForward.isBuffering()) {
-      return storeBatch(batch, List.of());
-    }
-
-    log.info("Flushing {} records", batch.size());
-
-    beforeWrite();
     try {
-      return doFlushWithRecovery(batch);
+      if (storesFailures() && storeForward.isBuffering()) {
+        return storeBatch(batch, List.of());
+      }
+
+      log.info("Flushing {} records", batch.size());
+
+      beforeWrite();
+      try {
+        return doFlushWithRecovery(batch);
+      } finally {
+        afterWrite();
+      }
     } finally {
-      afterWrite();
+      deliveryTracker.finished(batch);
     }
   }
 

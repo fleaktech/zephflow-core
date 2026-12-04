@@ -171,22 +171,26 @@ public final class KafkaSourceFetcher implements Fetcher<SerializedEvent> {
 
   @Override
   public Committer committer() {
-    return new Committer() {
+    return new PositionCommitter() {
       @Override
       public void commit() {
         consumer.commitAsync(COMMIT_CALLBACK);
       }
 
       @Override
-      public void commitThrough(int handledRecords) {
+      public Position positionThrough(int handledRecords) {
         Map<TopicPartition, OffsetAndMetadata> next = new HashMap<>();
         for (int i = 0; i < handledRecords; i++) {
           next.put(fetchedPartitions.get(i), new OffsetAndMetadata(fetchedOffsets[i] + 1));
         }
-        if (!next.isEmpty()) {
-          consumer.commitAsync(next, COMMIT_CALLBACK);
-          committedOffsets.putAll(next);
-        }
+        return () -> {
+          // Committed after the sinks deliver, by when a rebalance may have moved a partition away
+          next.keySet().retainAll(consumer.assignment());
+          if (!next.isEmpty()) {
+            consumer.commitAsync(next, COMMIT_CALLBACK);
+            committedOffsets.putAll(next);
+          }
+        };
       }
     };
   }

@@ -164,17 +164,18 @@ public class AzureEventHubSourceFetcher implements Fetcher<SerializedEvent> {
 
   @Override
   public Committer committer() {
-    return new Committer() {
+    return new PositionCommitter() {
       @Override
       public void commit() {
         markHandled(progress.rest());
-        checkpointHandled();
+        checkpoint(takeHandled());
       }
 
       @Override
-      public void commitThrough(int handledRecords) {
+      public Position positionThrough(int handledRecords) {
         markHandled(progress.through(handledRecords));
-        checkpointHandled();
+        List<EventContext> handled = takeHandled();
+        return () -> checkpoint(handled);
       }
     };
   }
@@ -186,14 +187,19 @@ public class AzureEventHubSourceFetcher implements Fetcher<SerializedEvent> {
     }
   }
 
-  private void checkpointHandled() {
-    for (EventContext eventContext : latestCheckpointByPartition.values()) {
+  private List<EventContext> takeHandled() {
+    List<EventContext> handled = List.copyOf(latestCheckpointByPartition.values());
+    latestCheckpointByPartition.clear();
+    return handled;
+  }
+
+  private void checkpoint(List<EventContext> handled) {
+    for (EventContext eventContext : handled) {
       eventContext.updateCheckpoint();
       checkpointedByPartition.put(
           eventContext.getPartitionContext().getPartitionId(),
           eventContext.getEventData().getSequenceNumber());
     }
-    latestCheckpointByPartition.clear();
     updateBacklog();
   }
 
