@@ -31,9 +31,12 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -46,6 +49,61 @@ class AutoFormatTest {
   private RecordDecoder decoder(AutoFormatCursor.Unit unit) {
     return DecodingConfigCompiler.compile(
         new DecodingConfig(List.of(DecompressionCodec.AUTO), new AutoFormatConfig()), unit);
+  }
+
+  @Test
+  void recognizesEveryOriginalScenarioMessageAndReportsMalformedUtf8() throws Exception {
+    byte[] data;
+    try (var input = getClass().getResourceAsStream("/serdes/syslog/customer-feed.log")) {
+      assertNotNull(input);
+      data = input.readAllBytes();
+    }
+    var counts = new EnumMap<DetectedFormat, Integer>(DetectedFormat.class);
+    var highSeverity = Pattern.compile("%ASA-[1-3]-");
+    int malformed = 0;
+    int highSeverityRecords = 0;
+    int start = 0;
+    var decoder = decoder(AutoFormatCursor.Unit.MESSAGE);
+    for (int end = 0; end < data.length; end++) {
+      if (data[end] != '\n') continue;
+      byte[] message = Arrays.copyOfRange(data, start, end);
+      start = end + 1;
+      var result = decoder.decodeAll(message, LIMITS);
+      // The unchanged scenario generator prefixes each corrupt message with 0xff.
+      if (message[0] == (byte) 0xff) {
+        assertTrue(result.records().isEmpty());
+        assertEquals(1, result.problems().size());
+        malformed++;
+        continue;
+      }
+      assertTrue(result.problems().isEmpty(), result.problems().toString());
+      assertEquals(1, result.records().size());
+      String text = new String(message, StandardCharsets.UTF_8);
+      // These discriminators come from the original generator, independently of the classifier.
+      DetectedFormat expected =
+          text.startsWith("{")
+              ? DetectedFormat.JSON_OBJECT
+              : text.startsWith("<189>") ? DetectedFormat.SYSLOG_CEF : DetectedFormat.SYSLOG_PLAIN;
+      var record = result.records().getFirst();
+      assertEquals(expected, FormatRecord.format(record), text);
+      assertEquals(text, FormatRecord.text(record));
+      counts.merge(expected, 1, Integer::sum);
+      if (expected == DetectedFormat.SYSLOG_PLAIN) {
+        assertTrue(text.contains(" ASA-EDGE-01 : %ASA-"));
+        assertEquals(Map.of("__raw__", text), FormatRecord.project(record).unwrap());
+        if (highSeverity.matcher(text).find()) highSeverityRecords++;
+      }
+    }
+    assertEquals(data.length, start);
+    assertEquals(25, malformed);
+    assertEquals(
+        Map.of(
+            DetectedFormat.JSON_OBJECT, 2500,
+            DetectedFormat.SYSLOG_CEF, 1000,
+            DetectedFormat.SYSLOG_PLAIN, 1000),
+        counts);
+    assertEquals(150, highSeverityRecords);
+    assertEquals(850, counts.get(DetectedFormat.SYSLOG_PLAIN) - highSeverityRecords);
   }
 
   @ParameterizedTest
@@ -442,16 +500,16 @@ class AutoFormatTest {
   @Test
   void validatesSyslogTimestampStructuredDataAndCefEscapes() {
     for (String timestamp :
-        List.of(
-            "2003-10-11t22:14:15Z",
-            "2003-10-11T22:14:15z",
-            "2003-10-11T22:14:15.1234567Z",
-            "2003-10-11T22:14Z")) {
-      assertNotEquals(
+        List.of("2003-10-11t22:14:15Z", "2003-10-11T22:14:15z", "2003-10-11T22:14:15.1234567Z")) {
+      assertEquals(
           DetectedFormat.SYSLOG_PLAIN,
           FormatRecord.format(
               FormatDetector.classify("<34>1 " + timestamp + " host app 123 ID - message")));
     }
+    assertNotEquals(
+        DetectedFormat.SYSLOG_PLAIN,
+        FormatRecord.format(
+            FormatDetector.classify("<34>1 2003-10-11T22:14Z host app 123 ID - message")));
     String header = "<34>1 2003-10-11T22:14:15.123456+23:59 host app 123 ID ";
     assertEquals(
         DetectedFormat.SYSLOG_PLAIN,

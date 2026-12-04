@@ -19,6 +19,8 @@ import java.net.InetAddress;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SecurityUtilsTest {
 
@@ -41,6 +43,38 @@ class SecurityUtilsTest {
     assertFalse(SecurityUtils.isUrlAllowed("http://172.16.0.1"));
   }
 
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "http://169.254.169.254/latest/meta-data",
+        "http://169.254.170.2/",
+        "http://[fe80::1]/",
+        "http://[fd00:ec2::254]/",
+        "http://[fc00::1]/",
+        "http://100.64.0.1/",
+        "http://100.127.255.254/",
+        "http://[::ffff:169.254.169.254]/",
+        "http://[::ffff:a9fe:a9fe]/",
+        "http://[::a9fe:a9fe]/",
+        "http://[64:ff9b::a9fe:a9fe]/",
+        "http://2852039166/",
+        "http://224.0.0.1/",
+        "http://168.63.129.16/",
+        "http://0.0.0.0/",
+        "http://[::1]/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://[64:ff9b::a00:1]/",
+      })
+  void refusesNonPublicAddresses(String url) {
+    assertFalse(SecurityUtils.isUrlAllowed(url));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"http://8.8.8.8/", "https://[2606:4700:4700::1111]/"})
+  void allowsPublicAddressLiterals(String url) {
+    assertTrue(SecurityUtils.isUrlAllowed(url));
+  }
+
   @Test
   @DisplayName("Test isUrlAllowed with invalid URLs")
   void testIsUrlAllowed_InvalidUrls() {
@@ -51,20 +85,63 @@ class SecurityUtilsTest {
     assertFalse(SecurityUtils.isUrlAllowed(null));
   }
 
-  @Test
-  @DisplayName("Test isIpPrivate with private IPs")
-  void testIsIpPrivate_PrivateIPs() throws Exception {
-    assertTrue(SecurityUtils.isIpPrivate(InetAddress.getByName("127.0.0.1")));
-    assertTrue(SecurityUtils.isIpPrivate(InetAddress.getByName("10.0.0.1")));
-    assertTrue(SecurityUtils.isIpPrivate(InetAddress.getByName("192.168.1.1")));
-    assertTrue(SecurityUtils.isIpPrivate(InetAddress.getByName("172.16.0.1")));
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "127.0.0.1",
+        "10.0.0.1",
+        "192.168.1.1",
+        "172.16.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "168.63.129.16",
+        "0.1.2.3",
+        "240.0.0.1",
+        "fe80::1",
+        "fc00::1",
+        "::a9fe:a9fe",
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b:1::a9fe:a9fe",
+        "64:ff9b:1:ffff::1",
+        "ff02::1",
+      })
+  void isPublicRefusesNonPublicAddress(String literal) throws Exception {
+    assertFalse(SecurityUtils.isPublic(InetAddress.getByName(literal)));
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "8.8.8.8",
+        "1.1.1.1",
+        "93.184.216.34",
+        "100.128.0.1",
+        "172.32.0.1",
+        "2606:4700:4700::1111",
+        "64:ff9b::808:808"
+      })
+  void isPublicAllowsPublicAddress(String literal) throws Exception {
+    assertTrue(SecurityUtils.isPublic(InetAddress.getByName(literal)));
   }
 
   @Test
-  @DisplayName("Test isIpPrivate with public IPs")
-  void testIsIpPrivate_PublicIPs() throws Exception {
-    assertFalse(SecurityUtils.isIpPrivate(InetAddress.getByName("8.8.8.8"))); // Google DNS
-    assertFalse(SecurityUtils.isIpPrivate(InetAddress.getByName("1.1.1.1"))); // Cloudflare DNS
-    assertFalse(SecurityUtils.isIpPrivate(InetAddress.getByName("93.184.216.34"))); // example.com
+  void areAllPublicRefusesWhenAnyAddressIsNonPublic() throws Exception {
+    InetAddress[] addresses = {
+      InetAddress.getByName("8.8.8.8"), InetAddress.getByName("169.254.169.254")
+    };
+    assertFalse(SecurityUtils.areAllPublic(addresses));
+  }
+
+  @Test
+  void areAllPublicAllowsWhenEveryAddressIsPublic() throws Exception {
+    InetAddress[] addresses = {
+      InetAddress.getByName("8.8.8.8"), InetAddress.getByName("2606:4700:4700::1111")
+    };
+    assertTrue(SecurityUtils.areAllPublic(addresses));
+  }
+
+  @Test
+  void areAllPublicRefusesEmptyResolution() {
+    assertFalse(SecurityUtils.areAllPublic(new InetAddress[0]));
   }
 }

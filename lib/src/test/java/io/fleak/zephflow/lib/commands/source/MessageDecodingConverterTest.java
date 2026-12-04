@@ -244,12 +244,21 @@ class MessageDecodingConverterTest {
             Map.of("header", payload));
     SerializedEvent objectForArray = message("{\"id\":\"" + payload + "\"}");
 
-    List<String> output =
-        completeLogOutputOf(
+    List<LogEvent> events =
+        completeLogEventsOf(
             () -> {
               convert(JSON_LINES, badLine);
+              LogManager.getLogger("unrelated-background-logger").trace("unrelated background log");
               convert(jsonArray, objectForArray);
             });
+    List<String> output =
+        events.stream().map(MessageDecodingConverterTest::completeLogOutput).toList();
+    String converterLoggerName = MessageDecodingConverter.class.getName();
+    List<String> converterOutput =
+        events.stream()
+            .filter(event -> converterLoggerName.equals(event.getLoggerName()))
+            .map(MessageDecodingConverterTest::completeLogOutput)
+            .toList();
 
     assertEquals(
         List.of(
@@ -259,7 +268,8 @@ class MessageDecodingConverterTest {
             "failed to deserialize event ("
                 + objectForArray.value().length
                 + " bytes): MALFORMED json message: IllegalArgumentException"),
-        output);
+        converterOutput);
+    assertTrue(output.contains("unrelated background log"), output.toString());
     assertTrue(output.stream().noneMatch(line -> line.contains(payload)), output.toString());
   }
 
@@ -268,7 +278,7 @@ class MessageDecodingConverterTest {
    * appender sits on the root and on every logger that does not pass events up, so each event
    * reaches it once.
    */
-  private static List<String> completeLogOutputOf(Runnable action) {
+  private static List<LogEvent> completeLogEventsOf(Runnable action) {
     LoggerContext loggerContext = (LoggerContext) LogManager.getContext(false);
     Configuration configuration = loggerContext.getConfiguration();
     List<LoggerConfig> loggerConfigs = new ArrayList<>(configuration.getLoggers().values());
@@ -276,7 +286,7 @@ class MessageDecodingConverterTest {
       loggerConfigs.add(configuration.getRootLogger());
     }
     Map<LoggerConfig, Level> originalLevels = new HashMap<>();
-    List<String> output = new CopyOnWriteArrayList<>();
+    List<LogEvent> events = new CopyOnWriteArrayList<>();
     AbstractAppender appender =
         new AbstractAppender(
             "complete-log-capture",
@@ -286,11 +296,7 @@ class MessageDecodingConverterTest {
             Property.EMPTY_ARRAY) {
           @Override
           public void append(LogEvent event) {
-            output.add(
-                event.getMessage().getFormattedMessage()
-                    + (event.getThrown() == null
-                        ? ""
-                        : "\n" + ExceptionUtils.getStackTrace(event.getThrown())));
+            events.add(event.toImmutable());
           }
         };
     appender.start();
@@ -312,7 +318,12 @@ class MessageDecodingConverterTest {
       loggerContext.updateLoggers();
       appender.stop();
     }
-    return List.copyOf(output);
+    return List.copyOf(events);
+  }
+
+  private static String completeLogOutput(LogEvent event) {
+    return event.getMessage().getFormattedMessage()
+        + (event.getThrown() == null ? "" : "\n" + ExceptionUtils.getStackTrace(event.getThrown()));
   }
 
   @Test

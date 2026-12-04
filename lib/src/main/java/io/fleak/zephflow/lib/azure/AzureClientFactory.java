@@ -21,6 +21,7 @@ import com.azure.storage.common.StorageSharedKeyCredential;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.ConnectionPool;
 import okhttp3.Dispatcher;
@@ -29,6 +30,7 @@ import okhttp3.OkHttpClient;
 @Slf4j
 public class AzureClientFactory {
 
+  private static final Pattern ACCOUNT_NAME = Pattern.compile("[a-z0-9]{3,24}");
   private static final HttpClient HTTP_CLIENT = buildDaemonHttpClient();
 
   private static HttpClient buildDaemonHttpClient() {
@@ -62,6 +64,10 @@ public class AzureClientFactory {
 
   public BlobServiceClient createBlobServiceClientFromAccountKey(
       String accountName, String accountKey) {
+    if (accountName == null || !ACCOUNT_NAME.matcher(accountName).matches()) {
+      throw new IllegalArgumentException(
+          "The Azure Storage account name must be 3 to 24 lowercase letters or digits.");
+    }
     log.info("Creating Azure BlobServiceClient for account: {}", accountName);
     StorageSharedKeyCredential credential = new StorageSharedKeyCredential(accountName, accountKey);
     return new BlobServiceClientBuilder()
