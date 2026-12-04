@@ -22,6 +22,7 @@ import io.fleak.zephflow.api.CommitBarrierSink;
 import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.DeliveryNotConfirmedException;
 import io.fleak.zephflow.api.EndOfInputFlushable;
+import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.ExecutionContext;
 import io.fleak.zephflow.api.KeyedStatefulCommand;
 import io.fleak.zephflow.api.OperatorCommand;
@@ -557,6 +558,7 @@ public class NoSourceDagRunner {
         // Write to sink
         ScalarSinkCommand.SinkResult result =
             sinkCommand.writeToSink(events, runContext.callingUser, executionContext);
+        claimFailuresOfThisRun(currentNodeId, events, result, runContext);
         RecordFleakData sinkOutputEvent = sinkResultToOutputEvent(result);
         runContext.dagResult.handleNodeResult(
             runContext.callingUserTag,
@@ -587,6 +589,44 @@ public class NoSourceDagRunner {
         String.format(
             "encountered unsupported command at downstream node: id=%s, commandName=%s",
             currentNodeId, command.commandName()));
+  }
+
+  /**
+   * A buffered sink's flush also sends records of earlier writes. Those handed over earlier in this
+   * run, by another branch of the same input, fail this run. The rest came from inputs that were
+   * already handled and committed, so they are lost like an out-of-band flush's.
+   */
+  private void claimFailuresOfThisRun(
+      String nodeId,
+      List<RecordFleakData> events,
+      ScalarSinkCommand.SinkResult result,
+      RunContext runContext) {
+    Set<RecordFleakData> writtenThisRun =
+        runContext.sinkInputsByNodeId.computeIfAbsent(
+            nodeId, id -> Collections.newSetFromMap(new IdentityHashMap<>()));
+    if (result.getEarlierWriteFailureEvents().isEmpty()) {
+      writtenThisRun.addAll(events);
+      return;
+    }
+    List<ErrorOutput> failuresOfThisRun = new ArrayList<>(result.getFailureEvents());
+    List<ErrorOutput> lostFailures = new ArrayList<>();
+    for (ErrorOutput failure : result.getEarlierWriteFailureEvents()) {
+      if (writtenThisRun.contains(failure.inputEvent())) {
+        failuresOfThisRun.add(failure);
+      } else {
+        lostFailures.add(failure);
+      }
+    }
+    writtenThisRun.addAll(events);
+    result.setFailureEvents(failuresOfThisRun);
+    result.setEarlierWriteFailureEvents(new ArrayList<>());
+    if (!lostFailures.isEmpty()) {
+      log.error(
+          "Flush on node {} failed for {} records of earlier inputs. Records lost: {}",
+          nodeId,
+          lostFailures.size(),
+          lostFailures.getFirst().errorMessage());
+    }
   }
 
   private void processBoundedEvent(
@@ -1088,5 +1128,8 @@ public class NoSourceDagRunner {
     NoSourceDagRunner.DagRunConfig runConfig;
     BoundedExecution bounded;
     String bindingId;
+
+    /** The records each sink received in this run, by identity. */
+    @Builder.Default Map<String, Set<RecordFleakData>> sinkInputsByNodeId = new HashMap<>();
   }
 }

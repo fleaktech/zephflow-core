@@ -751,6 +751,73 @@ class NoSourceDagRunnerTest {
           "errorByStep map should be empty when includeErrorByStep=false");
     }
 
+    /**
+     * Two branches of one input reach the same sink. The second write's flush returns a failure for
+     * {@code earlierRecord}, as a buffered sink reports records of earlier writes.
+     */
+    private NoSourceDagRunner runnerWhoseSecondSinkWriteFailsAnEarlierRecord(
+        Optional<RecordFleakData> earlierRecord) {
+      when(mockScalarCmd2.process(anyList(), eq(CALLING_USER), any(ExecutionContext.class)))
+          .thenAnswer(
+              invocation ->
+                  new ScalarCommand.ProcessResult(
+                      List.of(createEvent("transformed")), Collections.emptyList()));
+      List<List<RecordFleakData>> writes = new ArrayList<>();
+      when(mockSinkCmd.writeToSink(anyList(), eq(CALLING_USER), any(ExecutionContext.class)))
+          .thenAnswer(
+              invocation -> {
+                List<RecordFleakData> events = invocation.getArgument(0);
+                writes.add(events);
+                var result =
+                    new ScalarSinkCommand.SinkResult(
+                        events.size(), events.size(), Collections.emptyList());
+                if (writes.size() == 2) {
+                  RecordFleakData failed = earlierRecord.orElse(writes.getFirst().getFirst());
+                  result.setEarlierWriteFailureEvents(
+                      new ArrayList<>(List.of(createError(failed, "flush failed"))));
+                }
+                return result;
+              });
+      edgesFromSource =
+          List.of(
+              Edge.builder().from(SOURCE_NODE_ID).to(NODE_ID_1).build(),
+              Edge.builder().from(SOURCE_NODE_ID).to(NODE_ID_2).build());
+      List<Node<OperatorCommand>> nodes =
+          List.of(
+              Node.<OperatorCommand>builder().id(NODE_ID_1).nodeContent(mockScalarCmd1).build(),
+              Node.<OperatorCommand>builder().id(NODE_ID_2).nodeContent(mockScalarCmd2).build(),
+              Node.<OperatorCommand>builder().id(SINK_ID).nodeContent(mockSinkCmd).build());
+      List<Edge> edges =
+          List.of(
+              Edge.builder().from(NODE_ID_1).to(SINK_ID).build(),
+              Edge.builder().from(NODE_ID_2).to(SINK_ID).build());
+      return new NoSourceDagRunner(
+          edgesFromSource, new Dag<>(nodes, edges), mockMetricProvider, mockCounters, true);
+    }
+
+    @Test
+    void aFlushFailureOfARecordFromAnotherBranchOfTheSameInputFailsTheRun() {
+      noSourceDagRunner = runnerWhoseSecondSinkWriteFailsAnEarlierRecord(Optional.empty());
+
+      NodeExecutionException exception =
+          assertThrows(
+              NodeExecutionException.class,
+              () -> noSourceDagRunner.run(inputEvents, CALLING_USER, runConfigIncludeAll));
+
+      assertEquals(SINK_ID, exception.getNodeId());
+      assertEquals("flush failed", exception.getMessage());
+    }
+
+    @Test
+    void aFlushFailureOfARecordFromAnEarlierInputDoesNotFailTheRun() {
+      noSourceDagRunner =
+          runnerWhoseSecondSinkWriteFailsAnEarlierRecord(Optional.of(createEvent("event1")));
+
+      DagResult result = noSourceDagRunner.run(inputEvents, CALLING_USER, runConfigIncludeAll);
+
+      assertFalse(result.hasFailure());
+    }
+
     private ScalarSinkCommand throwingSink(String commandName, RuntimeException toThrow) {
       ScalarSinkCommand sink = mock(ScalarSinkCommand.class);
       lenient().when(sink.commandName()).thenReturn(commandName);
