@@ -13,13 +13,13 @@
  */
 package io.fleak.zephflow.lib.serdes.decode;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.fail;
+import static org.junit.jupiter.api.Assertions.*;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import io.fleak.zephflow.lib.serdes.decode.auto.AutoFormatCursor;
+import io.fleak.zephflow.lib.serdes.decode.auto.FormatRecord;
 import io.fleak.zephflow.lib.serdes.decode.config.AutoFormatConfig;
 import io.fleak.zephflow.lib.serdes.decode.config.DecodingConfig;
 import io.fleak.zephflow.lib.serdes.decode.config.DecodingConfigCompiler;
@@ -63,7 +63,7 @@ class AutoFramingSnapshotTest {
   private static final boolean UPDATE = Boolean.getBoolean("autoframing.snapshot.update");
   private static final int INLINE_RECORD_CHARACTERS = 2048;
 
-  /** Ends a run that does not end by itself (malformed UTF-16 repeats its input today). */
+  /** Bounds a regression that does not reach the end of its input. */
   private static final int MAXIMUM_OUTCOMES = 100;
 
   private static final Map<String, DecodeLimits> PROFILES =
@@ -242,6 +242,61 @@ class AutoFramingSnapshotTest {
   @ParameterizedTest
   @MethodSource("cases")
   void autoFramingMatchesExpected(Case c) throws IOException {
+    assertMatchesExpected(c);
+  }
+
+  @Test
+  void malformedUtf16EndsWithOneFailure() throws IOException {
+    Case malformed =
+        cases()
+            .map(arguments -> (Case) arguments.get()[0])
+            .filter(c -> c.name().equals("utf16_malformed_surrogate"))
+            .findFirst()
+            .orElseThrow();
+    assertEquals(34_004, malformed.content().length);
+    assertEquals(
+        "c9739a4866d3e7ee575978be8093ff6d6e173b7e9f3e6d0f31177e270c6d858e",
+        sha256(malformed.content()));
+    List<String> originalLines =
+        ("\uFEFF" + new String(variedLines(0, 24, 500), StandardCharsets.UTF_8)).lines().toList();
+    for (var profile : malformed.profiles().entrySet()) {
+      for (boolean trickle : List.of(false, true)) {
+        String context = profile.getKey() + ", trickle=" + trickle;
+        try (RecordCursor cursor =
+            DECODER.open(
+                () -> new SourceStream(malformed.content(), trickle, malformed.failAfter()),
+                profile.getValue())) {
+          int records = 0;
+          int failures = 0;
+          boolean ended = false;
+          for (int count = 0; count < MAXIMUM_OUTCOMES; count++) {
+            DecodeOutcome outcome = cursor.next();
+            if (outcome == null) {
+              ended = true;
+              break;
+            }
+            if (outcome instanceof DecodeOutcome.Decoded decoded) {
+              assertEquals(0, failures, context);
+              assertTrue(records < originalLines.size(), context);
+              assertEquals(
+                  originalLines.get(records++), FormatRecord.text(decoded.record()), context);
+            } else {
+              var failed = assertInstanceOf(DecodeOutcome.Failed.class, outcome, context);
+              assertEquals(ErrorKind.MALFORMED, failed.kind(), context);
+              assertTrue(failed.terminal(), context);
+              failures++;
+            }
+          }
+          assertTrue(ended, context + " reached the outcome cap");
+          assertEquals(1, failures, context);
+          assertNull(cursor.next(), context);
+        }
+      }
+    }
+    assertMatchesExpected(malformed);
+  }
+
+  private void assertMatchesExpected(Case c) throws IOException {
     Map<String, Object> actual = new LinkedHashMap<>();
     byte[] compressed = gzipOf(c.content());
     for (var profile : c.profiles().entrySet()) {

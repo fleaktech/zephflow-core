@@ -17,8 +17,10 @@ import static io.fleak.zephflow.lib.serdes.encode.EncodeTestSupport.*;
 import static io.fleak.zephflow.lib.utils.CompressionUtils.gunzip;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import io.fleak.zephflow.api.ConfigurationIssue;
 import io.fleak.zephflow.api.ConfigurationPath;
 import io.fleak.zephflow.api.ConfigurationValidationException;
 import io.fleak.zephflow.api.structure.RecordFleakData;
@@ -61,6 +63,36 @@ class EncodingCompilerTest {
 
   private static final String KV_DELIMITER_RULE =
       " must not contain letters, digits, '_', '.', ':', '/', '-', '=', '\"', '\\' or line breaks";
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void parquetPreservesRecursiveSchemaDiagnostic(boolean textual) throws Exception {
+    var mapper = JsonUtils.OBJECT_MAPPER;
+    var schema =
+        mapper.readTree(
+            "{\"type\":\"record\",\"name\":\"a\",\"fields\":[{\"name\":\"n\",\"type\":[\"null\",\"a\"]}]}");
+    var format = mapper.createObjectNode().put("type", "parquet");
+    if (textual) format.put("schema", mapper.writeValueAsString(schema));
+    else format.set("schema", schema);
+    var config =
+        mapper.treeToValue(mapper.createObjectNode().set("format", format), EncodingConfig.class);
+
+    var failure =
+        assertThrows(
+            ConfigurationValidationException.class, () -> EncodingCompiler.validate(config, S3));
+
+    var path = ConfigurationPath.of("format", "schema");
+    if (!textual) path = path.field("fields").index(0).field("type").index(1);
+    assertEquals(
+        List.of(new ConfigurationIssue(path, "Recursive Avro schemas are not supported.")),
+        failure.issues());
+    assertEquals(
+        "s3sink: parquet option schema is not a valid avro record schema: Recursive Avro schemas are not supported.",
+        failure.getMessage());
+    assertInstanceOf(
+        AvroToDeltaSchemaConverter.RecursiveSchemaException.class,
+        failure.originalFailure().getCause());
+  }
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
