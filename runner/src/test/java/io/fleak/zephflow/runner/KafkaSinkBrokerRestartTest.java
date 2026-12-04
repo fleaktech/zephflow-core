@@ -27,7 +27,8 @@ import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.runner.dag.AdjacencyListDagDefinition;
 import io.fleak.zephflow.runner.dag.AdjacencyListDagDefinition.DagNode;
 import java.io.IOException;
-import java.net.ServerSocket;
+import java.net.InetSocketAddress;
+import java.nio.channels.ServerSocketChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -36,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.apache.kafka.clients.admin.AdminClient;
@@ -185,47 +187,9 @@ class KafkaSinkBrokerRestartTest {
   }
 
   private void runPipeline(Map<String, String> sinkProperties) {
-    AdjacencyListDagDefinition dag =
-        AdjacencyListDagDefinition.builder()
-            .jobContext(JobContext.builder().build())
-            .dag(
-                List.of(
-                    DagNode.builder()
-                        .id("source")
-                        .commandName("kafkasource")
-                        .config(
-                            Map.of(
-                                "broker",
-                                sourceBroker.getBootstrapServers(),
-                                "topic",
-                                INPUT_TOPIC,
-                                "groupId",
-                                "restart_group",
-                                "decoding",
-                                Map.of("format", Map.of("type", "json", "mode", "object"))))
-                        .outputs(List.of("sink"))
-                        .build(),
-                    DagNode.builder()
-                        .id("sink")
-                        .commandName("kafkasink")
-                        .config(
-                            Map.of(
-                                "broker",
-                                sinkBroker.getBootstrapServers(),
-                                "topic",
-                                OUTPUT_TOPIC,
-                                "partitionKeyFieldExpressionStr",
-                                "$.key",
-                                "encoding",
-                                Map.of("format", Map.of("type", "json", "mode", "object")),
-                                "properties",
-                                sinkProperties))
-                        .outputs(List.of())
-                        .build()))
-            .build();
     JobConfig jobConfig =
         JobConfig.builder()
-            .dagDefinition(dag)
+            .dagDefinition(pipelineDefinition(sinkProperties))
             .jobId("broker_restart_job")
             .environment("test_env")
             .service("test_service")
@@ -237,8 +201,48 @@ class KafkaSinkBrokerRestartTest {
               new MetricClientProvider.NoopMetricClientProvider())
           .executeDagWithRunFiles(null, controlFile());
     } catch (Exception e) {
-      throw new RuntimeException(e);
+      throw new CompletionException(e);
     }
+  }
+
+  private AdjacencyListDagDefinition pipelineDefinition(Map<String, String> sinkProperties) {
+    return AdjacencyListDagDefinition.builder()
+        .jobContext(JobContext.builder().build())
+        .dag(
+            List.of(
+                DagNode.builder()
+                    .id("source")
+                    .commandName("kafkasource")
+                    .config(
+                        Map.of(
+                            "broker",
+                            sourceBroker.getBootstrapServers(),
+                            "topic",
+                            INPUT_TOPIC,
+                            "groupId",
+                            "restart_group",
+                            "decoding",
+                            Map.of("format", Map.of("type", "json", "mode", "object"))))
+                    .outputs(List.of("sink"))
+                    .build(),
+                DagNode.builder()
+                    .id("sink")
+                    .commandName("kafkasink")
+                    .config(
+                        Map.of(
+                            "broker",
+                            sinkBroker.getBootstrapServers(),
+                            "topic",
+                            OUTPUT_TOPIC,
+                            "partitionKeyFieldExpressionStr",
+                            "$.key",
+                            "encoding",
+                            Map.of("format", Map.of("type", "json", "mode", "object")),
+                            "properties",
+                            sinkProperties))
+                    .outputs(List.of())
+                    .build()))
+        .build();
   }
 
   private Path controlFile() {
@@ -321,8 +325,9 @@ class KafkaSinkBrokerRestartTest {
   }
 
   private static int freePort() throws IOException {
-    try (ServerSocket socket = new ServerSocket(0)) {
-      return socket.getLocalPort();
+    try (ServerSocketChannel channel = ServerSocketChannel.open()) {
+      channel.bind(new InetSocketAddress(0));
+      return ((InetSocketAddress) channel.getLocalAddress()).getPort();
     }
   }
 }

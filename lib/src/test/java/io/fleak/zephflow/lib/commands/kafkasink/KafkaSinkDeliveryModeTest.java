@@ -41,6 +41,7 @@ import org.apache.kafka.common.InvalidRecordException;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.errors.OutOfOrderSequenceException;
+import org.apache.kafka.common.errors.RecordBatchTooLargeException;
 import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.junit.jupiter.api.BeforeEach;
@@ -188,6 +189,14 @@ class KafkaSinkDeliveryModeTest {
 
     assertEquals("0", capturedProducerProperties.get(ProducerConfig.RETRIES_CONFIG));
     assertNull(capturedProducerProperties.get(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG));
+  }
+
+  @Test
+  void userPositiveRetriesOverride_keepsIdempotence() {
+    buildCommand(baseConfig().properties(Map.of(ProducerConfig.RETRIES_CONFIG, "5")).build());
+
+    assertEquals("5", capturedProducerProperties.get(ProducerConfig.RETRIES_CONFIG));
+    assertEquals("true", capturedProducerProperties.get(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG));
   }
 
   @Test
@@ -348,6 +357,18 @@ class KafkaSinkDeliveryModeTest {
   }
 
   @Test
+  void deferredConfirmation_batchTooLargeAfterSendDoesNotFailBarrier() throws Exception {
+    List<Callback> callbacks = captureCallbacksWithoutCompleting();
+    KafkaSinkCommand command = buildDeferredCommand(baseConfig().build());
+    command.writeToSink(EVENTS, "test_user", command.getExecutionContext());
+
+    callbacks.getFirst().onCompletion(null, new RecordBatchTooLargeException("batch too large"));
+
+    command.awaitDeliveryConfirmation();
+    verify(mockProducer).flush();
+  }
+
+  @Test
   void deferredConfirmation_invalidRecordAndItsBatchSiblingsDoNotFailBarrier() throws Exception {
     List<Callback> callbacks = captureCallbacksWithoutCompleting();
     KafkaSinkCommand command = buildDeferredCommand(baseConfig().build());
@@ -394,6 +415,18 @@ class KafkaSinkDeliveryModeTest {
     command.writeToSink(EVENTS, "test_user", command.getExecutionContext());
 
     callbacks.getFirst().onCompletion(null, new KafkaException("Producer is closed forcefully."));
+
+    Exception thrown = assertThrows(Exception.class, command::awaitDeliveryConfirmation);
+    assertInstanceOf(KafkaException.class, thrown.getCause());
+  }
+
+  @Test
+  void deferredConfirmation_kafkaExceptionWithoutMessageAfterSendFailsBarrier() {
+    List<Callback> callbacks = captureCallbacksWithoutCompleting();
+    KafkaSinkCommand command = buildDeferredCommand(baseConfig().build());
+    command.writeToSink(EVENTS, "test_user", command.getExecutionContext());
+
+    callbacks.getFirst().onCompletion(null, new KafkaException((String) null));
 
     Exception thrown = assertThrows(Exception.class, command::awaitDeliveryConfirmation);
     assertInstanceOf(KafkaException.class, thrown.getCause());
