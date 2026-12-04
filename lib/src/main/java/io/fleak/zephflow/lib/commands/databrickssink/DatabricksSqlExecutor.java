@@ -95,12 +95,31 @@ public record DatabricksSqlExecutor(
       Map<String, String> formatOptions,
       LongSupplier clock,
       Sleeper sleeper) {
-    StatementResponse finalResponse =
+    return copyStatsOf(
         executeStatement(
             buildCopyIntoSql(tableName, volumePattern, copyOptions, formatOptions, false),
             false,
             clock,
-            sleeper);
+            sleeper));
+  }
+
+  /** Waits for a COPY INTO submitted earlier to finish, instead of submitting another one. */
+  public CopyIntoStats awaitCopyIntoWithStats(String statementId) {
+    return awaitCopyIntoWithStats(statementId, System::currentTimeMillis, Thread::sleep);
+  }
+
+  CopyIntoStats awaitCopyIntoWithStats(String statementId, LongSupplier clock, Sleeper sleeper) {
+    log.info("Waiting for earlier COPY INTO statementId: {}", statementId);
+    StatementResponse response;
+    try {
+      response = workspaceClient.statementExecution().getStatement(statementId);
+    } catch (RuntimeException e) {
+      throw unknown(statementId, "COPY INTO polling failed; delivery outcome unknown", e);
+    }
+    return copyStatsOf(waitForStatementCompletion(statementId, response, false, clock, sleeper));
+  }
+
+  private CopyIntoStats copyStatsOf(StatementResponse finalResponse) {
     CopyIntoStats stats = parseCopyIntoStats(finalResponse);
     if (stats.rowsLoadedKnown()) {
       log.info(
