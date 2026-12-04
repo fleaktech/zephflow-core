@@ -17,7 +17,6 @@ import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -133,11 +132,62 @@ final class LogRecognition {
     return header;
   }
 
+  enum PrefixStatus {
+    MATCH,
+    NO_MATCH,
+    NEED_MORE
+  }
+
+  record PrefixResult(PrefixStatus status, CefPrefix continuation) {}
+
+  interface Identities {
+    boolean add(String identifier);
+
+    default boolean complete() {
+      return true;
+    }
+  }
+
+  private static final class PrefixAttempt {
+    final Identities identities;
+    boolean incomplete;
+    CefPrefix continuation;
+
+    PrefixAttempt(Identities identities) {
+      this.identities = identities;
+    }
+  }
+
+  static PrefixResult prefix(String text, boolean complete) {
+    return prefix(text, complete, new HashSet<String>()::add);
+  }
+
+  static PrefixResult prefix(String text, boolean complete, Identities identities) {
+    if (complete) {
+      return new PrefixResult(
+          headerAt(text, 0) == null ? PrefixStatus.NO_MATCH : PrefixStatus.MATCH, null);
+    }
+    PrefixAttempt attempt = new PrefixAttempt(identities);
+    SyslogHeader header = headerAt(text, 0, attempt);
+    if (attempt.continuation != null) {
+      return new PrefixResult(attempt.continuation.status(false), attempt.continuation);
+    }
+    return new PrefixResult(
+        attempt.incomplete
+            ? PrefixStatus.NEED_MORE
+            : header == null ? PrefixStatus.NO_MATCH : PrefixStatus.MATCH,
+        null);
+  }
+
   private static SyslogHeader headerAt(String text, int start) {
+    return headerAt(text, start, null);
+  }
+
+  private static SyslogHeader headerAt(String text, int start, PrefixAttempt attempt) {
     int position = start;
     boolean priority = false;
     boolean version = false;
-    Matcher match = matchAt(PRIORITY, text, position);
+    Matcher match = matchAt(PRIORITY, text, position, attempt);
     if (match != null) {
       if (Integer.parseInt(match.group(1)) > 191) return null;
       priority = true;
@@ -149,33 +199,33 @@ final class LogRecognition {
       return null;
     }
     if (!priority) {
-      match = matchAt(NAMED_PREFIX, text, position);
+      match = matchAt(NAMED_PREFIX, text, position, attempt);
       if (match != null) {
         priority = true;
         position = match.end();
       }
     }
     if (priority) {
-      match = matchAt(VERSION, text, position);
+      match = matchAt(VERSION, text, position, attempt);
       if (match != null
-          && (timestamp(text, match.end()) != null
-              || matchAt(DATE_PREFIX, text, match.end()) != null
-              || matchAt(DATE_START, text, match.end()) != null
+          && (timestamp(text, match.end(), attempt) != null
+              || matchAt(DATE_PREFIX, text, match.end(), attempt) != null
+              || matchAt(DATE_START, text, match.end(), attempt) != null
               || missingTimestamp(text, match.end()))) {
         version = true;
         position = match.end();
       }
     }
     int payloadStart = position;
-    while ((match = matchAt(SEQUENCE, text, position)) != null) position = match.end();
-    Timestamp timestamp = timestamp(text, position);
+    while ((match = matchAt(SEQUENCE, text, position, attempt)) != null) position = match.end();
+    Timestamp timestamp = timestamp(text, position, attempt);
     int end;
     if (timestamp != null) {
       end = timestamp.end();
     } else if (version && missingTimestamp(text, position)) {
       end = position + 1;
     } else {
-      match = matchAt(EPOCH_HEADER, text, payloadStart);
+      match = matchAt(EPOCH_HEADER, text, payloadStart, attempt);
       if (match != null && match.end() < text.length()) {
         try {
           Instant.ofEpochSecond(Long.parseLong(match.group(1)));
@@ -184,38 +234,58 @@ final class LogRecognition {
           return null;
         }
       }
-      if (version || matchAt(DATE_START, text, position) != null) return null;
+      if (version || matchAt(DATE_START, text, position, attempt) != null) return null;
       return priority && payloadStart < text.length() ? new SyslogHeader(payloadStart) : null;
     }
     if (end < text.length() && text.charAt(end) == ':') end++;
     position = whitespaceEnd(text, end);
-    if (position == end || position >= text.length()) return null;
+    if (position == end || position >= text.length()) {
+      if (attempt != null && position >= text.length()) attempt.incomplete = true;
+      return null;
+    }
     if (timestamp != null && text.charAt(position) == ':') {
       position = whitespaceEnd(text, position + 1);
-      if (position >= text.length()) return null;
+      if (position >= text.length()) {
+        if (attempt != null) attempt.incomplete = true;
+        return null;
+      }
     }
 
     // This field belongs between the timestamp and host, not to the message.
-    match = matchAt(NAMED_PRIORITY, text, position);
+    match = matchAt(NAMED_PRIORITY, text, position, attempt);
     if (match != null) position = match.end();
-    if (position >= text.length()) return null;
+    if (position >= text.length()) {
+      if (attempt != null) attempt.incomplete = true;
+      return null;
+    }
 
     // An explicit application tag takes precedence over positional header fields.
-    Matcher host = matchAt(HOST, text, position);
+    Matcher host = matchAt(HOST, text, position, attempt);
     if (timestamp != null && host != null && !text.startsWith("CEF:", host.end())) {
-      Matcher tag = matchAt(TAG, text, host.end());
+      Matcher tag = matchAt(TAG, text, host.end(), attempt);
       if (tag != null) return new SyslogHeader(tagEnd(text, tag));
     }
-    match = matchAt(STRUCTURED_FIELDS, text, position);
+    if (attempt != null && !attempt.incomplete && timestamp != null && host != null) {
+      int body = host.end();
+      if (body < text.length() && text.charAt(body) == ':') body = whitespaceEnd(text, body + 1);
+      if (text.startsWith("CEF:", body)) {
+        boolean fallback =
+            priority
+                || timestamp.namedMonth()
+                || (!text.startsWith("CEF:", position) && matchAt(TAG, text, position) != null);
+        attempt.continuation = new CefPrefix(text, host.end(), body, fallback, attempt.identities);
+      }
+    }
+    match = matchAt(STRUCTURED_FIELDS, text, position, attempt);
     if (match != null) {
-      return structuredBody(text, match.end());
+      return structuredBody(text, match.end(), attempt);
     }
     if (timestamp == null) return null;
-    match = matchAt(TAG, text, position);
+    match = matchAt(TAG, text, position, attempt);
     if (match != null && !text.startsWith("CEF:", position)) {
       return new SyslogHeader(tagEnd(text, match));
     }
-    host = matchAt(HOST, text, position);
+    host = matchAt(HOST, text, position, attempt);
     if (host == null) return timestamp.namedMonth() ? new SyslogHeader(position) : null;
     position = host.end();
     if (position < text.length() && text.charAt(position) == ':') {
@@ -226,7 +296,7 @@ final class LogRecognition {
           ? new SyslogHeader(position)
           : null;
     }
-    match = matchAt(TAG, text, position);
+    match = matchAt(TAG, text, position, attempt);
     if (match != null) return new SyslogHeader(tagEnd(text, match));
     return priority || timestamp.namedMonth() ? new SyslogHeader(position) : null;
   }
@@ -238,7 +308,11 @@ final class LogRecognition {
   }
 
   static Timestamp timestamp(String text, int start) {
-    Matcher match = matchAt(ISO_TIMESTAMP, text, start);
+    return timestamp(text, start, null);
+  }
+
+  private static Timestamp timestamp(String text, int start, PrefixAttempt attempt) {
+    Matcher match = matchAt(ISO_TIMESTAMP, text, start, attempt);
     if (match != null) {
       try {
         LocalDate.parse(match.group(1));
@@ -249,7 +323,7 @@ final class LogRecognition {
         return null;
       }
     }
-    match = matchAt(MONTH_TIMESTAMP, text, start);
+    match = matchAt(MONTH_TIMESTAMP, text, start, attempt);
     if (match == null) return null;
     try {
       if (match.group(3) != null && match.group(5) != null) return null;
@@ -286,6 +360,16 @@ final class LogRecognition {
         && Integer.parseInt(digits.substring(2)) <= 59;
   }
 
+  private static Matcher matchAt(Pattern pattern, String text, int start, PrefixAttempt attempt) {
+    Matcher matcher = pattern.matcher(text);
+    matcher.region(start, text.length());
+    boolean matched = matcher.lookingAt();
+    if (attempt != null && (matcher.hitEnd() || (matched && matcher.requireEnd()))) {
+      attempt.incomplete = true;
+    }
+    return matched ? matcher : null;
+  }
+
   private static Matcher matchAt(Pattern pattern, String text, int start) {
     Matcher matcher = pattern.matcher(text);
     matcher.region(start, text.length());
@@ -307,13 +391,20 @@ final class LogRecognition {
   }
 
   static SyslogHeader structuredBody(String text, int position) {
+    return structuredBody(text, position, null);
+  }
+
+  private static SyslogHeader structuredBody(String text, int position, PrefixAttempt attempt) {
     if (text.charAt(position) == '-') return new SyslogHeader(whitespaceEnd(text, position + 1));
     Set<String> identifiers = new HashSet<>();
     boolean ambiguous = false;
     while (position < text.length() && text.charAt(position) == '[') {
       int contentStart = position + 1;
       int closing = closingBracket(text, contentStart);
-      if (closing < 0) return null;
+      if (closing < 0) {
+        if (attempt != null) attempt.incomplete = true;
+        return null;
+      }
       String identifier = canonicalIdentifier(text, contentStart, closing);
       if (identifier == null) {
         ambiguous = true;
@@ -322,6 +413,7 @@ final class LogRecognition {
       }
       position = closing + 1;
     }
+    if (attempt != null && position == text.length()) attempt.incomplete = true;
     int bodyStart = whitespaceEnd(text, position);
     if (ambiguous || (position < text.length() && bodyStart == position)) {
       return new SyslogHeader(UNKNOWN_BODY);
@@ -330,49 +422,184 @@ final class LogRecognition {
   }
 
   private static int closingBracket(String text, int position) {
-    boolean quoted = false;
+    BracketState bracket = new BracketState();
     for (; position < text.length(); position++) {
-      char character = text.charAt(position);
-      if (quoted && character == '\\' && position + 1 < text.length()) {
-        position++;
-      } else if (character == '"') {
-        quoted = !quoted;
-      } else if (character == ']' && !quoted) {
-        return position;
-      }
+      if (bracket.closes(text.charAt(position))) return position;
     }
     return -1;
   }
 
   private static String canonicalIdentifier(String text, int position, int end) {
-    int identifierStart = position;
-    while (position < end && nameCharacter(text.charAt(position))) position++;
-    if (position == identifierStart || position - identifierStart > 32) return null;
-    String identifier = text.substring(identifierStart, position);
-    while (position < end) {
-      if (text.charAt(position++) != ' ') return null;
-      int nameStart = position;
-      while (position < end && nameCharacter(text.charAt(position))) position++;
-      if (position == nameStart
-          || position - nameStart > 32
-          || position + 1 >= end
-          || text.charAt(position) != '='
-          || text.charAt(position + 1) != '"') return null;
-      position += 2;
-      boolean ended = false;
-      while (position < end) {
-        char character = text.charAt(position++);
-        if (character == '"') {
-          ended = true;
-          break;
-        }
-        if (character == ']') return null;
-        if (character == '\\' && position < end && "\\\"]".indexOf(text.charAt(position)) >= 0)
-          position++;
-      }
-      if (!ended) return null;
+    BlockIdentity identity = new BlockIdentity();
+    for (; position < end; position++) identity.accept(text.charAt(position));
+    return identity.complete();
+  }
+
+  private static final class BracketState {
+    private boolean quoted;
+    private boolean escaped;
+
+    boolean closes(char character) {
+      if (escaped) escaped = false;
+      else if (quoted && character == '\\') escaped = true;
+      else if (character == '"') quoted = !quoted;
+      else if (character == ']' && !quoted) return true;
+      return false;
     }
-    return identifier;
+  }
+
+  private static final class BlockIdentity {
+    private enum Part {
+      IDENTIFIER,
+      NAME,
+      QUOTE,
+      VALUE,
+      ESCAPE,
+      SPACE
+    }
+
+    private Part part = Part.IDENTIFIER;
+    private final StringBuilder identifier = new StringBuilder();
+    private int nameLength;
+    private boolean valid = true;
+
+    void accept(char character) {
+      if (!valid) return;
+      switch (part) {
+        case IDENTIFIER -> {
+          if (nameCharacter(character)) {
+            if (identifier.length() == 32) valid = false;
+            else identifier.append(character);
+          } else if (character == ' ' && !identifier.isEmpty()) part = Part.NAME;
+          else valid = false;
+        }
+        case NAME -> {
+          if (nameCharacter(character)) {
+            if (++nameLength > 32) valid = false;
+          } else if (character == '=' && nameLength > 0) part = Part.QUOTE;
+          else valid = false;
+        }
+        case QUOTE -> {
+          if (character == '"') part = Part.VALUE;
+          else valid = false;
+        }
+        case VALUE -> value(character);
+        case ESCAPE -> {
+          part = Part.VALUE;
+          if ("\\\"]".indexOf(character) < 0) value(character);
+        }
+        case SPACE -> {
+          if (character == ' ') {
+            part = Part.NAME;
+            nameLength = 0;
+          } else valid = false;
+        }
+      }
+    }
+
+    private void value(char character) {
+      if (character == '"') part = Part.SPACE;
+      else if (character == ']') valid = false;
+      else if (character == '\\') part = Part.ESCAPE;
+    }
+
+    String complete() {
+      return valid && !identifier.isEmpty() && (part == Part.IDENTIFIER || part == Part.SPACE)
+          ? identifier.toString()
+          : null;
+    }
+  }
+
+  /** Tracks positional fields competing with CEF without retaining their values. */
+  static final class CefPrefix {
+    private final CefValidation cef = new CefValidation();
+    private final boolean fallback;
+    private final int cefOffset;
+    private long position;
+    private int atoms;
+    private boolean atom;
+    private boolean positionalRejected;
+    private boolean dash;
+    private boolean positionalMatched;
+    private StructuredPrefix structured;
+    private final Identities identities;
+
+    CefPrefix(
+        String text, int fieldsStart, int bodyStart, boolean fallback, Identities identities) {
+      this.identities = identities;
+      this.fallback = fallback;
+      cefOffset = bodyStart - fieldsStart;
+      for (int index = fieldsStart; index < text.length(); index++) accept(text.charAt(index));
+    }
+
+    void accept(char character) {
+      if (position++ >= cefOffset) cef.accept(character);
+      if (positionalRejected || positionalMatched) return;
+      if (structured != null) {
+        structured.accept(character);
+      } else if (dash) {
+        if (whitespace(character)) positionalMatched = true;
+        else positionalRejected = true;
+      } else if (atoms < 3) {
+        if (whitespace(character)) {
+          if (atom) atoms++;
+          atom = false;
+        } else atom = true;
+      } else if (!whitespace(character)) {
+        if (character == '[') structured = new StructuredPrefix(identities);
+        else if (character == '-') dash = true;
+        else positionalRejected = true;
+      }
+    }
+
+    PrefixStatus status(boolean complete) {
+      if (structured != null) return structured.status(complete);
+      if (positionalMatched || (dash && !positionalRejected && complete)) return PrefixStatus.MATCH;
+      if (complete) return fallback || cef.complete() ? PrefixStatus.MATCH : PrefixStatus.NO_MATCH;
+      if (!positionalRejected) return PrefixStatus.NEED_MORE;
+      if (fallback) return PrefixStatus.MATCH;
+      return cef.possible() ? PrefixStatus.NEED_MORE : PrefixStatus.NO_MATCH;
+    }
+  }
+
+  private static final class StructuredPrefix {
+    private final Identities identifiers;
+    private BracketState bracket = new BracketState();
+    private BlockIdentity identity = new BlockIdentity();
+    private boolean between;
+    private PrefixStatus result = PrefixStatus.NEED_MORE;
+
+    StructuredPrefix(Identities identifiers) {
+      this.identifiers = identifiers;
+    }
+
+    void accept(char character) {
+      if (result != PrefixStatus.NEED_MORE) return;
+      if (between) {
+        if (character != '[') {
+          result = identifiers.complete() ? PrefixStatus.MATCH : PrefixStatus.NO_MATCH;
+          return;
+        }
+        bracket = new BracketState();
+        identity = new BlockIdentity();
+        between = false;
+      } else if (bracket.closes(character)) {
+        String identifier = identity.complete();
+        if (identifier != null && !identifiers.add(identifier)) result = PrefixStatus.NO_MATCH;
+        between = true;
+      } else identity.accept(character);
+    }
+
+    PrefixStatus status(boolean complete) {
+      if (result != PrefixStatus.NEED_MORE) return result;
+      return complete
+          ? (between && identifiers.complete() ? PrefixStatus.MATCH : PrefixStatus.NO_MATCH)
+          : result;
+    }
+  }
+
+  private static boolean whitespace(char character) {
+    return character == ' ' || character == '\t' || character == '\u00a0';
   }
 
   private static boolean nameCharacter(char character) {
@@ -384,57 +611,117 @@ final class LogRecognition {
   }
 
   static boolean cef(String text) {
-    if (!text.startsWith("CEF:")) return false;
-    List<String> fields = new ArrayList<>();
-    StringBuilder field = new StringBuilder();
-    int position = 4;
-    while (position < text.length() && fields.size() < 7) {
-      char character = text.charAt(position++);
-      if (character == '\\') {
-        if (position == text.length()) return false;
-        char escaped = text.charAt(position++);
-        if (escaped != '\\' && escaped != '|') return false;
-        field.append(escaped);
-      } else if (character == '|') {
-        fields.add(field.toString());
-        field.setLength(0);
-      } else {
-        if (character == '\n' || character == '\r') return false;
-        field.append(character);
-      }
+    CefValidation validation = new CefValidation();
+    for (int position = 0; position < text.length(); position++) {
+      validation.accept(text.charAt(position));
     }
-    if (fields.size() != 7
-        || !fields.getFirst().matches("[0-9]+")
-        || fields.subList(1, 6).stream().anyMatch(String::isEmpty)) return false;
-    String severity = fields.get(6);
-    if (!severity.matches("(?:[0-9]|10)")
-        && !SEVERITIES.contains(severity.toLowerCase(java.util.Locale.ROOT))) return false;
-    String extension = text.substring(position);
-    if (extension.isBlank()) return true;
-    return extension(extension);
+    return validation.complete();
   }
 
-  private static boolean extension(String text) {
-    int position = 0;
-    while (position < text.length() && text.charAt(position) == ' ') position++;
-    int keyStart = position;
-    while (position < text.length() && extensionKey(text.charAt(position))) position++;
-    if (position == keyStart || position == text.length() || text.charAt(position++) != '=')
-      return false;
-    int valueStart = position;
-    while (position < text.length()) {
-      char character = text.charAt(position++);
-      if (character == '\n' || character == '\r') return false;
-      if (character == '\\') {
-        if (position == text.length() || "\\=nr".indexOf(text.charAt(position++)) < 0) return false;
-      } else if (character == '=') {
-        int start = position - 2;
-        while (start >= valueStart && extensionKey(text.charAt(start))) start--;
-        if (start < valueStart || text.charAt(start) != ' ' || start == position - 2) return false;
-        valueStart = position;
+  /** The same grammar serves complete records and a CEF body read beyond the retained prefix. */
+  static final class CefValidation {
+    private int prefixLength;
+    private int field;
+    private boolean content;
+    private boolean valid = true;
+    private boolean escaped;
+    private final StringBuilder severity = new StringBuilder();
+    private boolean extensionBlank = true;
+    private boolean extensionValid = true;
+    private boolean key;
+    private boolean value;
+    private boolean rawKey;
+    private boolean rawKeyAfterSpace;
+    private boolean rawSpace;
+
+    void accept(char character) {
+      if (!valid) return;
+      if (prefixLength < 4) {
+        valid = character == "CEF:".charAt(prefixLength++);
+      } else if (field < 7) {
+        header(character);
+      } else {
+        extension(character);
       }
     }
-    return true;
+
+    private void header(char character) {
+      if (escaped) {
+        escaped = false;
+        if (character != '\\' && character != '|') {
+          valid = false;
+          return;
+        }
+        fieldCharacter(character);
+      } else if (character == '\\') {
+        escaped = true;
+      } else if (character == '|') {
+        if (!content
+            || (field == 6
+                && !severity.toString().matches("(?:[0-9]|10)")
+                && !SEVERITIES.contains(severity.toString().toLowerCase(Locale.ROOT)))) {
+          valid = false;
+        }
+        field++;
+        content = false;
+      } else if (character == '\n' || character == '\r') {
+        valid = false;
+      } else {
+        fieldCharacter(character);
+      }
+    }
+
+    private void fieldCharacter(char character) {
+      content = true;
+      if (field == 0 && (character < '0' || character > '9')) valid = false;
+      if (field == 6) {
+        if (severity.length() == 9) valid = false;
+        else severity.append(character);
+      }
+    }
+
+    private void extension(char character) {
+      extensionBlank &= Character.isWhitespace(character);
+      if (!extensionValid) return;
+      if (!value) {
+        if (!key && character == ' ') return;
+        if (extensionKey(character)) key = true;
+        else if (key && character == '=') value = true;
+        else extensionValid = false;
+        return;
+      }
+      if (character == '\n' || character == '\r') extensionValid = false;
+      else if (escaped) {
+        escaped = false;
+        if ("\\=nr".indexOf(character) < 0) extensionValid = false;
+      } else if (character == '\\') {
+        escaped = true;
+      } else if (character == '=') {
+        if (!rawKey || !rawKeyAfterSpace) extensionValid = false;
+        rawKey = false;
+        rawSpace = false;
+        return;
+      }
+      // The original extension grammar examines the raw characters before an unescaped '='.
+      if (extensionKey(character)) {
+        if (!rawKey) rawKeyAfterSpace = rawSpace;
+        rawKey = true;
+      } else {
+        rawKey = false;
+      }
+      rawSpace = character == ' ';
+    }
+
+    boolean possible() {
+      return valid && (field < 7 || extensionBlank || extensionValid);
+    }
+
+    boolean complete() {
+      return valid
+          && prefixLength == 4
+          && field == 7
+          && (extensionBlank || (extensionValid && value && !escaped));
+    }
   }
 
   private static boolean extensionKey(char character) {

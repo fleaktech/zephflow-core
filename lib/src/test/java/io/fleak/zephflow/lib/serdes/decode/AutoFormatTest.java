@@ -31,6 +31,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.List;
@@ -39,6 +41,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -49,6 +52,202 @@ class AutoFormatTest {
   private RecordDecoder decoder(AutoFormatCursor.Unit unit) {
     return DecodingConfigCompiler.compile(
         new DecodingConfig(List.of(DecompressionCodec.AUTO), new AutoFormatConfig()), unit);
+  }
+
+  @Test
+  void structuredCefHeadersBeyondBudgetKeepDuplicatesAndPhysicalBoundaries() throws Exception {
+    StringBuilder header =
+        new StringBuilder("2026-11-03T10:11:12Z h CEF:0|v|p|1|id|n|5|msg=a,\" b c ");
+    for (int index = 0; index < 20000; index++) header.append("[id").append(index).append(']');
+    String first = "Nov 23 10:00:00 host app: first";
+    String last = "Nov 23 10:00:02 host app: next";
+    for (String suffix : List.of("", "[id0]")) {
+      String line = header + suffix;
+      byte[] input = (first + "\n" + line + "\n" + last + "\n").getBytes(StandardCharsets.UTF_8);
+      try (var cursor =
+          decoder(AutoFormatCursor.Unit.FILE)
+              .open(ByteInput.ofBytes(input), new DecodeLimits(128, 256))) {
+        assertInstanceOf(DecodeOutcome.Decoded.class, cursor.next());
+        var oversized = assertInstanceOf(DecodeOutcome.Oversized.class, cursor.next());
+        assertEquals(2, oversized.recordIndex());
+        assertEquals(LimitKind.MAX_RECORD_BYTES, oversized.limit());
+        assertEquals(
+            new RawSpan(
+                first.length() + 1, line.length() + (suffix.isEmpty() ? 0 : last.length() + 2)),
+            oversized.span());
+        if (suffix.isEmpty()) {
+          var decoded = assertInstanceOf(DecodeOutcome.Decoded.class, cursor.next());
+          assertEquals(3, decoded.recordIndex());
+          assertEquals(last, FormatRecord.text(decoded.record()));
+        }
+        assertNull(cursor.next());
+        assertEquals(input.length, cursor.normalizedEndOffset());
+      }
+    }
+  }
+
+  @Test
+  void failedOrInterruptedStructuredProbeRemovesItsSpools(@TempDir Path directory)
+      throws Exception {
+    StringBuilder header =
+        new StringBuilder("2026-11-03T10:11:12Z h CEF:0|v|p|1|id|n|5|msg=a b c ");
+    for (int index = 0; index < 20000; index++) header.append("[id").append(index).append(']');
+    byte[] bytes = header.toString().getBytes(StandardCharsets.UTF_8);
+    String workingDirectory = System.getProperty("user.dir");
+    System.setProperty("user.dir", directory.toString());
+    try {
+      for (boolean interrupted : List.of(false, true)) {
+        ByteInput input =
+            () ->
+                new InputStream() {
+                  int position;
+
+                  @Override
+                  public int read() throws IOException {
+                    if (position == bytes.length) {
+                      if (interrupted) Thread.currentThread().interrupt();
+                      throw new IOException(
+                          "source stopped after structured identities were spilled");
+                    }
+                    return bytes[position++] & 255;
+                  }
+                };
+        try (var cursor = decoder(AutoFormatCursor.Unit.FILE).open(input, LIMITS)) {
+          assertThrows(SourceReadException.class, cursor::next);
+        } finally {
+          Thread.interrupted();
+        }
+        try (var remaining = Files.list(directory)) {
+          assertEquals(List.of(), remaining.toList());
+        }
+      }
+    } finally {
+      System.setProperty("user.dir", workingDirectory);
+    }
+  }
+
+  @Test
+  void keepsSyslogLinesSeparateBeforeYamlAndAfterJson() throws Exception {
+    List<String> lines =
+        List.of(
+            "Nov 23 10:00:01 host app[123]: message",
+            "Nov 23 10:00:02 host app[123]: next message");
+    for (String separator : List.of("\n", "\r\n", "\r")) {
+      for (String prefix : List.of("", "{}" + separator)) {
+        byte[] input = (prefix + String.join(separator, lines)).getBytes(StandardCharsets.UTF_8);
+        try (var cursor =
+            decoder(AutoFormatCursor.Unit.FILE).open(ByteInput.ofBytes(input), LIMITS)) {
+          long offset = prefix.length();
+          long index = 1;
+          if (!prefix.isEmpty()) {
+            var json = assertInstanceOf(DecodeOutcome.Decoded.class, cursor.next());
+            assertEquals(DetectedFormat.JSON_OBJECT, FormatRecord.format(json.record()));
+            index++;
+          }
+          for (String line : lines) {
+            var decoded = assertInstanceOf(DecodeOutcome.Decoded.class, cursor.next());
+            assertEquals(index++, decoded.recordIndex());
+            assertEquals(new RawSpan(offset, line.length()), decoded.span());
+            assertEquals(line, FormatRecord.text(decoded.record()));
+            assertEquals(DetectedFormat.SYSLOG_PLAIN, FormatRecord.format(decoded.record()));
+            offset += line.length() + separator.length();
+          }
+          assertNull(cursor.next());
+          assertEquals(input.length, cursor.normalizedEndOffset());
+        }
+      }
+    }
+  }
+
+  @Test
+  void resolvesCefAtRecordLimitBeforeApplyingCsvQuotes() throws Exception {
+    List<String> lines =
+        List.of(
+            "2026-11-03T10:11:12Z h CEF:0|v|p|1|id|n|5|msg=x: y,\"abc",
+            "2026-11-03T10:11:13Z h CEF:0|v|p|1|id|n|5|msg=x: y,\"abc");
+    int length = lines.getFirst().length();
+    for (String separator : List.of("\n", "\r\n", "\r")) {
+      for (String prefix : List.of("", "{}" + separator)) {
+        for (String ending : List.of("", separator)) {
+          for (int count : List.of(1, 2)) {
+            for (int recordLimit : List.of(length - 1, length, length + 1)) {
+              List<String> expected = lines.subList(0, count);
+              byte[] input =
+                  (prefix + String.join(separator, expected) + ending)
+                      .getBytes(StandardCharsets.UTF_8);
+              var limits = new DecodeLimits(recordLimit, length - 2);
+              try (var cursor =
+                  decoder(AutoFormatCursor.Unit.FILE).open(ByteInput.ofBytes(input), limits)) {
+                long offset = prefix.length();
+                long index = 1;
+                if (!prefix.isEmpty()) {
+                  assertInstanceOf(DecodeOutcome.Decoded.class, cursor.next());
+                  index++;
+                }
+                for (String line : expected) {
+                  var outcome = cursor.next();
+                  assertNotNull(outcome);
+                  assertEquals(index++, outcome.recordIndex());
+                  assertEquals(new RawSpan(offset, length), outcome.span());
+                  if (recordLimit < length) {
+                    var oversized = assertInstanceOf(DecodeOutcome.Oversized.class, outcome);
+                    assertEquals(LimitKind.MAX_RECORD_BYTES, oversized.limit());
+                    assertEquals(length, oversized.sizeSoFar());
+                  } else {
+                    var decoded = assertInstanceOf(DecodeOutcome.Decoded.class, outcome);
+                    assertEquals(line, FormatRecord.text(decoded.record()));
+                    assertEquals(DetectedFormat.SYSLOG_CEF, FormatRecord.format(decoded.record()));
+                  }
+                  offset += length + separator.length();
+                }
+                assertNull(cursor.next());
+                assertEquals(input.length, cursor.normalizedEndOffset());
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void continuesCefValidationBeyondRecognitionBudgetWithoutSwallowingNextLog() throws Exception {
+    String first = "Nov 23 10:00:00 host app: first";
+    String large =
+        "2026-11-03T10:11:12Z h CEF:0|v|p|1|id|n|5|msg=x: y,\""
+            + "a".repeat(4 * 1024 * 1024 + 64 * 1024);
+    String last = "Nov 23 10:00:02 host app: next";
+    var limits = new DecodeLimits(1024 * 1024, 4 * 1024 * 1024);
+    for (String separator : List.of("\n", "\r\n", "\r")) {
+      for (String prefix : List.of("", first + separator)) {
+        for (String ending : List.of("", separator)) {
+          byte[] input =
+              (prefix + large + separator + last + ending).getBytes(StandardCharsets.UTF_8);
+          try (var cursor =
+              decoder(AutoFormatCursor.Unit.FILE).open(ByteInput.ofBytes(input), limits)) {
+            long index = 1;
+            if (!prefix.isEmpty()) {
+              var decoded = assertInstanceOf(DecodeOutcome.Decoded.class, cursor.next());
+              assertEquals(index++, decoded.recordIndex());
+              assertEquals(first, FormatRecord.text(decoded.record()));
+              assertEquals(new RawSpan(0, first.length()), decoded.span());
+            }
+            var oversized = assertInstanceOf(DecodeOutcome.Oversized.class, cursor.next());
+            assertEquals(index++, oversized.recordIndex());
+            assertEquals(LimitKind.MAX_RECORD_BYTES, oversized.limit());
+            assertEquals(new RawSpan(prefix.length(), large.length()), oversized.span());
+            var decoded = assertInstanceOf(DecodeOutcome.Decoded.class, cursor.next());
+            assertEquals(index, decoded.recordIndex());
+            assertEquals(last, FormatRecord.text(decoded.record()));
+            assertEquals(
+                new RawSpan(prefix.length() + large.length() + separator.length(), last.length()),
+                decoded.span());
+            assertNull(cursor.next());
+            assertEquals(input.length, cursor.normalizedEndOffset());
+          }
+        }
+      }
+    }
   }
 
   @Test
@@ -107,23 +306,233 @@ class AutoFormatTest {
   }
 
   @ParameterizedTest
+  @ValueSource(strings = {"Linux_2k.log", "Mac_2k.log", "OpenSSH_2k.log"})
+  void framesCollectedLogsAsWholeFiles(String resource) throws Exception {
+    byte[] input;
+    try (var stream = getClass().getResourceAsStream("/serdes/syslog/" + resource)) {
+      assertNotNull(stream);
+      input = stream.readAllBytes();
+    }
+    var lines = new String(input, StandardCharsets.UTF_8).lines().toList();
+    assertEquals(2000, lines.size());
+    var result = decoder(AutoFormatCursor.Unit.FILE).decodeAll(input, LIMITS);
+    assertTrue(result.problems().isEmpty(), result.problems().toString());
+    assertEquals(lines, result.records().stream().map(FormatRecord::text).toList());
+    assertTrue(
+        result.records().stream()
+            .allMatch(record -> FormatRecord.format(record) == DetectedFormat.SYSLOG_PLAIN));
+  }
+
+  @Test
+  void keepsBomBlankLinesAndFragmentedUtf8WithoutChangingOffsets() throws Exception {
+    String first = "Nov 23 10:00:01 host app[123]: message";
+    String second = "Nov 23 10:00:02 host app[123]: next message";
+    String prefix = "\uFEFF\r\n \t\r\n";
+    byte[] bytes = (prefix + first + "\r\n" + second).getBytes(StandardCharsets.UTF_8);
+    ByteInput input =
+        () ->
+            new InputStream() {
+              int position;
+
+              @Override
+              public int read() {
+                return position == bytes.length ? -1 : bytes[position++] & 255;
+              }
+            };
+    try (var cursor = decoder(AutoFormatCursor.Unit.FILE).open(input, LIMITS)) {
+      assertEquals(new RawSpan(0, 3), cursor.next().span());
+      assertEquals(new RawSpan(5, 2), cursor.next().span());
+      var decoded = assertInstanceOf(DecodeOutcome.Decoded.class, cursor.next());
+      assertEquals(first, FormatRecord.text(decoded.record()));
+      assertEquals(
+          new RawSpan(prefix.getBytes(StandardCharsets.UTF_8).length, first.length()),
+          decoded.span());
+      assertEquals(
+          second,
+          FormatRecord.text(assertInstanceOf(DecodeOutcome.Decoded.class, cursor.next()).record()));
+      assertNull(cursor.next());
+      assertEquals(bytes.length, cursor.normalizedEndOffset());
+    }
+  }
+
+  @Test
+  void rejectsUnterminatedCefEscapeAfterEntireRecognitionBudget() throws Exception {
+    String first = "Nov 23 10:00:00 host app: first";
+    String large =
+        "2026-11-03T10:11:12Z h CEF:0|v|p|1|id|n|5|msg=x: y,\""
+            + "a".repeat(4 * 1024 * 1024 + 64 * 1024)
+            + "\\";
+    String last = "Nov 23 10:00:02 host app: next";
+    byte[] bytes = (first + "\n" + large + "\n" + last + "\n").getBytes(StandardCharsets.UTF_8);
+    try (var cursor =
+        decoder(AutoFormatCursor.Unit.FILE)
+            .open(ByteInput.ofBytes(bytes), new DecodeLimits(1024 * 1024, 4 * 1024 * 1024))) {
+      assertInstanceOf(DecodeOutcome.Decoded.class, cursor.next());
+      var oversized = assertInstanceOf(DecodeOutcome.Oversized.class, cursor.next());
+      assertEquals(
+          new RawSpan(first.length() + 1, large.length() + last.length() + 2), oversized.span());
+      assertEquals(LimitKind.MAX_RECORD_BYTES, oversized.limit());
+      assertNull(cursor.next());
+      assertEquals(bytes.length, cursor.normalizedEndOffset());
+    }
+  }
+
+  @Test
+  void rejectedLargeCefStillEnforcesTheDocumentBudgetOnReplay() throws Exception {
+    String text =
+        "2026-11-03T10:11:12Z h CEF:0|v|p|1|id|n|5|msg=x: y,\""
+            + "a".repeat(4 * 1024 * 1024 + 64 * 1024)
+            + "\\\nNov 23 10:00:02 host app: next\n";
+    var limits = new DecodeLimits(1024 * 1024, 4 * 1024 * 1024);
+    try (var cursor =
+        decoder(AutoFormatCursor.Unit.FILE)
+            .open(ByteInput.ofBytes(text.getBytes(StandardCharsets.UTF_8)), limits)) {
+      var oversized = assertInstanceOf(DecodeOutcome.Oversized.class, cursor.next());
+      assertEquals(1, oversized.recordIndex());
+      assertEquals(LimitKind.MAX_DOCUMENT_BYTES, oversized.limit());
+      assertEquals(limits.maxDocumentBytes(), oversized.limitValue());
+      assertNull(cursor.next());
+    }
+  }
+
+  @Test
+  void mixedFormatsKeepTheirOwnBoundariesIncludingLogsInsideCsvFields() throws Exception {
+    String first = "Nov 23 10:00:01 host app: msg=x: y,\"abc";
+    String json = "{\n  \"value\": 1\n}";
+    String csv = "\"first\nNov 23 10:00:02 host app: still inside CSV\nlast\",2";
+    String last = "Nov 23 10:00:03 host app: next";
+    List<String> texts = List.of(first, json, csv, last);
+    byte[] bytes = (String.join("\n", texts) + "\n").getBytes(StandardCharsets.UTF_8);
+    List<DetectedFormat> formats =
+        List.of(
+            DetectedFormat.SYSLOG_PLAIN,
+            DetectedFormat.JSON_OBJECT,
+            DetectedFormat.CSV,
+            DetectedFormat.SYSLOG_PLAIN);
+    try (var cursor = decoder(AutoFormatCursor.Unit.FILE).open(ByteInput.ofBytes(bytes), LIMITS)) {
+      long offset = 0;
+      for (int index = 0; index < texts.size(); index++) {
+        var decoded = assertInstanceOf(DecodeOutcome.Decoded.class, cursor.next());
+        assertEquals(index + 1, decoded.recordIndex());
+        assertEquals(texts.get(index), FormatRecord.text(decoded.record()));
+        assertEquals(formats.get(index), FormatRecord.format(decoded.record()));
+        assertEquals(new RawSpan(offset, texts.get(index).length()), decoded.span());
+        offset += texts.get(index).length() + 1;
+      }
+      assertNull(cursor.next());
+      assertEquals(bytes.length, cursor.normalizedEndOffset());
+    }
+  }
+
+  @Test
+  void yamlBlockValuesAndMessageUnitsDoNotBecomeSeparateLogRecords() throws Exception {
+    String logs = "Nov 23 10:00:01 host app: first\nNov 23 10:00:02 host app: next\n";
+    var message =
+        decoder(AutoFormatCursor.Unit.MESSAGE)
+            .decodeAll(logs.getBytes(StandardCharsets.UTF_8), LIMITS);
+    assertTrue(message.problems().isEmpty());
+    assertEquals(List.of(logs), message.records().stream().map(FormatRecord::text).toList());
+    for (String preamble : List.of("", "---\n", "# comment\n", "%YAML 1.1\n---\n")) {
+      String yaml = preamble + "logs: |\n  " + logs.replace("\n", "\n  ") + "\n";
+      var result =
+          decoder(AutoFormatCursor.Unit.FILE)
+              .decodeAll(yaml.getBytes(StandardCharsets.UTF_8), LIMITS);
+      assertTrue(result.problems().isEmpty());
+      assertEquals(List.of(yaml), result.records().stream().map(FormatRecord::text).toList());
+      assertEquals(DetectedFormat.YAML, FormatRecord.format(result.records().getFirst()));
+    }
+  }
+
+  @Test
+  void unlimitedLimitsAndTranscodedSyslogKeepExactUtf8Offsets() throws Exception {
+    String first = "\uFEFFNov 23 10:00:01 host app: żółć 😀";
+    String last = "Nov 23 10:00:02 host app: następny";
+    String text = first + "\r\n" + last;
+    for (var charset :
+        List.of(StandardCharsets.UTF_8, StandardCharsets.UTF_16LE, StandardCharsets.UTF_16BE)) {
+      for (var limits :
+          List.of(new DecodeLimits(0, 4), new DecodeLimits(4, 0), new DecodeLimits(0, 0))) {
+        try (var cursor =
+            decoder(AutoFormatCursor.Unit.FILE)
+                .open(ByteInput.ofBytes(text.getBytes(charset)), limits)) {
+          long offset = 0;
+          for (String line : List.of(first, last)) {
+            var outcome = cursor.next();
+            int length = line.getBytes(StandardCharsets.UTF_8).length;
+            assertNotNull(outcome);
+            assertEquals(new RawSpan(offset, length), outcome.span());
+            if (limits.maxRecordBytes() == 0) {
+              var decoded = assertInstanceOf(DecodeOutcome.Decoded.class, outcome);
+              assertEquals(line, FormatRecord.text(decoded.record()));
+              assertEquals(DetectedFormat.SYSLOG_PLAIN, FormatRecord.format(decoded.record()));
+            } else {
+              assertEquals(
+                  LimitKind.MAX_RECORD_BYTES,
+                  assertInstanceOf(DecodeOutcome.Oversized.class, outcome).limit());
+            }
+            offset += length + 2;
+          }
+          assertNull(cursor.next());
+          assertEquals(text.getBytes(StandardCharsets.UTF_8).length, cursor.normalizedEndOffset());
+        }
+      }
+    }
+  }
+
+  @Test
+  void failedOrInterruptedCefProbeClosesItsSource() throws Exception {
+    byte[] header =
+        "2026-11-03T10:11:12Z h CEF:0|v|p|1|id|n|5|msg=x: y,\"".getBytes(StandardCharsets.UTF_8);
+    for (boolean interrupted : List.of(false, true)) {
+      AtomicInteger closed = new AtomicInteger();
+      ByteInput input =
+          () ->
+              new InputStream() {
+                int position;
+
+                @Override
+                public int read() throws IOException {
+                  if (position == 100) {
+                    if (interrupted) Thread.currentThread().interrupt();
+                    throw new IOException("source stopped during CEF recognition");
+                  }
+                  int value = position < header.length ? header[position] & 255 : 'a';
+                  position++;
+                  return value;
+                }
+
+                @Override
+                public void close() {
+                  closed.incrementAndGet();
+                }
+              };
+      try (var cursor = decoder(AutoFormatCursor.Unit.FILE).open(input, LIMITS)) {
+        assertThrows(SourceReadException.class, cursor::next);
+      } finally {
+        Thread.interrupted();
+      }
+      assertEquals(1, closed.get());
+    }
+  }
+
+  @ParameterizedTest
   @CsvSource(
       delimiter = '|',
       textBlock =
           """
-      {"a":1}|json_object
-      [{"a":1},false,null]|json_array
-      []|json_array
-      a: b|yaml
-      a: b,c|yaml
-      a,b|csv
-      hello|unrecognized_text
-      null|unrecognized_text
-      123|unrecognized_text
-      "abc"|unrecognized_text
-      {"a":|unrecognized_text
-      <events/>|unrecognized_text
-      """)
+          {"a":1}|json_object
+          [{"a":1},false,null]|json_array
+          []|json_array
+          a: b|yaml
+          a: b,c|yaml
+          a,b|csv
+          hello|unrecognized_text
+          null|unrecognized_text
+          123|unrecognized_text
+          "abc"|unrecognized_text
+          {"a":|unrecognized_text
+          <events/>|unrecognized_text
+          """)
   void recognizesWholeMessageAndProjectsOneRecord(String input, String expected) throws Exception {
     var result =
         decoder(AutoFormatCursor.Unit.MESSAGE)
