@@ -45,11 +45,15 @@ final class RecognitionPrefix implements AutoCloseable {
   }
 
   InputStream probe() {
-    return stream(true);
+    return stream(true, true);
+  }
+
+  InputStream syslogProbe() {
+    return stream(true, false);
   }
 
   InputStream replay() {
-    return stream(false);
+    return stream(false, false);
   }
 
   byte[] whole() throws IOException {
@@ -61,7 +65,7 @@ final class RecognitionPrefix implements AutoCloseable {
     return bytes;
   }
 
-  private InputStream stream(boolean retain) {
+  private InputStream stream(boolean retain, boolean bounded) {
     return new InputStream() {
       private long position;
 
@@ -79,6 +83,15 @@ final class RecognitionPrefix implements AutoCloseable {
           flags.markRead(failure);
           throw failure;
         }
+        if (bounded && documentLimit > 0) {
+          long budget =
+              documentLimit > Long.MAX_VALUE - BudgetCaptureStream.READ_AHEAD_SLACK
+                  ? Long.MAX_VALUE
+                  : documentLimit + BudgetCaptureStream.READ_AHEAD_SLACK;
+          long remaining = budget - position;
+          if (remaining <= 0) throw exceeded();
+          count = (int) Math.min(count, remaining);
+        }
         if (position < length) {
           cached.seek(position);
           int copied = cached.read(bytes, offset, (int) Math.min(count, length - position));
@@ -86,11 +99,6 @@ final class RecognitionPrefix implements AutoCloseable {
           return copied;
         }
         if (exhausted) return -1;
-        if (retain && documentLimit > 0) {
-          long remaining = documentLimit + BudgetCaptureStream.READ_AHEAD_SLACK - length;
-          if (remaining <= 0) throw exceeded();
-          count = (int) Math.min(count, remaining);
-        }
         int copied = source.read(bytes, offset, count);
         if (copied < 0) {
           exhausted = true;
