@@ -25,6 +25,7 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.databrickssink.DatabricksSqlExecutor.CopyIntoStats;
 import io.fleak.zephflow.lib.commands.databrickssink.DatabricksSqlExecutor.StatementExecutionException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.parquet.InvalidRecordException;
 import io.fleak.zephflow.lib.parquet.ParquetTestReader;
@@ -34,6 +35,7 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import org.apache.parquet.example.data.Group;
@@ -727,6 +729,168 @@ class BatchDatabricksRecoveryTest {
     verify(fixture.outputCounter).increase(2, Map.of());
   }
 
+  @Test
+  void retriesAnUploadOutageUntilDelivered() throws Exception {
+    try (Fixture fixture = new Fixture(3, true)) {
+      fixture.retryDestinationFailuresUntilDelivered();
+      AtomicInteger failuresLeft = new AtomicInteger(3);
+      doAnswer(
+              invocation -> {
+                if (failuresLeft.getAndDecrement() > 0) throw new IOException("connection refused");
+                fixture.recordUpload(invocation.getArgument(0), invocation.getArgument(1));
+                return null;
+              })
+          .when(fixture.uploader)
+          .uploadFile(any(), anyString());
+
+      var result = fixture.flush(List.of(record(1, 1), record(2, 2), record(3, 3)));
+
+      assertEquals(List.of(1, 2, 3), fixture.committed);
+      assertTrue(result.errorOutputList().isEmpty());
+    }
+  }
+
+  @Test
+  void retriesAValidationOutageUntilDelivered() throws Exception {
+    try (Fixture fixture = new Fixture(3, true)) {
+      fixture.retryDestinationFailuresUntilDelivered();
+      AtomicInteger failuresLeft = new AtomicInteger(1);
+      doAnswer(
+              invocation -> {
+                if (failuresLeft.getAndDecrement() > 0) {
+                  throw new RuntimeException("warehouse unavailable");
+                }
+                String pattern = invocation.getArgument(1);
+                fixture.validatedDirectories.add(pattern.substring(0, pattern.lastIndexOf('/')));
+                return null;
+              })
+          .when(fixture.sql)
+          .validateCopyInto(anyString(), anyString(), anyMap(), anyMap());
+
+      var result = fixture.flush(List.of(record(1, 1), record(2, 2), record(3, 3)));
+
+      assertEquals(List.of(1, 2, 3), fixture.committed);
+      assertTrue(result.errorOutputList().isEmpty());
+    }
+  }
+
+  @Test
+  void resubmitsACopyWhoseSubmissionWasLostUntilDelivered() throws Exception {
+    try (Fixture fixture = new Fixture(3, true)) {
+      fixture.retryDestinationFailuresUntilDelivered();
+      fixture.copyRetryAllowed = true;
+      AtomicInteger failuresLeft = new AtomicInteger(1);
+      fixture.copyBehavior =
+          ids -> {
+            if (failuresLeft.getAndDecrement() > 0) throw submissionLost();
+            return stats(ids.size());
+          };
+
+      var result = fixture.flush(List.of(record(1, 1), record(2, 2), record(3, 3)));
+
+      assertEquals(List.of(1, 2, 3), fixture.committed);
+      assertEquals(2, fixture.copies.size());
+      assertEquals(1, fixture.copyDirectories.size());
+      assertEquals(1, fixture.uploaded.size());
+      assertTrue(result.errorOutputList().isEmpty());
+    }
+  }
+
+  @Test
+  void awaitsACopyThatMayStillBeRunningInsteadOfSubmittingAnother() throws Exception {
+    try (Fixture fixture = new Fixture(3, true)) {
+      fixture.retryDestinationFailuresUntilDelivered();
+      fixture.copyBehavior =
+          ids -> {
+            throw unknown();
+          };
+      when(fixture.sql.awaitCopyIntoWithStats("statement"))
+          .thenThrow(unknown())
+          .thenReturn(stats(3));
+
+      var result = fixture.flush(List.of(record(1, 1), record(2, 2), record(3, 3)));
+
+      assertEquals(1, fixture.copies.size());
+      verify(fixture.sql, times(2)).awaitCopyIntoWithStats("statement");
+      assertTrue(result.errorOutputList().isEmpty());
+    }
+  }
+
+  @Test
+  void resubmitsACanceledCopyInsteadOfAwaitingIt() throws Exception {
+    try (Fixture fixture = new Fixture(3, true)) {
+      fixture.retryDestinationFailuresUntilDelivered();
+      fixture.copyRetryAllowed = true;
+      AtomicInteger failuresLeft = new AtomicInteger(1);
+      fixture.copyBehavior =
+          ids -> {
+            if (failuresLeft.getAndDecrement() > 0) {
+              throw new StatementExecutionException(
+                  "statement", StatementState.CANCELED, null, null, "canceled", true, null);
+            }
+            return stats(ids.size());
+          };
+
+      var result = fixture.flush(List.of(record(1, 1), record(2, 2), record(3, 3)));
+
+      assertEquals(2, fixture.copies.size());
+      assertEquals(1, fixture.copyDirectories.size());
+      verify(fixture.sql, never()).awaitCopyIntoWithStats(anyString());
+      assertEquals(List.of(1, 2, 3), fixture.committed);
+      assertTrue(result.errorOutputList().isEmpty());
+    }
+  }
+
+  @Test
+  void doesNotRetryACopyThatRanAndFailed() throws Exception {
+    try (Fixture fixture = new Fixture(3, true)) {
+      fixture.retryDestinationFailuresUntilDelivered();
+      fixture.copyBehavior =
+          ids -> {
+            throw new StatementExecutionException(
+                "statement", StatementState.FAILED, "42000", "BAD_REQUEST", "rejected", true, null);
+          };
+
+      var result = fixture.flush(List.of(record(1, 1), record(2, 2), record(3, 3)));
+
+      assertEquals(1, fixture.copies.size());
+      verify(fixture.sql, never()).awaitCopyIntoWithStats(anyString());
+      assertEquals(3, result.errorOutputList().size());
+    }
+  }
+
+  @Test
+  void doesNotRetryACopyThatForcesReloading() throws Exception {
+    try (Fixture fixture = new Fixture(3, true, Map.of("FORCE", " true "))) {
+      fixture.retryDestinationFailuresUntilDelivered();
+      fixture.copyBehavior =
+          ids -> {
+            throw submissionLost();
+          };
+
+      var result = fixture.flush(List.of(record(1, 1), record(2, 2), record(3, 3)));
+
+      assertEquals(1, fixture.copies.size());
+      assertEquals(3, result.errorOutputList().size());
+    }
+  }
+
+  @Test
+  void onlyAStatementThatRanAndFailedIsARecordProblem() {
+    var classifier = new DatabricksDestinationFailureClassifier();
+
+    assertFalse(classifier.isDestinationFailure(rejection("23001")));
+    assertTrue(classifier.isDestinationFailure(unknown()));
+    assertTrue(
+        classifier.isDestinationFailure(
+            new StatementExecutionException(
+                "statement", StatementState.CANCELED, null, null, "canceled", false, null)));
+    assertTrue(classifier.isDestinationFailure(new IOException("connection refused")));
+    assertFalse(
+        classifier.isDestinationFailure(
+            new UncheckedIOException(new java.nio.file.NoSuchFileException("part-0.parquet"))));
+  }
+
   private static Map<String, Object> record(int id, Object count) {
     return Map.of("id", id, "payload", Map.of("count", count));
   }
@@ -749,6 +913,11 @@ class BatchDatabricksRecoveryTest {
   private static StatementExecutionException unknown() {
     return new StatementExecutionException(
         "statement", null, null, null, "response lost", true, null);
+  }
+
+  private static StatementExecutionException submissionLost() {
+    return new StatementExecutionException(
+        null, null, null, null, "submission outcome unknown", true, null);
   }
 
   private static List<Integer> readIds(File file) throws IOException {
@@ -782,12 +951,22 @@ class BatchDatabricksRecoveryTest {
     long committedBytes;
     Function<List<Integer>, CopyIntoStats> copyBehavior = ids -> stats(ids.size());
     Consumer<List<Integer>> validationBehavior = ids -> {};
+    boolean copyRetryAllowed;
 
     Fixture(int batchSize, boolean cleanup) throws Exception {
-      this(batchSize, cleanup, SCHEMA);
+      this(batchSize, cleanup, SCHEMA, Map.of());
     }
 
     Fixture(int batchSize, boolean cleanup, StructType schema) throws Exception {
+      this(batchSize, cleanup, schema, Map.of());
+    }
+
+    Fixture(int batchSize, boolean cleanup, Map<String, String> copyOptions) throws Exception {
+      this(batchSize, cleanup, SCHEMA, copyOptions);
+    }
+
+    Fixture(int batchSize, boolean cleanup, StructType schema, Map<String, String> copyOptions)
+        throws Exception {
       writer = spy(new DatabricksParquetWriter(schema));
       Path directory = Files.createTempDirectory(temporaryDirectory, "flusher-");
       var config =
@@ -798,6 +977,7 @@ class BatchDatabricksRecoveryTest {
               .batchSize(batchSize)
               .flushIntervalMillis(60000)
               .cleanupAfterCopy(cleanup)
+              .copyOptions(copyOptions)
               .build();
       flusher =
           new BatchDatabricksFlusher(
@@ -853,7 +1033,9 @@ class BatchDatabricksRecoveryTest {
                 String directoryPath = pattern.substring(0, pattern.lastIndexOf('/'));
                 assertTrue(
                     validatedDirectories.contains(directoryPath), "Validate before every mutation");
-                assertTrue(copyDirectories.add(directoryPath), "Never replay a COPY attempt");
+                assertTrue(
+                    copyDirectories.add(directoryPath) || copyRetryAllowed,
+                    "Never replay a COPY attempt");
                 List<Integer> ids = List.copyOf(uploaded.get(directoryPath));
                 copies.add(ids);
                 CopyIntoStats result = copyBehavior.apply(ids);
@@ -867,6 +1049,11 @@ class BatchDatabricksRecoveryTest {
       String directoryPath = path.substring(0, path.lastIndexOf('/'));
       uploaded.computeIfAbsent(directoryPath, ignored -> new ArrayList<>()).addAll(readIds(file));
       uploadedBytes.merge(directoryPath, Files.size(file.toPath()), Long::sum);
+    }
+
+    void retryDestinationFailuresUntilDelivered() {
+      flusher.enableStoreForward(
+          SinkStoreForward.noop(), new DatabricksDestinationFailureClassifier());
     }
 
     SimpleSinkCommand.FlushResult flush(List<Map<String, Object>> records) throws Exception {

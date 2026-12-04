@@ -20,6 +20,7 @@ import io.fleak.zephflow.api.*;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
+import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
 import io.fleak.zephflow.lib.credentials.DatabricksCredential;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
@@ -86,6 +87,8 @@ public class DatabricksSinkCommand extends SimpleSinkCommand<Map<String, Object>
               counters.outputSizeCounter(),
               counters.sinkErrorCounter(),
               nodeId);
+      flusher.enableStoreForward(
+          SinkStoreForward.noop(), new DatabricksDestinationFailureClassifier());
       flusher.initialize();
       return flusher;
     } catch (IOException e) {

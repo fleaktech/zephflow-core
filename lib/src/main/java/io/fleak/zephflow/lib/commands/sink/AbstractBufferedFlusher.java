@@ -756,6 +756,14 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     return retriesUntilDelivered(failure) || attempt < MAX_WRITE_RETRIES;
   }
 
+  /**
+   * Whether a send that failed with {@code failure} is tried again until it is delivered, for
+   * subclasses with their own retry loop. False once closing or interrupted.
+   */
+  protected final boolean keepsRetryingUntilDelivered(Throwable failure) {
+    return !closing && !isInterrupt(failure) && retriesUntilDelivered(failure);
+  }
+
   private boolean retriesUntilDelivered(Throwable failure) {
     DestinationFailureClassifier classifier = destinationFailureClassifier;
     return boundedHooks == null
