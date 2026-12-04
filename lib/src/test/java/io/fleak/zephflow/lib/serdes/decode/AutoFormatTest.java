@@ -384,6 +384,82 @@ class AutoFormatTest {
   }
 
   @Test
+  void sourceFailureAfterTranscodedRecordsRemainsASourceFailure() throws Exception {
+    byte[] bytes = utf16Lines();
+    ByteInput interrupted =
+        () ->
+            new InputStream() {
+              private int position;
+
+              @Override
+              public int read() throws IOException {
+                if (position == 32_000) throw new IOException("transport interrupted");
+                return bytes[position++] & 255;
+              }
+
+              @Override
+              public int read(byte[] target, int offset, int length) throws IOException {
+                if (length == 0) return 0;
+                if (position == 32_000) throw new IOException("transport interrupted");
+                int copied = Math.min(length, 32_000 - position);
+                System.arraycopy(bytes, position, target, offset, copied);
+                position += copied;
+                return copied;
+              }
+            };
+    try (var cursor = decoder(AutoFormatCursor.Unit.FILE).open(interrupted, LIMITS)) {
+      var records = new AtomicInteger();
+      assertThrows(
+          SourceReadException.class,
+          () -> {
+            for (int count = 0; count < 200; count++) {
+              assertInstanceOf(DecodeOutcome.Decoded.class, cursor.next());
+              records.incrementAndGet();
+            }
+            fail("The source failure did not stop the transcoded file");
+          });
+      assertTrue(records.get() > 0, "The failure must follow records read through the transcoder");
+      assertThrows(SourceReadException.class, cursor::next);
+    }
+  }
+
+  @Test
+  void corruptGzipAfterTranscodedRecordsRemainsACompressionFailure() throws Exception {
+    var compressed = new ByteArrayOutputStream();
+    try (var gzip = new GZIPOutputStream(compressed)) {
+      gzip.write(utf16Lines());
+    }
+    byte[] damaged = compressed.toByteArray();
+    damaged[damaged.length - 8] ^= 1;
+    try (var cursor =
+        decoder(AutoFormatCursor.Unit.FILE).open(ByteInput.ofBytes(damaged), LIMITS)) {
+      int records = 0;
+      boolean failed = false;
+      for (int count = 0; count < 200; count++) {
+        DecodeOutcome outcome = cursor.next();
+        if (outcome instanceof DecodeOutcome.Decoded) {
+          records++;
+          continue;
+        }
+        var problem = assertInstanceOf(DecodeOutcome.Failed.class, outcome);
+        assertEquals(ErrorKind.CORRUPT_COMPRESSION, problem.kind());
+        assertTrue(problem.terminal());
+        failed = true;
+        break;
+      }
+      assertTrue(failed, "The compression failure must end the transcoded file");
+      assertTrue(records > 0, "The failure must follow records read through the transcoder");
+      assertNull(cursor.next());
+      assertNull(cursor.next());
+    }
+  }
+
+  private static byte[] utf16Lines() {
+    String row = "{\"value\":\"" + "x".repeat(500) + "\"}\n";
+    return ("\uFEFF" + row.repeat(100)).getBytes(StandardCharsets.UTF_16LE);
+  }
+
+  @Test
   void mixedLogLinesRemainIndependentAfterJson() throws Exception {
     var result =
         decoder(AutoFormatCursor.Unit.FILE)
