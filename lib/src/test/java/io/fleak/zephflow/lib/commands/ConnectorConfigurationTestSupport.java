@@ -179,7 +179,13 @@ final class ConnectorConfigurationTestSupport {
           Map.entry("gcssink", Map.of("bucketName", "events")),
           Map.entry(
               "azureblobsink",
-              Map.of("containerName", "events", "connectionString", "test-connection")),
+              Map.of(
+                  "containerName",
+                  "events",
+                  "connectionString",
+                  "test-connection",
+                  "encoding",
+                  JSON_LINES)),
           Map.entry(
               "azuremonitorsource",
               Map.of(
