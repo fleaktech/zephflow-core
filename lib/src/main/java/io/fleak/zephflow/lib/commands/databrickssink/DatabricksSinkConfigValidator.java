@@ -63,6 +63,9 @@ public class DatabricksSinkConfigValidator implements ConfigValidator {
           "Databricks sink configuration errors: " + String.join(", ", errors));
     }
 
+    if (jobContext != null && jobContext.checksRemotelyOnTheWorker(nodeId)) {
+      return;
+    }
     validateSchemaAgainstTable(config, jobContext);
   }
 
