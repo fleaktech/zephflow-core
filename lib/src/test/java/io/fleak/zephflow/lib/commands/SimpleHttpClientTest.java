@@ -28,6 +28,7 @@ import static org.mockito.Mockito.when;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.net.InetAddress;
 import java.net.http.HttpClient;
 import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
@@ -166,6 +167,52 @@ class SimpleHttpClientTest {
     SimpleHttpClient client =
         new SimpleHttpClient(
             3, 1000L, httpClient, new LimitedSizeBodyHandler(MAX_RESPONSE_SIZE_BYTES));
+
+    assertThrows(
+        SecurityException.class,
+        () -> client.sendHttpBytes(url, POST, new byte[0], List.of(), HttpClient.Version.HTTP_2));
+
+    verifyNoInteractions(httpClient);
+  }
+
+  @Test
+  void sharedClientRefusesLoopback() {
+    SimpleHttpClient client = SimpleHttpClient.getInstance(MAX_RESPONSE_SIZE_BYTES);
+
+    assertThrows(
+        SecurityException.class,
+        () ->
+            client.sendHttpBytes(
+                "http://127.0.0.1/logs", POST, new byte[0], List.of(), HttpClient.Version.HTTP_2));
+  }
+
+  @Test
+  void sendsToAnAddressTheClientTrusts() throws Exception {
+    HttpClient httpClient = mock(HttpClient.class);
+    LimitedSizeBodyHandler handler = new LimitedSizeBodyHandler(MAX_RESPONSE_SIZE_BYTES);
+    HttpResponse<String> response = mock();
+    when(httpClient.send(any(), eq(handler))).thenReturn(response);
+    SimpleHttpClient client =
+        new SimpleHttpClient(3, 1000L, httpClient, handler, InetAddress::isLoopbackAddress);
+
+    HttpResponse<String> actual =
+        client.sendHttpBytes(
+            "http://127.0.0.1:8080/logs", POST, new byte[0], List.of(), HttpClient.Version.HTTP_2);
+
+    assertSame(response, actual);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"http://10.1.2.3/logs", "file:///tmp/logs"})
+  void refusesAddressesTheClientDoesNotTrust(String url) {
+    HttpClient httpClient = mock(HttpClient.class);
+    SimpleHttpClient client =
+        new SimpleHttpClient(
+            3,
+            1000L,
+            httpClient,
+            new LimitedSizeBodyHandler(MAX_RESPONSE_SIZE_BYTES),
+            InetAddress::isLoopbackAddress);
 
     assertThrows(
         SecurityException.class,
