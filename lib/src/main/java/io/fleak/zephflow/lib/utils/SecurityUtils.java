@@ -16,10 +16,19 @@ package io.fleak.zephflow.lib.utils;
 import java.net.InetAddress;
 import java.net.URI;
 import java.util.Arrays;
+import java.util.function.Predicate;
 
 /** Created by bolei on 9/19/24 */
 public interface SecurityUtils {
   static boolean isUrlAllowed(String url) {
+    return isUrlAllowed(url, address -> false);
+  }
+
+  /**
+   * Like {@link #isUrlAllowed(String)}, but also admits the addresses {@code trustedAddress}
+   * trusts.
+   */
+  static boolean isUrlAllowed(String url, Predicate<InetAddress> trustedAddress) {
     try {
       URI uri = new URI(url);
       String scheme = uri.getScheme();
@@ -31,7 +40,10 @@ public interface SecurityUtils {
       if (host == null) {
         return false;
       }
-      return areAllPublic(InetAddress.getAllByName(host));
+      InetAddress[] addresses = InetAddress.getAllByName(host);
+      return addresses.length > 0
+          && Arrays.stream(addresses)
+              .allMatch(address -> isPublic(address) || trustedAddress.test(address));
     } catch (Exception e) {
       return false;
     }
