@@ -23,8 +23,13 @@ import com.databricks.sdk.service.catalog.TablesAPI;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.lib.commands.databrickssink.DatabricksSinkDto.Config;
 import io.fleak.zephflow.lib.credentials.DatabricksCredential;
+import java.io.Serializable;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -483,5 +488,64 @@ class DatabricksSinkConfigValidatorTest {
             () -> validator.validateConfig(config, "test-node", jobContext));
     assertTrue(exception.getMessage().contains("expected INTEGER"));
     assertTrue(exception.getMessage().contains("actual STRING"));
+  }
+
+  @Test
+  void leavesTheTableCheckToTheWorkerWhenTheNodeIsListed() {
+    Config config = validConfigBuilder().build();
+    Function<DatabricksCredential, WorkspaceClient> clientFactory = mockClientFactory();
+    var localValidator = new DatabricksSinkConfigValidator(clientFactory);
+
+    assertDoesNotThrow(
+        () -> localValidator.validateConfig(config, "test-node", remoteChecksOnTheWorker()));
+    verifyNoInteractions(clientFactory);
+  }
+
+  @Test
+  void stillRefusesAnInvalidVolumePathWhenTheTableCheckIsLeftToTheWorker() {
+    Config config = validConfigBuilder().volumePath("/catalog/schema/volume").build();
+    Function<DatabricksCredential, WorkspaceClient> clientFactory = mockClientFactory();
+    var localValidator = new DatabricksSinkConfigValidator(clientFactory);
+
+    var withoutSwitch =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> validator.validateConfig(config, "test-node", jobContext));
+    var withSwitch =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> localValidator.validateConfig(config, "test-node", remoteChecksOnTheWorker()));
+
+    assertEquals(
+        "Databricks sink configuration errors: volumePath must match pattern: "
+            + "/Volumes/<catalog>/<schema>/<volume>/[path]. Got: /catalog/schema/volume",
+        withSwitch.getMessage());
+    assertEquals(withoutSwitch.getMessage(), withSwitch.getMessage());
+    verifyNoInteractions(clientFactory);
+  }
+
+  @Test
+  void readsTheTableWhenAnotherNodeIsListed() {
+    Config config = validConfigBuilder().build();
+    Function<DatabricksCredential, WorkspaceClient> clientFactory = mockClientFactory();
+    when(clientFactory.apply(validCredential)).thenReturn(workspaceClient);
+    var localValidator = new DatabricksSinkConfigValidator(clientFactory);
+
+    assertDoesNotThrow(
+        () -> localValidator.validateConfig(config, "other-node", remoteChecksOnTheWorker()));
+    verify(clientFactory).apply(validCredential);
+    verify(tablesAPI).get("catalog.schema.table");
+  }
+
+  private JobContext remoteChecksOnTheWorker() {
+    Map<String, Serializable> otherProperties = new HashMap<>();
+    otherProperties.put("test-credential", validCredential);
+    otherProperties.put(JobContext.REMOTE_CHECKS_ON_THE_WORKER, new HashSet<>(Set.of("test-node")));
+    return JobContext.builder().otherProperties(otherProperties).build();
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Function<DatabricksCredential, WorkspaceClient> mockClientFactory() {
+    return mock(Function.class);
   }
 }
