@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.commands.databrickssink;
 
 import com.databricks.sdk.WorkspaceClient;
 import com.databricks.sdk.core.DatabricksConfig;
+import com.databricks.sdk.core.PathOptionalDatabricksConfig;
 import io.fleak.zephflow.lib.credentials.DatabricksCredential;
 import lombok.extern.slf4j.Slf4j;
 
@@ -26,7 +27,7 @@ public class DatabricksClientFactory {
         "Creating Databricks WorkspaceClient with OAuth M2M for host: {}", credential.getHost());
 
     DatabricksConfig config =
-        new DatabricksConfig()
+        new PathOptionalDatabricksConfig()
             .setHost(credential.getHost())
             .setClientId(credential.getClientId())
             .setClientSecret(credential.getClientSecret());
