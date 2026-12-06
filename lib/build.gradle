@@ -56,6 +56,7 @@ dependencies {
   implementation libs.opentelemetry.proto
 
   implementation libs.splunk
+  implementation libs.okhttp
 
   implementation libs.gcs.storage
   implementation libs.gcs.pubsub
