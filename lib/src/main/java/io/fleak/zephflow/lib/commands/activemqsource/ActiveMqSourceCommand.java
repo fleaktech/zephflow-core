@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Optional;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 
 @Slf4j
 public class ActiveMqSourceCommand extends SimpleSourceCommand<SerializedEvent> {
@@ -97,13 +98,11 @@ public class ActiveMqSourceCommand extends SimpleSourceCommand<SerializedEvent> 
     MessageConsumer consumer = null;
     try {
       ConnectionFactory cf = jmsConnectionFactoryProvider.createConnectionFactory(config);
-      if (StringUtils.isNotBlank(config.getCredentialId())) {
-        UsernamePasswordCredential credential =
-            lookupUsernamePasswordCredential(jobContext, config.getCredentialId());
-        connection = cf.createConnection(credential.getUsername(), credential.getPassword());
-      } else {
-        connection = cf.createConnection();
-      }
+      UsernamePasswordCredential credential =
+          StringUtils.isNotBlank(config.getCredentialId())
+              ? lookupUsernamePasswordCredential(jobContext, config.getCredentialId())
+              : null;
+      connection = connect(cf, credential);
 
       if (StringUtils.isNotBlank(config.getClientId())) {
         connection.setClientID(config.getClientId());
@@ -134,6 +133,24 @@ public class ActiveMqSourceCommand extends SimpleSourceCommand<SerializedEvent> 
       ActiveMqSourceFetcher.closeQuietly(session);
       ActiveMqSourceFetcher.closeQuietly(connection);
       throw new RuntimeException("Failed to create JMS fetcher", e);
+    }
+  }
+
+  /**
+   * The clients quote the broker URL in connection failures, so only the root cause's type is kept.
+   */
+  private static Connection connect(
+      ConnectionFactory connectionFactory, UsernamePasswordCredential credential) {
+    try {
+      if (credential == null) {
+        return connectionFactory.createConnection();
+      }
+      return connectionFactory.createConnection(credential.getUsername(), credential.getPassword());
+    } catch (JMSException | RuntimeException e) {
+      throw new RuntimeException(
+          "Connecting to the ActiveMQ broker at brokerUrl failed ("
+              + ExceptionUtils.getRootCause(e).getClass().getName()
+              + ")");
     }
   }
 

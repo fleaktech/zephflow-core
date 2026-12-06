@@ -107,4 +107,16 @@ public class MqttClientProviderTest {
 
     assertEquals(List.of("brokerUrl is not a valid MQTT broker URL"), causeChainMessages(failure));
   }
+
+  @Test
+  void testCreateClient_overlengthClientIdIsNotReportedAsABadBrokerUrl() {
+    MqttSourceDto.Config config = baseConfig();
+    config.setClientId("c".repeat(65536));
+
+    IllegalArgumentException failure =
+        assertThrows(
+            IllegalArgumentException.class, () -> new MqttClientProvider().createClient(config));
+
+    assertEquals(List.of("ClientId longer than 65535 characters"), causeChainMessages(failure));
+  }
 }

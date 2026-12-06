@@ -21,6 +21,8 @@ import static org.mockito.Mockito.*;
 
 import com.azure.core.exception.ClientAuthenticationException;
 import com.azure.core.http.rest.PagedIterable;
+import com.azure.messaging.eventhubs.CheckpointStore;
+import com.azure.messaging.eventhubs.models.EventPosition;
 import com.azure.storage.blob.BlobContainerClient;
 import com.azure.storage.blob.models.BlobErrorCode;
 import com.azure.storage.blob.models.BlobItem;
@@ -269,5 +271,39 @@ class AzureEventHubClientFactoryTest {
     assertEquals(
         List.of("checkpointStorageConnectionString is not a valid storage connection string"),
         causeChainMessages(failure));
+  }
+
+  @Test
+  void entityPathMismatchIsReportedWithoutEitherName() {
+    AzureEventHubConnectionConfig connection =
+        new AzureEventHubConnectionConfig(
+            "Endpoint=sb://namespace.servicebus.windows.net/;SharedAccessKeyName=send;"
+                + "SharedAccessKey=key;EntityPath=s3cr3t-sentinel-hub",
+            null,
+            "s3cr3t-sentinel-events",
+            null,
+            null,
+            null);
+    AzureEventHubClientFactory factory = new AzureEventHubClientFactory();
+    String expectedMessage = "connectionString's EntityPath does not match eventHubName";
+
+    assertEquals(
+        List.of(List.of(expectedMessage), List.of(expectedMessage)),
+        List.of(
+            causeChainMessages(
+                assertThrows(
+                    IllegalArgumentException.class,
+                    () -> factory.createProducerClient(connection))),
+            causeChainMessages(
+                assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                        factory.createProcessorClient(
+                            connection,
+                            "$Default",
+                            mock(CheckpointStore.class),
+                            EventPosition.earliest(),
+                            event -> {},
+                            error -> {})))));
   }
 }

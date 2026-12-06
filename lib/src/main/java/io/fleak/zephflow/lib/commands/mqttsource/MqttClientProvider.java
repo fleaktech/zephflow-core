@@ -18,6 +18,7 @@ import java.nio.charset.StandardCharsets;
 import org.eclipse.paho.mqttv5.client.MqttClient;
 import org.eclipse.paho.mqttv5.client.MqttConnectionOptions;
 import org.eclipse.paho.mqttv5.client.MqttConnectionOptionsBuilder;
+import org.eclipse.paho.mqttv5.client.internal.NetworkModuleService;
 import org.eclipse.paho.mqttv5.client.persist.MemoryPersistence;
 import org.eclipse.paho.mqttv5.common.MqttException;
 
@@ -25,10 +26,11 @@ public class MqttClientProvider {
 
   public MqttClient createClient(MqttSourceDto.Config config) throws MqttException {
     try {
-      return new MqttClient(config.getBrokerUrl(), config.getClientId(), new MemoryPersistence());
+      NetworkModuleService.validateURI(config.getBrokerUrl());
     } catch (IllegalArgumentException e) {
       throw new IllegalArgumentException("brokerUrl is not a valid MQTT broker URL");
     }
+    return new MqttClient(config.getBrokerUrl(), config.getClientId(), new MemoryPersistence());
   }
 
   public MqttConnectionOptions buildConnectionOptions(

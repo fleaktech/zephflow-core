@@ -32,7 +32,9 @@ import com.azure.storage.blob.models.BlobStorageException;
 import com.azure.storage.blob.models.ListBlobsOptions;
 import java.io.Serializable;
 import java.net.HttpURLConnection;
+import java.util.Arrays;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Consumer;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -55,6 +57,7 @@ public class AzureEventHubClientFactory implements Serializable {
   public EventHubProducerClient createProducerClient(AzureEventHubConnectionConfig connection) {
     EventHubClientBuilder builder = new EventHubClientBuilder();
     if (connection.usesConnectionString()) {
+      requireMatchingEntityPath(connection);
       parsingConnectionString(
           () -> builder.connectionString(connection.connectionString(), connection.eventHubName()),
           INVALID_EVENT_HUB_CONNECTION_STRING);
@@ -88,6 +91,7 @@ public class AzureEventHubClientFactory implements Serializable {
             .processError(processError)
             .trackLastEnqueuedEventProperties(true);
     if (connection.usesConnectionString()) {
+      requireMatchingEntityPath(connection);
       parsingConnectionString(
           () -> builder.connectionString(connection.connectionString(), connection.eventHubName()),
           INVALID_EVENT_HUB_CONNECTION_STRING);
@@ -98,6 +102,23 @@ public class AzureEventHubClientFactory implements Serializable {
           resolveTokenCredential(connection));
     }
     return builder.buildEventProcessorClient();
+  }
+
+  /**
+   * The SDK rejects a mismatch as a parse failure, which would otherwise be reported as a malformed
+   * connection string.
+   */
+  private static void requireMatchingEntityPath(AzureEventHubConnectionConfig connection) {
+    Optional<String> entityPath =
+        Arrays.stream(connection.connectionString().split(";"))
+            .map(part -> part.split("=", 2))
+            .filter(pair -> pair.length == 2 && pair[0].trim().equalsIgnoreCase("EntityPath"))
+            .map(pair -> pair[1].trim())
+            .findFirst();
+    if (entityPath.isEmpty() || entityPath.get().equals(connection.eventHubName())) {
+      return;
+    }
+    throw new IllegalArgumentException("connectionString's EntityPath does not match eventHubName");
   }
 
   /** The SDK's parse failures quote the connection string, so they are replaced. */
