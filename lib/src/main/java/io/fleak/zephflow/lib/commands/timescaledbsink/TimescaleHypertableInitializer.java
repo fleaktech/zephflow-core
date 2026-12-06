@@ -13,10 +13,9 @@
  */
 package io.fleak.zephflow.lib.commands.timescaledbsink;
 
-import io.fleak.zephflow.lib.commands.jdbcsource.JdbcDriverLoader;
+import io.fleak.zephflow.lib.commands.jdbcsource.JdbcConnections;
 import java.io.Serializable;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import org.apache.commons.lang3.StringUtils;
@@ -43,10 +42,9 @@ public class TimescaleHypertableInitializer implements Serializable {
   }
 
   private Connection connect(String jdbcUrl, String username, String password) throws SQLException {
-    JdbcDriverLoader.loadDriverForUrl(jdbcUrl);
     if (StringUtils.isBlank(username)) {
-      return DriverManager.getConnection(jdbcUrl);
+      return JdbcConnections.open(jdbcUrl, null, null);
     }
-    return DriverManager.getConnection(jdbcUrl, username, password);
+    return JdbcConnections.open(jdbcUrl, username, password);
   }
 }
