@@ -26,9 +26,9 @@ public interface SecurityUtils {
   Pattern USER_INFO = Pattern.compile("(?<=://)[^/?#,()]*@");
 
   /**
-   * Removes the user info from a URL. A URL that does not parse as one address, such as {@code
-   * failover:(tcp://user:password@host:61616)}, loses the user info of each nested address, unless
-   * that holds a ',', '(' or ')'.
+   * Removes the user info from a URL. A URL whose authority holds none, such as {@code
+   * failover:(tcp://user:password@host:61616)} or {@code failover://(tcp://...)}, loses the user
+   * info of each nested address, unless that holds a ',', '(' or ')'.
    */
   static String withoutUserInfo(String url) {
     String authority;
@@ -37,12 +37,9 @@ public interface SecurityUtils {
     } catch (URISyntaxException e) {
       return USER_INFO.matcher(url).replaceAll("");
     }
-    if (authority == null) {
-      return USER_INFO.matcher(url).replaceAll("");
-    }
-    int userInfoEnd = authority.lastIndexOf('@');
+    int userInfoEnd = authority == null ? -1 : authority.lastIndexOf('@');
     if (userInfoEnd < 0) {
-      return url;
+      return USER_INFO.matcher(url).replaceAll("");
     }
     return url.replaceFirst(
         Pattern.quote(authority), Matcher.quoteReplacement(authority.substring(userInfoEnd + 1)));

@@ -88,7 +88,9 @@ class JdbcConnectionsTest {
         Arguments.of(base + "&password=%zz", null, null),
         Arguments.of(base, null, PASSWORD),
         Arguments.of(base, POSTGRES.getUsername(), PASSWORD),
-        Arguments.of(base + "&password=" + encoded, POSTGRES.getUsername(), "wrong"));
+        Arguments.of(base + "&password=" + encoded, POSTGRES.getUsername(), "wrong"),
+        Arguments.of(base + "&password=" + encoded + " ", null, null),
+        Arguments.of(" " + base + "&password=" + encoded, null, null));
   }
 
   @ParameterizedTest

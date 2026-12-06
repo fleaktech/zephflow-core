@@ -94,7 +94,8 @@ public class JmsConnectionFactoryProvider {
    * {@code secrets}, decoding them as Artemis does. A URL is left as it is when moving the secrets
    * could change what Artemis reads: an address with a query of its own (Artemis names a connector
    * after it and mixes the queries by position), connectors after '#', an encoded '&amp;' or ';'
-   * (Artemis splits after decoding), or a secret parameter without a value.
+   * (Artemis splits after decoding), an encoded parameter name (Artemis decodes names twice), or a
+   * secret parameter without a value.
    */
   private static String withoutArtemisSecrets(String brokerUrl, Map<String, String> secrets) {
     int queryStart = brokerUrl.lastIndexOf('?');
@@ -112,10 +113,11 @@ public class JmsConnectionFactoryProvider {
     List<String> keptParameters = new ArrayList<>();
     for (String parameter : QUERY_SEPARATOR.split(query)) {
       int separator = parameter.indexOf('=');
-      String name =
-          URLDecoder.decode(
-              separator < 0 ? parameter : parameter.substring(0, separator),
-              StandardCharsets.UTF_8);
+      String rawName = separator < 0 ? parameter : parameter.substring(0, separator);
+      if (rawName.indexOf('%') >= 0) {
+        return brokerUrl;
+      }
+      String name = URLDecoder.decode(rawName, StandardCharsets.UTF_8);
       if (!isArtemisSecret(name)) {
         keptParameters.add(parameter);
         continue;

@@ -59,6 +59,8 @@ class JmsConnectionFactoryProviderTest {
             + " | failover:(tcp://a:61616,tcp://b:61616)",
         "tcp://broker:61616?jms.userName=app&jms.password=pw | tcp://broker:61616",
         "tcp://us,er(x):secret@broker:61616 | tcp://broker:61616",
+        "failover://(tcp://user:secret@broker:61616)?randomize=false"
+            + " | failover://(tcp://broker:61616)?randomize=false",
       })
   void classicKeepsTheCredentialsTheLibraryReadsAndDropsTheUserInfoItIgnores(
       String brokerUrl, String expectedBrokerUrl) {
@@ -105,6 +107,8 @@ class JmsConnectionFactoryProviderTest {
         "tcp://broker:61616?password=p%3Bpassword=other",
         "tcp://broker:61616?password=pw&password",
         "tcp://us,er(x):secret@broker:61616?password=pw",
+        "tcp://broker:61616?password=old&%2570assword=current",
+        "tcp://broker:61616?%70assword=pw",
       })
   void artemisConnectsWithTheCredentialsTheLibraryReadsFromTheUrl(String brokerUrl) {
     org.apache.activemq.artemis.jms.client.ActiveMQConnectionFactory library =
