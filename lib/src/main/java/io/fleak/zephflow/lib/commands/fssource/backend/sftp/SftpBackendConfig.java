@@ -32,14 +32,12 @@ public record SftpBackendConfig(
 
   public static final String SCHEME = "sftp";
   public static final int DEFAULT_PORT = 22;
+  private static final String INVALID_ROOT_MESSAGE =
+      "sftp root must be of the form sftp://host[:port]/path";
 
   public static SftpBackendConfig from(
       String root, Map<String, Object> backendConfigMap, JobContext jobContext) {
-    URI uri = URI.create(root);
-    if (!SCHEME.equals(uri.getScheme()) || uri.getHost() == null) {
-      throw new IllegalArgumentException(
-          "sftp root must be of the form sftp://host[:port]/path, got: " + root);
-    }
+    URI uri = parseRoot(root);
     String host = uri.getHost();
     int port = uri.getPort() < 0 ? DEFAULT_PORT : uri.getPort();
     if (backendConfigMap == null) backendConfigMap = Map.of();
@@ -62,5 +60,18 @@ public record SftpBackendConfig(
         MiscUtils.lookupRSAPrivateKeyCredential(jobContext, privateKeyCredentialId);
     return new SftpBackendConfig(
         host, port, credential.getUser(), null, credential.getKey(), hostKeyFingerprint);
+  }
+
+  private static URI parseRoot(String root) {
+    URI uri;
+    try {
+      uri = URI.create(root);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException(INVALID_ROOT_MESSAGE);
+    }
+    if (!SCHEME.equals(uri.getScheme()) || uri.getHost() == null) {
+      throw new IllegalArgumentException(INVALID_ROOT_MESSAGE);
+    }
+    return uri;
   }
 }

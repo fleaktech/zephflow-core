@@ -38,8 +38,7 @@ public class MqttSourceConfigValidator implements ConfigValidator {
           lowerCaseBrokerUrl.startsWith("ssl://") || lowerCaseBrokerUrl.startsWith("wss://"),
           of("brokerUrl"),
           "brokerUrl must start with ssl:// or wss:// when useTls is true.",
-          "useTls is enabled but brokerUrl scheme is not ssl:// or wss://: %s",
-          config.getBrokerUrl());
+          "useTls is enabled but brokerUrl scheme is not ssl:// or wss://");
     }
     require(
         StringUtils.isNotBlank(config.getTopicFilter()),

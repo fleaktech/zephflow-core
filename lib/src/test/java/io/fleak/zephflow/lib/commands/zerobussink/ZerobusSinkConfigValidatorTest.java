@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.zerobussink;
 
+import static io.fleak.zephflow.lib.TestUtils.causeChainMessages;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -25,6 +26,8 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class ZerobusSinkConfigValidatorTest {
 
@@ -256,5 +259,25 @@ class ZerobusSinkConfigValidatorTest {
             IllegalArgumentException.class,
             () -> validator.validateConfig(config, "node", jobContext));
     assertTrue(e.getMessage().contains("tableName must match pattern"));
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      ignoreLeadingAndTrailingWhitespace = false,
+      value = {
+        " https://user:s3cr3t-sentinel@host.example |zerobusEndpoint must not have leading/trailing whitespace",
+        "http://user:s3cr3t-sentinel@host.example|zerobusEndpoint must be an https URL",
+        "https://host.example/a b?token=s3cr3t-sentinel|zerobusEndpoint is not a valid URL"
+      })
+  void invalidEndpointStaysOutOfTheMessage(String endpoint, String expectedError) {
+    Config config = validConfigBuilder().zerobusEndpoint(endpoint).build();
+    IllegalArgumentException failure =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> validator.validateConfig(config, "node", jobContext));
+    assertEquals(
+        List.of("Zerobus sink configuration errors: " + expectedError),
+        causeChainMessages(failure));
   }
 }

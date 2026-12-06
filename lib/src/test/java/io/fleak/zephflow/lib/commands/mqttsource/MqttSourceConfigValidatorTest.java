@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.mqttsource;
 
+import static io.fleak.zephflow.lib.TestUtils.causeChainMessages;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
@@ -187,5 +188,22 @@ class MqttSourceConfigValidatorTest {
             IllegalArgumentException.class,
             () -> validator.validateConfig(config, "test-node", mockJobContext))
         .getMessage();
+  }
+
+  @Test
+  void testTlsSchemeMismatchKeepsTheBrokerUrlOutOfTheMessage() {
+    IllegalArgumentException failure =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                validator.validateConfig(
+                    validBuilder()
+                        .brokerUrl("tcp://user:s3cr3t-sentinel@broker:1883")
+                        .useTls(true)
+                        .build(),
+                    "test-node",
+                    mockJobContext));
+    String expectedMessage = "useTls is enabled but brokerUrl scheme is not ssl:// or wss://";
+    assertEquals(List.of(expectedMessage, expectedMessage), causeChainMessages(failure));
   }
 }

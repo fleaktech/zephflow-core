@@ -19,10 +19,14 @@ import org.apache.activemq.ActiveMQConnectionFactory;
 public class JmsConnectionFactoryProvider {
 
   public ConnectionFactory createConnectionFactory(ActiveMqSourceDto.Config config) {
-    return switch (config.getBrokerType()) {
-      case CLASSIC -> createClassicConnectionFactory(config);
-      case ARTEMIS -> createArtemisConnectionFactory(config);
-    };
+    try {
+      return switch (config.getBrokerType()) {
+        case CLASSIC -> createClassicConnectionFactory(config);
+        case ARTEMIS -> createArtemisConnectionFactory(config);
+      };
+    } catch (RuntimeException e) {
+      throw new IllegalArgumentException("brokerUrl is not a valid ActiveMQ broker URL");
+    }
   }
 
   private ConnectionFactory createClassicConnectionFactory(ActiveMqSourceDto.Config config) {
