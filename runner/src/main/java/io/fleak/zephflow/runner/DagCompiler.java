@@ -98,7 +98,7 @@ public record DagCompiler(Map<String, CommandFactory> commandFactoryMap) {
 
   private static DagCompilationException compilationFailure(
       Node<RawDagNode> node, JobContext jobContext, Exception e) {
-    RawDagNode rdn = node.getNodeContent();
+    String commandName = node.getNodeContent().getCommandName();
     if (jobContext != null
         && jobContext.getOtherProperties() != null
         && Boolean.TRUE.equals(jobContext.getOtherProperties().get(JobContext.FLAG_BOUNDED_MODE))) {
@@ -107,18 +107,24 @@ public record DagCompiler(Map<String, CommandFactory> commandFactoryMap) {
       return new DagCompilationException(
           DagCompilationException.ErrorType.NODE_COMPILATION,
           node.getId(),
-          rdn.getCommandName(),
+          commandName,
           "failed to compile DAG node " + node.getId() + ": " + failureType,
           null);
     }
     // config errors are expected user-input failures; the exception is wrapped
     // and rethrown for the caller to handle, so don't log at ERROR
-    log.warn("dag compilation error at node {}: {}, reason: {}", node.getId(), rdn, e.getMessage());
+    log.warn(
+        "dag compilation error at node {} ({}), reason: {}",
+        node.getId(),
+        commandName,
+        e.getMessage());
     return new DagCompilationException(
         DagCompilationException.ErrorType.NODE_COMPILATION,
         node.getId(),
-        node.getNodeContent().getCommandName(),
-        String.format("failed to compile DAG node: %s, reason: %s", rdn, e.getMessage()),
+        commandName,
+        String.format(
+            "failed to compile DAG node %s (%s), reason: %s",
+            node.getId(), commandName, e.getMessage()),
         e);
   }
 
