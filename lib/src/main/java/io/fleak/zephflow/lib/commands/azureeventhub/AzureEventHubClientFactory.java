@@ -32,9 +32,7 @@ import com.azure.storage.blob.models.BlobStorageException;
 import com.azure.storage.blob.models.ListBlobsOptions;
 import java.io.Serializable;
 import java.net.HttpURLConnection;
-import java.util.Arrays;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.function.Consumer;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -106,16 +104,18 @@ public class AzureEventHubClientFactory implements Serializable {
 
   /**
    * The SDK rejects a mismatch as a parse failure, which would otherwise be reported as a malformed
-   * connection string.
+   * connection string, and logs both names. Reads EntityPath as the SDK's parser does: keys trimmed
+   * and case-insensitive, values trimmed, the last one wins, and empty means absent.
    */
   private static void requireMatchingEntityPath(AzureEventHubConnectionConfig connection) {
-    Optional<String> entityPath =
-        Arrays.stream(connection.connectionString().split(";"))
-            .map(part -> part.split("=", 2))
-            .filter(pair -> pair.length == 2 && pair[0].trim().equalsIgnoreCase("EntityPath"))
-            .map(pair -> pair[1].trim())
-            .findFirst();
-    if (entityPath.isEmpty() || entityPath.get().equals(connection.eventHubName())) {
+    String entityPath = null;
+    for (String keyValuePair : connection.connectionString().split(";")) {
+      String[] pair = keyValuePair.split("=", 2);
+      if (pair.length == 2 && pair[0].trim().equalsIgnoreCase("EntityPath")) {
+        entityPath = pair[1].trim();
+      }
+    }
+    if (StringUtils.isEmpty(entityPath) || entityPath.equals(connection.eventHubName())) {
       return;
     }
     throw new IllegalArgumentException("connectionString's EntityPath does not match eventHubName");

@@ -23,6 +23,7 @@ import static org.mockito.Mockito.*;
 import com.azure.core.exception.ClientAuthenticationException;
 import com.azure.core.http.rest.PagedIterable;
 import com.azure.messaging.eventhubs.CheckpointStore;
+import com.azure.messaging.eventhubs.EventHubProducerClient;
 import com.azure.messaging.eventhubs.models.EventPosition;
 import com.azure.storage.blob.BlobContainerClient;
 import com.azure.storage.blob.BlobContainerClientBuilder;
@@ -460,5 +461,45 @@ class AzureEventHubClientFactoryTest {
                             EventPosition.earliest(),
                             event -> {},
                             error -> {})))));
+  }
+
+  @Test
+  void theLastEntityPathDecidesAMismatchAsTheSdkDoes() {
+    AzureEventHubConnectionConfig connection =
+        new AzureEventHubConnectionConfig(
+            "Endpoint=sb://namespace.servicebus.windows.net/;SharedAccessKeyName=send;"
+                + "SharedAccessKey=key;EntityPath=events;EntityPath=s3cr3t-sentinel-hub",
+            null,
+            "events",
+            null,
+            null,
+            null);
+
+    IllegalArgumentException failure =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new AzureEventHubClientFactory().createProducerClient(connection));
+
+    assertEquals(
+        List.of("connectionString's EntityPath does not match eventHubName"),
+        causeChainMessages(failure));
+  }
+
+  @Test
+  void anEmptyLastEntityPathCountsAsAbsentAsTheSdkDoes() {
+    AzureEventHubConnectionConfig connection =
+        new AzureEventHubConnectionConfig(
+            "Endpoint=sb://namespace.servicebus.windows.net/;SharedAccessKeyName=send;"
+                + "SharedAccessKey=key;EntityPath=other-hub; entitypath = ",
+            null,
+            "events",
+            null,
+            null,
+            null);
+
+    try (EventHubProducerClient client =
+        new AzureEventHubClientFactory().createProducerClient(connection)) {
+      assertEquals("events", client.getEventHubName());
+    }
   }
 }
