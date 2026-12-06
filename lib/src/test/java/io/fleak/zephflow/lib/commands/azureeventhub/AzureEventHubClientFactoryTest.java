@@ -14,6 +14,7 @@
 package io.fleak.zephflow.lib.commands.azureeventhub;
 
 import static io.fleak.zephflow.lib.TestUtils.causeChainMessages;
+import static java.util.Map.entry;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -24,13 +25,25 @@ import com.azure.core.http.rest.PagedIterable;
 import com.azure.messaging.eventhubs.CheckpointStore;
 import com.azure.messaging.eventhubs.models.EventPosition;
 import com.azure.storage.blob.BlobContainerClient;
+import com.azure.storage.blob.BlobContainerClientBuilder;
 import com.azure.storage.blob.models.BlobErrorCode;
 import com.azure.storage.blob.models.BlobItem;
 import com.azure.storage.blob.models.BlobStorageException;
+import io.fleak.zephflow.lib.utils.BoundedLogCapture;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import org.apache.logging.log4j.core.LogEvent;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class AzureEventHubClientFactoryTest {
 
@@ -254,23 +267,165 @@ class AzureEventHubClientFactoryTest {
         causeChainMessages(failure));
   }
 
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "DefaultEndpointsProtocol=https;AccountName=account;AccountKey=s3cr3t-sentinel;"
+            + "BlobEndpoint=https://user:s3cr3t-sentinel@blob host/",
+        "AccountName=account;AccountKey=s3cr3t-sentinel;"
+            + "BlobEndpoint=s3cr3t-sentinel.blob.core.windows.net/",
+        "DefaultEndpointsProtocol=https;AccountName=account;AccountKey=s3cr3t-sentinel;"
+            + "EndpointSuffix=s3cr3t-sentinel core.windows.net",
+        "UseDevelopmentStorage=true;DevelopmentStorageProxyUri=http://user:s3cr3t-sentinel@proxy host",
+        "UseDevelopmentStorage=true;DevelopmentStorageProxyUri=s3cr3t-sentinel/proxy"
+      })
+  void malformedStorageConnectionStringStaysOutOfErrorsAndLogs(String storageConnectionString) {
+    assertCheckpointStoreRejectsWithoutSentinel(
+        storageConnectionString,
+        null,
+        "checkpointStorageConnectionString is not a valid storage connection string");
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "s3cr3t-sentinel@account.blob.core.windows.net/",
+        "https://user:s3cr3t-sentinel@blob host/",
+        "https://user:s3cr3t-sentinel@account.blob.core.windows.net:port/"
+      })
+  void malformedStorageEndpointStaysOutOfErrorsAndLogs(String storageEndpoint) {
+    assertCheckpointStoreRejectsWithoutSentinel(
+        null, storageEndpoint, "checkpointStorageEndpoint is not a valid URL");
+  }
+
   @Test
-  void malformedStorageConnectionStringStaysOutOfTheMessage() {
-    IllegalArgumentException failure =
-        assertThrows(
-            IllegalArgumentException.class,
-            () ->
-                new AzureEventHubClientFactory()
-                    .createBlobCheckpointStore(
-                        null,
-                        "DefaultEndpointsProtocol=https;AccountName=account;"
-                            + "AccountKey=s3cr3t-sentinel;BlobEndpoint=https://user:s3cr3t-sentinel@blob host/",
-                        null,
-                        "checkpoints"));
+  void acceptsExactlyTheStorageConnectionStringsTheSdkAccepts() {
+    Map<String, Boolean> expected =
+        Map.ofEntries(
+            entry(
+                "DefaultEndpointsProtocol=https;AccountName=account;AccountKey=a2V5;EndpointSuffix=core.windows.net",
+                true),
+            entry("DefaultEndpointsProtocol=https;AccountName=account;AccountKey=a2V5", true),
+            entry("AccountName=account;AccountKey=a2V5", true),
+            entry(" AccountName=account ; AccountKey=a2V5 ;", true),
+            entry("AccountName=account;AccountKey=a2V5;QueueEndpoint=https://queue.example/", true),
+            entry("DefaultEndpointsProtocol=ftp;AccountName=account;AccountKey=a2V5", true),
+            entry(
+                "BlobEndpoint=https://account.blob.core.windows.net/;SharedAccessSignature=sv=2022-11-02&ss=b&srt=co&sp=rwlc&sig=c2ln",
+                true),
+            entry("AccountName=account;SharedAccessSignature=sv=2022-11-02&sig=c2ln", true),
+            entry("BlobEndpoint=https://account.blob.core.windows.net/", true),
+            entry(
+                "BlobEndpoint=https://account.blob.core.windows.net/;BlobSecondaryEndpoint=https://account-secondary.blob.core.windows.net/",
+                true),
+            entry(
+                "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=a2V5;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;",
+                true),
+            entry("UseDevelopmentStorage=true", true),
+            entry("UseDevelopmentStorage=TRUE;DevelopmentStorageProxyUri=http://proxy.local", true),
+            entry("UseDevelopmentStorage=true;DevelopmentStorageProxyUri=proxy", false),
+            entry("UseDevelopmentStorage=false", false),
+            entry("UseDevelopmentStorage=true;AccountName=account", false),
+            entry("QueueEndpoint=https://queue.example/", false),
+            entry(
+                "AccountName=account;AccountKey=a2V5;BlobSecondaryEndpoint=https://blob.example/",
+                false),
+            entry(
+                "AccountName=account;AccountKey=a2V5;SharedAccessSignature=sv=2022-11-02&sig=c2ln",
+                false),
+            entry("AccountName=account", false),
+            entry("AccountKey=a2V5;BlobEndpoint=https://blob.example/", false),
+            entry("AccountName=account;AccountKey", false),
+            entry("AccountName=account;AccountKey=", false),
+            entry("DefaultEndpointsProtocol= ;AccountName=account;AccountKey=a2V5", false),
+            entry("AccountName= ;AccountKey=a2V5", false),
+            entry("DefaultEndpointsProtocol=gopher;AccountName=account;AccountKey=a2V5", false),
+            entry("BlobEndpoint=account.blob.core.windows.net", false),
+            entry("BlobEndpoint=https://account.blob.core.windows.net:port/", false),
+            entry("BlobEndpoint=https://blob.example/;Unknown=value", false),
+            entry(";;", false),
+            entry(
+                "DefaultEndpointsProtocol=https;AccountName=account;AccountKey=a2V5;BlobEndpoint=https://user:password@blob host/",
+                false),
+            entry(
+                "DefaultEndpointsProtocol=https;AccountName=account;AccountKey=a2V5;EndpointSuffix=bad suffix",
+                false));
 
     assertEquals(
-        List.of("checkpointStorageConnectionString is not a valid storage connection string"),
-        causeChainMessages(failure));
+        expected,
+        sdkVerdicts(
+            expected.keySet(),
+            connectionString ->
+                new BlobContainerClientBuilder().connectionString(connectionString)));
+    assertEquals(
+        expected, verdicts(expected.keySet(), CheckpointStorageAddress::isValidConnectionString));
+  }
+
+  @Test
+  void acceptsExactlyTheStorageEndpointsTheSdkAccepts() {
+    Map<String, Boolean> expected =
+        Map.ofEntries(
+            entry("https://account.blob.core.windows.net", true),
+            entry("https://account.blob.core.windows.net/checkpoints?sv=2022-11-02&sig=c2ln", true),
+            entry("http://127.0.0.1:10000/devstoreaccount1", true),
+            entry("https://user:password@account.blob.core.windows.net/", true),
+            entry("ftp://account.blob.core.windows.net/", true),
+            entry("account.blob.core.windows.net", false),
+            entry("gopher://account.blob.core.windows.net/", false),
+            entry("https://blob host/", false),
+            entry("https://account.blob.core.windows.net:port/", false));
+
+    assertEquals(
+        expected,
+        sdkVerdicts(
+            expected.keySet(), endpoint -> new BlobContainerClientBuilder().endpoint(endpoint)));
+    assertEquals(expected, verdicts(expected.keySet(), CheckpointStorageAddress::isValidEndpoint));
+  }
+
+  private static Map<String, Boolean> sdkVerdicts(Set<String> inputs, Consumer<String> sdkParse) {
+    Map<String, Boolean> verdicts = new HashMap<>();
+    for (String input : inputs) {
+      try {
+        sdkParse.accept(input);
+        verdicts.put(input, true);
+      } catch (RuntimeException e) {
+        verdicts.put(input, false);
+      }
+    }
+    return verdicts;
+  }
+
+  private static Map<String, Boolean> verdicts(Set<String> inputs, Predicate<String> check) {
+    return inputs.stream().collect(Collectors.toMap(input -> input, check::test));
+  }
+
+  private static void assertCheckpointStoreRejectsWithoutSentinel(
+      String storageConnectionString, String storageEndpoint, String expectedMessage) {
+    try (BoundedLogCapture logs = BoundedLogCapture.everyLogger()) {
+      IllegalArgumentException failure =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  new AzureEventHubClientFactory()
+                      .createBlobCheckpointStore(
+                          null, storageConnectionString, storageEndpoint, "checkpoints"));
+
+      assertEquals(List.of(expectedMessage), causeChainMessages(failure));
+      assertEquals(List.of(), linesContaining(logs.events(), "s3cr3t-sentinel"));
+    }
+  }
+
+  private static List<String> linesContaining(List<LogEvent> events, String text) {
+    return events.stream()
+        .flatMap(
+            event ->
+                Stream.concat(
+                    Stream.of(event.getMessage().getFormattedMessage()),
+                    event.getThrown() == null
+                        ? Stream.empty()
+                        : causeChainMessages(event.getThrown()).stream()))
+        .filter(line -> line != null && line.contains(text))
+        .toList();
   }
 
   @Test

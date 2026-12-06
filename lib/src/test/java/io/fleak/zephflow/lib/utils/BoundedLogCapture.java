@@ -44,7 +44,16 @@ public final class BoundedLogCapture implements AutoCloseable {
       };
 
   public BoundedLogCapture(Class<?> owner) {
-    logger = (Logger) LogManager.getLogger(owner);
+    this((Logger) LogManager.getLogger(owner));
+  }
+
+  /** Captures every logger that passes its events to the root, third-party libraries included. */
+  public static BoundedLogCapture everyLogger() {
+    return new BoundedLogCapture((Logger) LogManager.getRootLogger());
+  }
+
+  private BoundedLogCapture(Logger logger) {
+    this.logger = logger;
     originalLevel = logger.getLevel();
     appender.start();
     logger.addAppender(appender);
