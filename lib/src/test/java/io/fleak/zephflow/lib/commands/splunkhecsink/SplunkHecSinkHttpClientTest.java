@@ -24,16 +24,15 @@ import io.fleak.zephflow.lib.utils.TrustAllManager;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.security.KeyStore;
 import java.security.cert.X509Certificate;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLHandshakeException;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -72,12 +71,14 @@ class SplunkHecSinkHttpClientTest {
     server.stop(0);
   }
 
-  private int get(HttpClient client) throws Exception {
-    HttpRequest request =
-        HttpRequest.newBuilder(
-                URI.create("https://localhost:" + server.getAddress().getPort() + "/"))
+  private int get(OkHttpClient client) throws Exception {
+    Request request =
+        new Request.Builder()
+            .url("https://localhost:" + server.getAddress().getPort() + "/")
             .build();
-    return client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
+    try (Response response = client.newCall(request).execute()) {
+      return response.code();
+    }
   }
 
   @Test

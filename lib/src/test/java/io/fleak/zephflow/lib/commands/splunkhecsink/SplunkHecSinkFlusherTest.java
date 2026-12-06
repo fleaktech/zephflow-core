@@ -29,12 +29,13 @@ import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
 import io.fleak.zephflow.lib.deadletter.DeadLetter;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
+import io.fleak.zephflow.lib.utils.MultiAddressTestResolverProvider;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
-import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -42,6 +43,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -49,6 +51,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import okhttp3.OkHttpClient;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -90,7 +93,12 @@ class SplunkHecSinkFlusherTest {
       implements AutoCloseable {
 
     static FakeHec replying(Function<List<String>, Reply> handler) throws IOException {
-      HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+      return replying(new InetSocketAddress("127.0.0.1", 0), handler);
+    }
+
+    static FakeHec replying(InetSocketAddress address, Function<List<String>, Reply> handler)
+        throws IOException {
+      HttpServer server = HttpServer.create(address, 0);
       List<List<String>> requests = Collections.synchronizedList(new ArrayList<>());
       CountDownLatch firstRequest = new CountDownLatch(1);
       server.createContext(
@@ -120,7 +128,15 @@ class SplunkHecSinkFlusherTest {
     }
 
     String url() {
-      return "http://127.0.0.1:" + server.getAddress().getPort() + "/services/collector/event";
+      return url("127.0.0.1");
+    }
+
+    String url(String host) {
+      return "http://" + host + ":" + port() + "/services/collector/event";
+    }
+
+    int port() {
+      return server.getAddress().getPort();
     }
 
     List<Integer> requestSizes() {
@@ -174,14 +190,20 @@ class SplunkHecSinkFlusherTest {
   }
 
   private SplunkHecSinkFlusher fastRetryingFlusher(int batchSize) {
+    return fastRetryingFlusher(
+        hec.url(), SplunkHecSinkCommand.buildHttpClient(true), batchSize, null);
+  }
+
+  private SplunkHecSinkFlusher fastRetryingFlusher(
+      String url, OkHttpClient httpClient, int batchSize, JobContext jobContext) {
     return new SplunkHecSinkFlusher(
-        hec.url(),
+        url,
         "abcd-1234",
-        HttpClient.newHttpClient(),
+        httpClient,
         batchSize,
         SplunkHecSinkCommand.FLUSH_INTERVAL_MS,
         dlqWriter,
-        null,
+        jobContext,
         "splunkNode",
         sinkOutputCounter,
         outputSizeCounter,
@@ -197,7 +219,7 @@ class SplunkHecSinkFlusherTest {
     return new SplunkHecSinkFlusher(
         hec.url(),
         "abcd-1234",
-        HttpClient.newHttpClient(),
+        SplunkHecSinkCommand.buildHttpClient(true),
         batchSize,
         SplunkHecSinkCommand.FLUSH_INTERVAL_MS,
         dlqWriter,
@@ -243,6 +265,70 @@ class SplunkHecSinkFlusherTest {
     }
     assertEquals(List.of(2), hec.requestSizes());
     assertTrue(dlqWriter.deadLetters.isEmpty());
+  }
+
+  @Test
+  void boundedRequestTheFirstAddressReceived_isNotResentToTheNextAddress() throws Exception {
+    hec = FakeHec.replying(lines -> Reply.ok());
+    try (FakeHec ipv6Hec =
+        FakeHec.replying(new InetSocketAddress("::1", hec.port()), lines -> Reply.NO_RESPONSE)) {
+      var hooks = boundedHooks();
+      try (var sink =
+          fastRetryingFlusher(
+              hec.url(MultiAddressTestResolverProvider.IPV6_FIRST_HOST),
+              SplunkHecSinkCommand.buildHttpClient(true),
+              100,
+              JobContext.builder().executionHooks(hooks).build())) {
+        assertThrows(IOException.class, () -> sink.flushBounded(events("a", "b"), Map.of(), hooks));
+        sink.abort();
+      }
+
+      assertEquals(
+          List.of(List.of(2), List.of()), List.of(ipv6Hec.requestSizes(), hec.requestSizes()));
+    }
+  }
+
+  @Test
+  void requestTimeout_isRetriedLikeOtherIoFailures() throws Exception {
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.setExecutor(Executors.newCachedThreadPool());
+    List<List<String>> requests = Collections.synchronizedList(new ArrayList<>());
+    server.createContext(
+        "/services/collector/event",
+        exchange -> {
+          exchange.getRequestBody().readAllBytes();
+          requests.add(List.of());
+          try {
+            Thread.sleep(2_000);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          exchange.close();
+        });
+    server.start();
+    hec = new FakeHec(server, requests, new CountDownLatch(0));
+    OkHttpClient timingOutClient =
+        SplunkHecSinkCommand.buildHttpClient(true)
+            .newBuilder()
+            .callTimeout(Duration.ofMillis(200))
+            .build();
+
+    SimpleSinkCommand.FlushResult result =
+        fastRetryingFlusher(hec.url(), timingOutClient, 2, null).flush(events("a", "b"), Map.of());
+
+    String reason = "Splunk HEC request timed out: timeout";
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0,
+            0,
+            List.of(
+                new ErrorOutput(
+                    new RecordFleakData(Map.of("msg", new StringPrimitiveFleakData("a"))), reason),
+                new ErrorOutput(
+                    new RecordFleakData(Map.of("msg", new StringPrimitiveFleakData("b"))),
+                    reason))),
+        result);
+    assertEquals(3, requests.size());
   }
 
   @Test

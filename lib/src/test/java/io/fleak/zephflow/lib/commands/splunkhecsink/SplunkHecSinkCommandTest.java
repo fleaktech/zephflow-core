@@ -35,6 +35,7 @@ import io.fleak.zephflow.lib.TestUtils;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
 import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
 import io.fleak.zephflow.lib.serdes.encode.EncodeTestSupport;
+import io.fleak.zephflow.lib.utils.MultiAddressTestResolverProvider;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.Serializable;
@@ -404,6 +405,28 @@ class SplunkHecSinkCommandTest {
   }
 
   @Test
+  void hostWithARefusingFirstAddress_deliversToItsNextAddress() throws Exception {
+    try (StubHec hec = new StubHec()) {
+      SplunkHecSinkCommand command =
+          command(
+              hec.url(MultiAddressTestResolverProvider.IPV6_FIRST_HOST),
+              jobContext(true),
+              false,
+              null,
+              new CapturingMetrics());
+      SinkResult result;
+      try {
+        result = write(command);
+      } finally {
+        command.terminate();
+      }
+
+      assertEquals(new SinkResult(2, 2, List.of()), result);
+      assertEquals(LINES_AB, hec.accepted());
+    }
+  }
+
+  @Test
   void storeOn_forbidden_storesBatchAndDeliversItOnceHecAccepts() throws Exception {
     CapturingMetrics metrics = new CapturingMetrics();
     try (StubHec hec = new StubHec()) {
@@ -600,8 +623,17 @@ class SplunkHecSinkCommandTest {
       boolean storeAndForward,
       ExecutionHooks hooks,
       MetricClientProvider metrics) {
+    return command(hec.url(), jobContext, storeAndForward, hooks, metrics);
+  }
+
+  private SplunkHecSinkCommand command(
+      String hecUrl,
+      JobContext jobContext,
+      boolean storeAndForward,
+      ExecutionHooks hooks,
+      MetricClientProvider metrics) {
     Map<String, Object> nodeConfig = new HashMap<>();
-    nodeConfig.put("hecUrl", hec.url());
+    nodeConfig.put("hecUrl", hecUrl);
     nodeConfig.put("credentialId", "hec_token");
     nodeConfig.put("encoding", Map.of("format", Map.of("type", "json", "mode", "object")));
     nodeConfig.put("batchSize", 2);
@@ -680,7 +712,11 @@ class SplunkHecSinkCommandTest {
     }
 
     String url() {
-      return "http://127.0.0.1:" + server.getAddress().getPort() + "/services/collector/event";
+      return url("127.0.0.1");
+    }
+
+    String url(String host) {
+      return "http://" + host + ":" + server.getAddress().getPort() + "/services/collector/event";
     }
 
     List<String> accepted() {

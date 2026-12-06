@@ -27,16 +27,23 @@ import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
+import java.io.InterruptedIOException;
+import java.net.http.HttpTimeoutException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import okhttp3.Call;
+import okhttp3.Callback;
+import okhttp3.MediaType;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
+import okio.BufferedSink;
 import org.apache.commons.lang3.tuple.Pair;
 
 @Slf4j
@@ -46,14 +53,14 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
 
   private final String hecUrl;
   private final String authHeader;
-  private final HttpClient httpClient;
+  private final OkHttpClient httpClient;
   private final int batchSize;
   private final long flushIntervalMs;
 
   public SplunkHecSinkFlusher(
       String hecUrl,
       String hecToken,
-      HttpClient httpClient,
+      OkHttpClient httpClient,
       int batchSize,
       long flushIntervalMs,
       DlqWriter dlqWriter,
@@ -154,18 +161,20 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
     }
     byte[] bodyBytes = buf.toByteArray();
 
-    HttpRequest request =
-        HttpRequest.newBuilder()
-            .uri(URI.create(hecUrl))
+    Request request =
+        new Request.Builder()
+            .url(hecUrl)
             .header("Authorization", authHeader)
-            .header("Content-Type", "application/json")
-            .POST(HttpRequest.BodyPublishers.ofByteArray(bodyBytes))
-            .timeout(Duration.ofSeconds(60))
+            .post(new OneShotJsonBody(bodyBytes))
             .build();
 
-    HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    int status;
+    String responseBody;
+    try (Response response = send(request)) {
+      status = response.code();
+      responseBody = response.body().string();
+    }
 
-    int status = response.statusCode();
     if (status == 200) {
       log.debug("Successfully sent {} events to Splunk HEC", slice.size());
       return new SimpleSinkCommand.FlushResult(slice.size(), bodyBytes.length, List.of());
@@ -173,7 +182,7 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
 
     HecResponseException failure =
         HecResponseException.fromResponse(
-            status, response.body(), slice.stream().map(Pair::getLeft).toList());
+            status, responseBody, slice.stream().map(Pair::getLeft).toList());
     String reason = failure.getMessage();
     if (boundedHooks != null) {
       boolean rejected = status >= 400 && status < 500 && status != 408;
@@ -190,9 +199,46 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
               "hec_http_" + status));
     }
     if (!failure.isRetryable()) {
-      log.error("Splunk HEC returned status {}: {}", status, response.body());
+      log.error("Splunk HEC returned status {}: {}", status, responseBody);
     }
     throw failure;
+  }
+
+  /**
+   * Sends on the client's dispatcher so that an interrupt of the calling thread cancels the call. A
+   * timeout is reported as an {@link HttpTimeoutException}: OkHttp's {@link InterruptedIOException}
+   * would otherwise read as an interrupt and stop the retries.
+   */
+  private Response send(Request request) throws IOException, InterruptedException {
+    Call call = httpClient.newCall(request);
+    CompletableFuture<Response> response = new CompletableFuture<>();
+    call.enqueue(
+        new Callback() {
+          @Override
+          public void onFailure(Call failedCall, IOException failure) {
+            response.completeExceptionally(failure);
+          }
+
+          @Override
+          public void onResponse(Call answeredCall, Response answer) {
+            response.complete(answer);
+          }
+        });
+    try {
+      return response.get();
+    } catch (InterruptedException interrupted) {
+      call.cancel();
+      response.thenAccept(Response::close);
+      throw interrupted;
+    } catch (ExecutionException failed) {
+      if (failed.getCause() instanceof InterruptedIOException timeout) {
+        HttpTimeoutException translated =
+            new HttpTimeoutException("Splunk HEC request timed out: " + timeout.getMessage());
+        translated.addSuppressed(timeout);
+        throw translated;
+      }
+      throw (IOException) failed.getCause();
+    }
   }
 
   private static String failureMessage(Exception e) {
@@ -208,6 +254,41 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
       } catch (Exception e) {
         log.warn("Failed to close DLQ writer", e);
       }
+    }
+  }
+
+  /**
+   * One-shot, so OkHttp never resends a request the server may have received, on the same address
+   * or the host's next one. A connection that fails before the request is sent still moves on to
+   * the next address.
+   */
+  private static final class OneShotJsonBody extends RequestBody {
+    private static final MediaType JSON = MediaType.get("application/json");
+
+    private final byte[] bytes;
+
+    private OneShotJsonBody(byte[] bytes) {
+      this.bytes = bytes;
+    }
+
+    @Override
+    public MediaType contentType() {
+      return JSON;
+    }
+
+    @Override
+    public long contentLength() {
+      return bytes.length;
+    }
+
+    @Override
+    public void writeTo(BufferedSink sink) throws IOException {
+      sink.write(bytes);
+    }
+
+    @Override
+    public boolean isOneShot() {
+      return true;
     }
   }
 
