@@ -13,7 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.jdbcsink;
 
-import io.fleak.zephflow.lib.commands.jdbcsource.JdbcDriverLoader;
+import io.fleak.zephflow.lib.commands.jdbcsource.JdbcConnections;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkDataSizeEstimator;
 import io.fleak.zephflow.lib.utils.SqlIdentifiers;
@@ -135,12 +135,7 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
 
   private void ensureConnection() throws SQLException {
     if (connection == null || connection.isClosed()) {
-      JdbcDriverLoader.loadDriverForUrl(jdbcUrl);
-      if (username != null) {
-        connection = DriverManager.getConnection(jdbcUrl, username, password);
-      } else {
-        connection = DriverManager.getConnection(jdbcUrl);
-      }
+      connection = JdbcConnections.open(jdbcUrl, username, password);
     }
   }
 

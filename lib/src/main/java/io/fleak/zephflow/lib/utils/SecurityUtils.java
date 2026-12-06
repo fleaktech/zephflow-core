@@ -17,9 +17,20 @@ import java.net.InetAddress;
 import java.net.URI;
 import java.util.Arrays;
 import java.util.function.Predicate;
+import java.util.regex.Pattern;
 
 /** Created by bolei on 9/19/24 */
 public interface SecurityUtils {
+  Pattern USER_INFO = Pattern.compile("(?<=://)[^/?#,()]*@");
+
+  /**
+   * Removes the user info from every address in a URL, nested ones such as {@code
+   * failover:(tcp://user:password@host:61616)} included.
+   */
+  static String withoutUserInfo(String url) {
+    return USER_INFO.matcher(url).replaceAll("");
+  }
+
   static boolean isUrlAllowed(String url) {
     return isUrlAllowed(url, address -> false);
   }

@@ -16,9 +16,16 @@ package io.fleak.zephflow.lib.commands.activemqsource;
 import static io.fleak.zephflow.lib.TestUtils.causeChainMessages;
 import static org.junit.jupiter.api.Assertions.*;
 
+import jakarta.jms.ConnectionFactory;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import org.apache.activemq.ActiveMQConnectionFactory;
+import org.apache.activemq.artemis.api.core.TransportConfiguration;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class JmsConnectionFactoryProviderTest {
 
@@ -39,5 +46,73 @@ class JmsConnectionFactoryProviderTest {
 
     assertEquals(
         List.of("brokerUrl is not a valid ActiveMQ broker URL"), causeChainMessages(failure));
+  }
+
+  record ClassicSettings(String brokerUrl, String userName, String password) {}
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "tcp://user:secret@broker:61616 | tcp://broker:61616",
+        "failover:(tcp://user:secret@a:61616,tcp://b:61616)?jms.userName=app&jms.password=pw"
+            + " | failover:(tcp://a:61616,tcp://b:61616)",
+        "tcp://broker:61616?jms.userName=app&jms.password=pw | tcp://broker:61616",
+      })
+  void classicKeepsTheCredentialsTheLibraryReadsAndDropsTheUserInfoItIgnores(
+      String brokerUrl, String expectedBrokerUrl) {
+    ActiveMQConnectionFactory library = new ActiveMQConnectionFactory(brokerUrl);
+
+    ActiveMQConnectionFactory provided =
+        (ActiveMQConnectionFactory) createFactory(ActiveMqSourceDto.BrokerType.CLASSIC, brokerUrl);
+
+    assertEquals(
+        new ClassicSettings(expectedBrokerUrl, library.getUserName(), library.getPassword()),
+        new ClassicSettings(
+            provided.getBrokerURL(), provided.getUserName(), provided.getPassword()));
+  }
+
+  record ArtemisSettings(String user, String password, List<Map<String, Object>> connectorParams) {
+    static ArtemisSettings of(
+        org.apache.activemq.artemis.jms.client.ActiveMQConnectionFactory factory) {
+      return new ArtemisSettings(
+          factory.getUser(),
+          factory.getPassword(),
+          Arrays.stream(factory.getServerLocator().getStaticTransportConfigurations())
+              .map(TransportConfiguration::getParams)
+              .toList());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "tcp://user:secret@broker:61616",
+        "tcp://broker:61616?user=app&password=pa%2Bss+word",
+        "(tcp://a:61616,tcp://b:61616)?ha=true&user=app;password=pw&sslEnabled=true"
+            + "&keyStorePassword=ks&trustStorePassword=ts",
+        "tcp://a:61616?sslEnabled=true&keyStorePassword=ks#tcp://b:61616?keyStorePassword=other",
+        "tcp://broker:61616?socksHost=proxy&socksPassword=sp&password=pw",
+      })
+  void artemisConnectsWithTheCredentialsTheLibraryReadsFromTheUrl(String brokerUrl) {
+    org.apache.activemq.artemis.jms.client.ActiveMQConnectionFactory library =
+        new org.apache.activemq.artemis.jms.client.ActiveMQConnectionFactory(brokerUrl);
+
+    org.apache.activemq.artemis.jms.client.ActiveMQConnectionFactory provided =
+        (org.apache.activemq.artemis.jms.client.ActiveMQConnectionFactory)
+            createFactory(ActiveMqSourceDto.BrokerType.ARTEMIS, brokerUrl);
+
+    assertEquals(ArtemisSettings.of(library), ArtemisSettings.of(provided));
+  }
+
+  private static ConnectionFactory createFactory(
+      ActiveMqSourceDto.BrokerType brokerType, String brokerUrl) {
+    return new JmsConnectionFactoryProvider()
+        .createConnectionFactory(
+            ActiveMqSourceDto.Config.builder()
+                .brokerType(brokerType)
+                .brokerUrl(brokerUrl)
+                .destination("orders")
+                .build());
   }
 }
