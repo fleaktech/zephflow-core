@@ -39,8 +39,6 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
-import org.apache.logging.log4j.core.LogEvent;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -412,21 +410,8 @@ class AzureEventHubClientFactoryTest {
                           null, storageConnectionString, storageEndpoint, "checkpoints"));
 
       assertEquals(List.of(expectedMessage), causeChainMessages(failure));
-      assertEquals(List.of(), linesContaining(logs.events(), "s3cr3t-sentinel"));
+      assertEquals(List.of(), logs.linesContaining("s3cr3t-sentinel"));
     }
-  }
-
-  private static List<String> linesContaining(List<LogEvent> events, String text) {
-    return events.stream()
-        .flatMap(
-            event ->
-                Stream.concat(
-                    Stream.of(event.getMessage().getFormattedMessage()),
-                    event.getThrown() == null
-                        ? Stream.empty()
-                        : causeChainMessages(event.getThrown()).stream()))
-        .filter(line -> line != null && line.contains(text))
-        .toList();
   }
 
   @Test
