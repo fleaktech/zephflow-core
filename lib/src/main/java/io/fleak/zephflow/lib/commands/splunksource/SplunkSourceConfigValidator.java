@@ -51,19 +51,17 @@ public class SplunkSourceConfigValidator implements ConfigValidator {
           StringUtils.isNotBlank(url.getHost()),
           of("splunkUrl"),
           "splunkUrl must include a host.",
-          "splunkUrl must have a host: %s",
-          config.getSplunkUrl());
+          "splunkUrl must have a host");
       String scheme = url.getProtocol();
       require(
           "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme),
           of("splunkUrl"),
           "splunkUrl must use the http or https scheme.",
-          "splunkUrl must have http or https scheme: %s",
-          config.getSplunkUrl());
+          "splunkUrl must have http or https scheme");
     } catch (MalformedURLException e) {
       throw ConfigurationValidationException.at(
           of("splunkUrl"),
-          new IllegalArgumentException("splunkUrl is not a valid URL: " + config.getSplunkUrl(), e),
+          new IllegalArgumentException("splunkUrl is not a valid URL"),
           "splunkUrl must be a valid http or https URL with a host.");
     }
 

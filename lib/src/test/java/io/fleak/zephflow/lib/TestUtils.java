@@ -24,6 +24,7 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import io.fleak.zephflow.lib.utils.JsonUtils;
 import java.io.Serializable;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,6 +49,15 @@ public class TestUtils {
                 METRIC_TAG_SERVICE, "my_service",
                 METRIC_TAG_ENV, "my_env"))
         .build();
+  }
+
+  /** The messages of a failure and each of its causes, outermost first. */
+  public static List<String> causeChainMessages(Throwable failure) {
+    List<String> messages = new ArrayList<>();
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      messages.add(cause.getMessage());
+    }
+    return messages;
   }
 
   public static JobContext buildJobContext() {
