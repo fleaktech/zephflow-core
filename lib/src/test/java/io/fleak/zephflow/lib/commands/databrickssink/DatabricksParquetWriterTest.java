@@ -341,6 +341,32 @@ class DatabricksParquetWriterTest {
   }
 
   @Test
+  void nestedIsoTimestampStringWritesRealParquet() throws Exception {
+    StructType schema =
+        new StructType()
+            .add(
+                "ProductionPerformance",
+                new StructType()
+                    .add(
+                        "ApplicationArea",
+                        new StructType().add("CreationDateTime", TimestampType.TIMESTAMP, true),
+                        true),
+                true);
+    Map<String, Object> input =
+        Map.of(
+            "ProductionPerformance",
+            Map.of("ApplicationArea", Map.of("CreationDateTime", "2026-06-20T15:03:51Z")));
+
+    List<Group> groups =
+        readGroups(new DatabricksParquetWriter(schema).writeParquetFiles(List.of(input), tempDir));
+
+    Map<?, ?> productionPerformance =
+        (Map<?, ?>) decodeRecord(groups.getFirst(), schema).get("ProductionPerformance");
+    Map<?, ?> applicationArea = (Map<?, ?>) productionPerformance.get("ApplicationArea");
+    assertEquals(1_781_967_831_000_000L, applicationArea.get("CreationDateTime"));
+  }
+
+  @Test
   void decimalFixedWidthPreservesSignedBoundariesAndExistingNarrowing() throws Exception {
     DecimalType type = new DecimalType(19, 0); // Signed nine-byte physical encoding.
     BigInteger minimum = BigInteger.ONE.shiftLeft(71).negate();
