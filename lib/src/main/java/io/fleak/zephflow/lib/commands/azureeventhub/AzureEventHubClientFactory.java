@@ -109,6 +109,11 @@ public class AzureEventHubClientFactory implements Serializable {
     }
   }
 
+  private static final String INVALID_STORAGE_CONNECTION_STRING =
+      "checkpointStorageConnectionString is not a valid storage connection string";
+  private static final String INVALID_STORAGE_ENDPOINT =
+      "checkpointStorageEndpoint is not a valid URL";
+
   /**
    * Builds the blob-backed {@link CheckpointStore} used by the source to persist partition offsets.
    * The checkpoint store lives in an Azure Storage account (distinct from the Event Hub namespace):
@@ -126,11 +131,19 @@ public class AzureEventHubClientFactory implements Serializable {
       String containerName) {
     BlobContainerClientBuilder builder = new BlobContainerClientBuilder();
     if (StringUtils.isNotBlank(storageConnectionString)) {
+      // The SDK logs its parse failures, address and key included, before throwing.
+      if (!CheckpointStorageAddress.isValidConnectionString(storageConnectionString)) {
+        throw new IllegalArgumentException(INVALID_STORAGE_CONNECTION_STRING);
+      }
       parsingConnectionString(
           () -> builder.connectionString(storageConnectionString),
-          "checkpointStorageConnectionString is not a valid storage connection string");
+          INVALID_STORAGE_CONNECTION_STRING);
     } else {
-      builder.endpoint(storageEndpoint).credential(resolveTokenCredential(eventHubConnection));
+      if (!CheckpointStorageAddress.isValidEndpoint(storageEndpoint)) {
+        throw new IllegalArgumentException(INVALID_STORAGE_ENDPOINT);
+      }
+      parsingConnectionString(() -> builder.endpoint(storageEndpoint), INVALID_STORAGE_ENDPOINT);
+      builder.credential(resolveTokenCredential(eventHubConnection));
     }
     // containerName MUST be set AFTER connectionString()/endpoint(): both re-parse the address and
     // reset the container to the default "$root", so setting it earlier is silently discarded
