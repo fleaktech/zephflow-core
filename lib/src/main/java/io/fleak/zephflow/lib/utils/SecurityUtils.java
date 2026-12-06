@@ -15,8 +15,10 @@ package io.fleak.zephflow.lib.utils;
 
 import java.net.InetAddress;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.Arrays;
 import java.util.function.Predicate;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** Created by bolei on 9/19/24 */
@@ -24,11 +26,26 @@ public interface SecurityUtils {
   Pattern USER_INFO = Pattern.compile("(?<=://)[^/?#,()]*@");
 
   /**
-   * Removes the user info from every address in a URL, nested ones such as {@code
-   * failover:(tcp://user:password@host:61616)} included.
+   * Removes the user info from a URL. A URL that does not parse as one address, such as {@code
+   * failover:(tcp://user:password@host:61616)}, loses the user info of each nested address, unless
+   * that holds a ',', '(' or ')'.
    */
   static String withoutUserInfo(String url) {
-    return USER_INFO.matcher(url).replaceAll("");
+    String authority;
+    try {
+      authority = new URI(url).getRawAuthority();
+    } catch (URISyntaxException e) {
+      return USER_INFO.matcher(url).replaceAll("");
+    }
+    if (authority == null) {
+      return USER_INFO.matcher(url).replaceAll("");
+    }
+    int userInfoEnd = authority.lastIndexOf('@');
+    if (userInfoEnd < 0) {
+      return url;
+    }
+    return url.replaceFirst(
+        Pattern.quote(authority), Matcher.quoteReplacement(authority.substring(userInfoEnd + 1)));
   }
 
   static boolean isUrlAllowed(String url) {

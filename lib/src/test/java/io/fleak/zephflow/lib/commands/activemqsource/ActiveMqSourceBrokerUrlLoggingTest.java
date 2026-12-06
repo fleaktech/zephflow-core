@@ -32,6 +32,7 @@ class ActiveMqSourceBrokerUrlLoggingTest {
       delimiter = '|',
       value = {
         "CLASSIC | tcp://user:s3cr3t-sentinel@127.0.0.1:1",
+        "CLASSIC | tcp://us,er(x):s3cr3t-sentinel@127.0.0.1:1",
         "CLASSIC | failover:(tcp://user:s3cr3t-sentinel@127.0.0.1:1)?maxReconnectAttempts=1&initialReconnectDelay=1",
         "CLASSIC | failover:(tcp://127.0.0.1:1)?maxReconnectAttempts=1&initialReconnectDelay=1&jms.userName=user&jms.password=s3cr3t-sentinel",
         "CLASSIC | tcp://127.0.0.1:1?jms.userName=user&jms.password=s3cr3t-sentinel",

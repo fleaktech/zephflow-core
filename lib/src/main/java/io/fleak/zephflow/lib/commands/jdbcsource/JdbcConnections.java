@@ -20,6 +20,7 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 
@@ -37,16 +38,19 @@ public final class JdbcConnections {
 
   private JdbcConnections() {}
 
-  /** Connects as {@link DriverManager#getConnection(String, String, String)} does. */
+  /**
+   * Connects as {@link DriverManager#getConnection(String, String, String)} does, or, without a
+   * username, as {@link DriverManager#getConnection(String)} does, ignoring the password.
+   */
   public static Connection open(String jdbcUrl, String username, String password)
       throws SQLException {
     JdbcDriverLoader.loadDriverForUrl(jdbcUrl);
     Properties properties = new Properties();
     if (username != null) {
       properties.setProperty("user", username);
-    }
-    if (password != null) {
-      properties.setProperty("password", password);
+      if (password != null) {
+        properties.setProperty("password", password);
+      }
     }
     if (!jdbcUrl.startsWith(POSTGRESQL_PREFIX)) {
       return DriverManager.getConnection(jdbcUrl, properties);
@@ -54,32 +58,42 @@ public final class JdbcConnections {
     return DriverManager.getConnection(withoutPostgresSecrets(jdbcUrl, properties), properties);
   }
 
-  /** Splits the query as PgJDBC does: at the first '?', then at every '&'. */
+  /**
+   * Splits the query as PgJDBC does: at the first '?', then at every '&amp;', a parameter without a
+   * value setting an empty one, the last of a name winning. A URL whose secret does not decode is
+   * left for PgJDBC to refuse as before.
+   */
   private static String withoutPostgresSecrets(String jdbcUrl, Properties properties) {
     int queryStart = jdbcUrl.indexOf('?');
     if (queryStart < 0) {
       return jdbcUrl;
     }
+    Properties secrets = new Properties();
     List<String> keptParameters = new ArrayList<>();
     for (String parameter : jdbcUrl.substring(queryStart + 1).split("&")) {
       int separator = parameter.indexOf('=');
-      if (separator < 0
-          || !POSTGRESQL_SECRET_PARAMETERS.contains(parameter.substring(0, separator))) {
+      String name = separator < 0 ? parameter : parameter.substring(0, separator);
+      if (!POSTGRESQL_SECRET_PARAMETERS.contains(name)) {
         keptParameters.add(parameter);
         continue;
       }
-      properties.setProperty(
-          parameter.substring(0, separator), decode(parameter.substring(separator + 1)));
+      Optional<String> value =
+          separator < 0 ? Optional.of("") : decode(parameter.substring(separator + 1));
+      if (value.isEmpty()) {
+        return jdbcUrl;
+      }
+      secrets.setProperty(name, value.get());
     }
+    properties.putAll(secrets);
     String query = keptParameters.isEmpty() ? "" : "?" + String.join("&", keptParameters);
     return jdbcUrl.substring(0, queryStart) + query;
   }
 
-  private static String decode(String value) {
+  private static Optional<String> decode(String value) {
     try {
-      return URLDecoder.decode(value, StandardCharsets.UTF_8);
+      return Optional.of(URLDecoder.decode(value, StandardCharsets.UTF_8));
     } catch (IllegalArgumentException e) {
-      throw new IllegalArgumentException("jdbcUrl has a password that is not URL-encoded");
+      return Optional.empty();
     }
   }
 }

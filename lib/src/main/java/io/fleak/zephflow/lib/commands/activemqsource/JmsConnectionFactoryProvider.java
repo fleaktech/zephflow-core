@@ -44,6 +44,8 @@ import org.apache.activemq.artemis.api.core.TransportConfiguration;
 public class JmsConnectionFactoryProvider {
 
   private static final Pattern QUERY_SEPARATOR = Pattern.compile("[&;]");
+  private static final Pattern ENCODED_SEPARATOR =
+      Pattern.compile("%26|%3B", Pattern.CASE_INSENSITIVE);
   private static final String ARTEMIS_USER = "user";
   private static final String ARTEMIS_PASSWORD = "password";
   private static final Set<String> ARTEMIS_CONNECTOR_PASSWORDS =
@@ -80,7 +82,7 @@ public class JmsConnectionFactoryProvider {
         factory.getServerLocator().getStaticTransportConfigurations()) {
       for (String name : ARTEMIS_CONNECTOR_PASSWORDS) {
         if (secrets.containsKey(name)) {
-          connector.getParams().putIfAbsent(name, secrets.get(name));
+          connector.getParams().put(name, secrets.get(name));
         }
       }
     }
@@ -88,28 +90,44 @@ public class JmsConnectionFactoryProvider {
   }
 
   /**
-   * Removes the secret parameters from the query that applies to every address, decoding them as
-   * Artemis does, into {@code secrets}.
+   * Removes the secret parameters of the one query, which Artemis applies to every connector, into
+   * {@code secrets}, decoding them as Artemis does. A URL is left as it is when moving the secrets
+   * could change what Artemis reads: an address with a query of its own (Artemis names a connector
+   * after it and mixes the queries by position), connectors after '#', an encoded '&amp;' or ';'
+   * (Artemis splits after decoding), or a secret parameter without a value.
    */
   private static String withoutArtemisSecrets(String brokerUrl, Map<String, String> secrets) {
-    int fragmentStart = brokerUrl.indexOf('#');
-    String address = fragmentStart < 0 ? brokerUrl : brokerUrl.substring(0, fragmentStart);
-    String fragment = fragmentStart < 0 ? "" : brokerUrl.substring(fragmentStart);
-    int queryStart = address.lastIndexOf('?');
-    if (queryStart < 0 || address.indexOf(')', queryStart) >= 0) {
+    int queryStart = brokerUrl.lastIndexOf('?');
+    if (queryStart < 0
+        || brokerUrl.indexOf('?') != queryStart
+        || brokerUrl.indexOf('#') >= 0
+        || brokerUrl.indexOf(')', queryStart) >= 0) {
       return brokerUrl;
     }
+    String query = brokerUrl.substring(queryStart + 1);
+    if (ENCODED_SEPARATOR.matcher(query).find()) {
+      return brokerUrl;
+    }
+    Map<String, String> found = new HashMap<>();
     List<String> keptParameters = new ArrayList<>();
-    for (String parameter : QUERY_SEPARATOR.split(address.substring(queryStart + 1))) {
-      String name = URLDecoder.decode(parameter.split("=", 2)[0], StandardCharsets.UTF_8);
-      if (!isArtemisSecret(name) || !parameter.contains("=")) {
+    for (String parameter : QUERY_SEPARATOR.split(query)) {
+      int separator = parameter.indexOf('=');
+      String name =
+          URLDecoder.decode(
+              separator < 0 ? parameter : parameter.substring(0, separator),
+              StandardCharsets.UTF_8);
+      if (!isArtemisSecret(name)) {
         keptParameters.add(parameter);
         continue;
       }
-      secrets.put(name, decodeArtemisValue(parameter.substring(parameter.indexOf('=') + 1)));
+      if (separator < 0) {
+        return brokerUrl;
+      }
+      found.put(name, decodeArtemisValue(parameter.substring(separator + 1)));
     }
-    String query = keptParameters.isEmpty() ? "" : "?" + String.join("&", keptParameters);
-    return address.substring(0, queryStart) + query + fragment;
+    secrets.putAll(found);
+    String keptQuery = keptParameters.isEmpty() ? "" : "?" + String.join("&", keptParameters);
+    return brokerUrl.substring(0, queryStart) + keptQuery;
   }
 
   private static boolean isArtemisSecret(String name) {

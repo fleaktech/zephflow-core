@@ -33,7 +33,6 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -46,6 +45,7 @@ class MqttSourceBrokerUrlLoggingTest {
         "ssl://user:s3cr3t-sentinel@127.0.0.1:1",
         "ws://user:s3cr3t-sentinel@127.0.0.1:1/mqtt",
         "wss://user:s3cr3t-sentinel@127.0.0.1:1/mqtt",
+        "ws://us,er:s3cr3t-sentinel(x)@127.0.0.1:1/mqtt",
       })
   void aFailedConnectionLogsNoBrokerCredentials(String brokerUrl) {
     MqttSourceCommand command = command(brokerUrl);
@@ -65,21 +65,22 @@ class MqttSourceBrokerUrlLoggingTest {
     }
   }
 
-  @Test
-  void websocketUserInfoStillReachesTheBrokerAsBasicAuthorization() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"user:s3cr3t-sentinel", "us,er:s3cr3t-sentinel(x)"})
+  void websocketUserInfoStillReachesTheBrokerAsOneBasicAuthorization(String userInfo)
+      throws Exception {
     try (ServerSocket broker = new ServerSocket(0)) {
       CompletableFuture<List<String>> handshake =
           CompletableFuture.supplyAsync(() -> readHandshakeAuthorization(broker));
       MqttSourceCommand command =
-          command("ws://user:s3cr3t-sentinel@127.0.0.1:" + broker.getLocalPort() + "/mqtt");
+          command("ws://" + userInfo + "@127.0.0.1:" + broker.getLocalPort() + "/mqtt");
 
       assertThrows(
           RuntimeException.class,
           () -> command.initialize(new MetricClientProvider.NoopMetricClientProvider()));
 
       String expectedToken =
-          Base64.getEncoder()
-              .encodeToString("user:s3cr3t-sentinel".getBytes(StandardCharsets.UTF_8));
+          Base64.getEncoder().encodeToString(userInfo.getBytes(StandardCharsets.UTF_8));
       assertEquals(
           List.of("Authorization: Basic " + expectedToken), handshake.get(10, TimeUnit.SECONDS));
     }

@@ -58,6 +58,7 @@ class JmsConnectionFactoryProviderTest {
         "failover:(tcp://user:secret@a:61616,tcp://b:61616)?jms.userName=app&jms.password=pw"
             + " | failover:(tcp://a:61616,tcp://b:61616)",
         "tcp://broker:61616?jms.userName=app&jms.password=pw | tcp://broker:61616",
+        "tcp://us,er(x):secret@broker:61616 | tcp://broker:61616",
       })
   void classicKeepsTheCredentialsTheLibraryReadsAndDropsTheUserInfoItIgnores(
       String brokerUrl, String expectedBrokerUrl) {
@@ -72,15 +73,20 @@ class JmsConnectionFactoryProviderTest {
             provided.getBrokerURL(), provided.getUserName(), provided.getPassword()));
   }
 
-  record ArtemisSettings(String user, String password, List<Map<String, Object>> connectorParams) {
+  record ArtemisSettings(
+      String user,
+      String password,
+      List<String> connectorNames,
+      List<Map<String, Object>> connectorParams) {
     static ArtemisSettings of(
         org.apache.activemq.artemis.jms.client.ActiveMQConnectionFactory factory) {
+      TransportConfiguration[] connectors =
+          factory.getServerLocator().getStaticTransportConfigurations();
       return new ArtemisSettings(
           factory.getUser(),
           factory.getPassword(),
-          Arrays.stream(factory.getServerLocator().getStaticTransportConfigurations())
-              .map(TransportConfiguration::getParams)
-              .toList());
+          Arrays.stream(connectors).map(TransportConfiguration::getName).toList(),
+          Arrays.stream(connectors).map(TransportConfiguration::getParams).toList());
     }
   }
 
@@ -93,6 +99,12 @@ class JmsConnectionFactoryProviderTest {
             + "&keyStorePassword=ks&trustStorePassword=ts",
         "tcp://a:61616?sslEnabled=true&keyStorePassword=ks#tcp://b:61616?keyStorePassword=other",
         "tcp://broker:61616?socksHost=proxy&socksPassword=sp&password=pw",
+        "(tcp://a:61616?keyStorePassword=inner,tcp://b:61616)?keyStorePassword=outer",
+        "(tcp://a:61616,tcp://b:61616?keyStorePassword=inner)?keyStorePassword=outer&password=pw",
+        "tcp://broker:61616?password=p%26password=other",
+        "tcp://broker:61616?password=p%3Bpassword=other",
+        "tcp://broker:61616?password=pw&password",
+        "tcp://us,er(x):secret@broker:61616?password=pw",
       })
   void artemisConnectsWithTheCredentialsTheLibraryReadsFromTheUrl(String brokerUrl) {
     org.apache.activemq.artemis.jms.client.ActiveMQConnectionFactory library =
