@@ -13,11 +13,11 @@
  */
 package io.fleak.zephflow.lib.commands.fssource.backend.s3;
 
+import io.fleak.zephflow.lib.aws.AwsClientFactory;
 import io.fleak.zephflow.lib.commands.fssource.api.FileLister;
 import io.fleak.zephflow.lib.commands.fssource.api.FileReader;
 import io.fleak.zephflow.lib.commands.fssource.api.FsBackend;
 import io.fleak.zephflow.lib.commands.fssource.api.FsBackendConfig;
-import java.net.URI;
 import java.util.Set;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -63,7 +63,8 @@ public final class S3Backend implements FsBackend {
     }
     if (s3BackendConfig.s3EndpointOverride() != null
         && !s3BackendConfig.s3EndpointOverride().isBlank()) {
-      s3ClientBuilder.endpointOverride(URI.create(s3BackendConfig.s3EndpointOverride()));
+      s3ClientBuilder.endpointOverride(
+          AwsClientFactory.parseEndpointOverride(s3BackendConfig.s3EndpointOverride()));
       s3ClientBuilder.forcePathStyle(true);
     }
     return s3ClientBuilder.build();

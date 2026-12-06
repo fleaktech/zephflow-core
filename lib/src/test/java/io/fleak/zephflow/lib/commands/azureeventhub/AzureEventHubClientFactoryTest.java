@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.azureeventhub;
 
+import static io.fleak.zephflow.lib.TestUtils.causeChainMessages;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -25,6 +26,7 @@ import com.azure.storage.blob.models.BlobErrorCode;
 import com.azure.storage.blob.models.BlobItem;
 import com.azure.storage.blob.models.BlobStorageException;
 import java.util.Iterator;
+import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -226,5 +228,46 @@ class AzureEventHubClientFactoryTest {
     PagedIterable<BlobItem> page = mock(PagedIterable.class);
     when(page.iterator()).thenReturn(listing);
     return page;
+  }
+
+  @Test
+  void malformedConnectionStringStaysOutOfTheMessage() {
+    AzureEventHubConnectionConfig connection =
+        new AzureEventHubConnectionConfig(
+            "Endpoint=sb://user:s3cr3t-sentinel@namespace host/;SharedAccessKeyName=send;"
+                + "SharedAccessKey=s3cr3t-sentinel",
+            null,
+            "events",
+            null,
+            null,
+            null);
+
+    IllegalArgumentException failure =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new AzureEventHubClientFactory().createProducerClient(connection));
+
+    assertEquals(
+        List.of("connectionString is not a valid Event Hubs connection string"),
+        causeChainMessages(failure));
+  }
+
+  @Test
+  void malformedStorageConnectionStringStaysOutOfTheMessage() {
+    IllegalArgumentException failure =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                new AzureEventHubClientFactory()
+                    .createBlobCheckpointStore(
+                        null,
+                        "DefaultEndpointsProtocol=https;AccountName=account;"
+                            + "AccountKey=s3cr3t-sentinel;BlobEndpoint=https://user:s3cr3t-sentinel@blob host/",
+                        null,
+                        "checkpoints"));
+
+    assertEquals(
+        List.of("checkpointStorageConnectionString is not a valid storage connection string"),
+        causeChainMessages(failure));
   }
 }

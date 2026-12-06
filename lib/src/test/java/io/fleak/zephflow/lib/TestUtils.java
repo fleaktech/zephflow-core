@@ -25,9 +25,12 @@ import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import io.fleak.zephflow.lib.utils.JsonUtils;
 import java.io.Serializable;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.testcontainers.utility.DockerImageName;
 
 public class TestUtils {
@@ -51,13 +54,26 @@ public class TestUtils {
         .build();
   }
 
-  /** The messages of a failure and each of its causes, outermost first. */
+  /**
+   * The messages of a failure, its suppressed exceptions and its causes, depth first with each
+   * failure before its suppressed exceptions and cause.
+   */
   public static List<String> causeChainMessages(Throwable failure) {
     List<String> messages = new ArrayList<>();
-    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-      messages.add(cause.getMessage());
-    }
+    collectMessages(failure, messages, Collections.newSetFromMap(new IdentityHashMap<>()));
     return messages;
+  }
+
+  private static void collectMessages(
+      Throwable failure, List<String> messages, Set<Throwable> visited) {
+    if (failure == null || !visited.add(failure)) {
+      return;
+    }
+    messages.add(failure.getMessage());
+    for (Throwable suppressed : failure.getSuppressed()) {
+      collectMessages(suppressed, messages, visited);
+    }
+    collectMessages(failure.getCause(), messages, visited);
   }
 
   public static JobContext buildJobContext() {

@@ -24,7 +24,11 @@ import org.eclipse.paho.mqttv5.common.MqttException;
 public class MqttClientProvider {
 
   public MqttClient createClient(MqttSourceDto.Config config) throws MqttException {
-    return new MqttClient(config.getBrokerUrl(), config.getClientId(), new MemoryPersistence());
+    try {
+      return new MqttClient(config.getBrokerUrl(), config.getClientId(), new MemoryPersistence());
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException("brokerUrl is not a valid MQTT broker URL");
+    }
   }
 
   public MqttConnectionOptions buildConnectionOptions(

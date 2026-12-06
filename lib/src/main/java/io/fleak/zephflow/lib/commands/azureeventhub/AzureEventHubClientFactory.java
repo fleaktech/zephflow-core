@@ -48,11 +48,16 @@ import org.apache.commons.lang3.StringUtils;
 @Slf4j
 public class AzureEventHubClientFactory implements Serializable {
 
+  private static final String INVALID_EVENT_HUB_CONNECTION_STRING =
+      "connectionString is not a valid Event Hubs connection string";
+
   /** Builds a producer client (sink) for the given Event Hub connection. */
   public EventHubProducerClient createProducerClient(AzureEventHubConnectionConfig connection) {
     EventHubClientBuilder builder = new EventHubClientBuilder();
     if (connection.usesConnectionString()) {
-      builder.connectionString(connection.connectionString(), connection.eventHubName());
+      parsingConnectionString(
+          () -> builder.connectionString(connection.connectionString(), connection.eventHubName()),
+          INVALID_EVENT_HUB_CONNECTION_STRING);
     } else {
       builder.credential(
           connection.fullyQualifiedNamespace(),
@@ -83,7 +88,9 @@ public class AzureEventHubClientFactory implements Serializable {
             .processError(processError)
             .trackLastEnqueuedEventProperties(true);
     if (connection.usesConnectionString()) {
-      builder.connectionString(connection.connectionString(), connection.eventHubName());
+      parsingConnectionString(
+          () -> builder.connectionString(connection.connectionString(), connection.eventHubName()),
+          INVALID_EVENT_HUB_CONNECTION_STRING);
     } else {
       builder.credential(
           connection.fullyQualifiedNamespace(),
@@ -91,6 +98,15 @@ public class AzureEventHubClientFactory implements Serializable {
           resolveTokenCredential(connection));
     }
     return builder.buildEventProcessorClient();
+  }
+
+  /** The SDK's parse failures quote the connection string, so they are replaced. */
+  private static void parsingConnectionString(Runnable parse, String failureMessage) {
+    try {
+      parse.run();
+    } catch (RuntimeException e) {
+      throw new IllegalArgumentException(failureMessage);
+    }
   }
 
   /**
@@ -110,7 +126,9 @@ public class AzureEventHubClientFactory implements Serializable {
       String containerName) {
     BlobContainerClientBuilder builder = new BlobContainerClientBuilder();
     if (StringUtils.isNotBlank(storageConnectionString)) {
-      builder.connectionString(storageConnectionString);
+      parsingConnectionString(
+          () -> builder.connectionString(storageConnectionString),
+          "checkpointStorageConnectionString is not a valid storage connection string");
     } else {
       builder.endpoint(storageEndpoint).credential(resolveTokenCredential(eventHubConnection));
     }

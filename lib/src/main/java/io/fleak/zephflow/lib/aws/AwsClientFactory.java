@@ -194,7 +194,7 @@ public class AwsClientFactory implements Serializable {
 
     if (!StringUtils.isEmpty(s3EndpointOverride)) {
       log.info("Setting s3 endpoint to {}", loggableEndpoint(s3EndpointOverride));
-      builder.endpointOverride(URI.create(s3EndpointOverride));
+      builder.endpointOverride(parseEndpointOverride(s3EndpointOverride));
     }
 
     if (StringUtils.contains(s3EndpointOverride, "minio")
@@ -206,12 +206,21 @@ public class AwsClientFactory implements Serializable {
     return builder;
   }
 
+  /** {@link URI#create}'s failure quotes the endpoint, which may carry credentials. */
+  public static URI parseEndpointOverride(String endpoint) {
+    try {
+      return URI.create(endpoint);
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException("s3EndpointOverride is not a valid URI");
+    }
+  }
+
   /** Scheme, host and port only: user info, path and query stay out of logs. */
   static String loggableEndpoint(String endpoint) {
     if (StringUtils.isBlank(endpoint)) {
       return "none";
     }
-    URI uri = URI.create(endpoint);
+    URI uri = parseEndpointOverride(endpoint);
     if (uri.getHost() == null) {
       return "an endpoint without a host";
     }
@@ -252,7 +261,7 @@ public class AwsClientFactory implements Serializable {
 
     if (!StringUtils.isEmpty(s3EndpointOverride)) {
       log.info("Setting s3 async endpoint to {}", loggableEndpoint(s3EndpointOverride));
-      asyncBuilder.endpointOverride(URI.create(s3EndpointOverride));
+      asyncBuilder.endpointOverride(parseEndpointOverride(s3EndpointOverride));
     }
 
     if (StringUtils.contains(s3EndpointOverride, "minio")
