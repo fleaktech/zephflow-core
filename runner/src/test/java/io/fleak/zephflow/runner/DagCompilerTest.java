@@ -75,7 +75,7 @@ class DagCompilerTest {
               () -> new DagCompiler(Map.of("enrichment", factory)).compile(definition, true));
 
       assertEquals(
-          "failed to compile DAG node enrich (enrichment), reason: lookup url is required",
+          "failed to compile DAG node: enrich (enrichment), reason: lookup url is required",
           failure.getMessage());
       assertEquals(
           List.of(

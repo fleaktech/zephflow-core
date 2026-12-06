@@ -146,7 +146,7 @@ public class DagExecutorTest {
             ErrorType.NODE_COMPILATION,
             "invalid_filter",
             "filter",
-            "failed to compile DAG node invalid_filter (filter), reason: expression:"
+            "failed to compile DAG node: invalid_filter (filter), reason: expression:"
                 + " {\"offendingSymbol\":\"[@1,5:6='is',<32>,1:5]\","
                 + "\"line\":1,\"charPositionInLine\":5,\"message\":\"mismatched input 'is'"
                 + " expecting {<EOF>, 'or', 'and', '==', '!=', '<', '>', '<=', '>=', '+', '-', '*',"

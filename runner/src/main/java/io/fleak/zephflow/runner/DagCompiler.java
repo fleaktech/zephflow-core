@@ -123,7 +123,7 @@ public record DagCompiler(Map<String, CommandFactory> commandFactoryMap) {
         node.getId(),
         commandName,
         String.format(
-            "failed to compile DAG node %s (%s), reason: %s",
+            "failed to compile DAG node: %s (%s), reason: %s",
             node.getId(), commandName, e.getMessage()),
         e);
   }
