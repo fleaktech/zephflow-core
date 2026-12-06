@@ -25,13 +25,25 @@ import io.fleak.zephflow.lib.credentials.ApiKeyCredential;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import io.fleak.zephflow.lib.utils.TrustAllManager;
+import java.io.IOException;
+import java.net.Proxy;
+import java.net.ProxySelector;
+import java.net.SocketAddress;
+import java.net.URI;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
 import java.security.SecureRandom;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
+import lombok.RequiredArgsConstructor;
 import okhttp3.Dispatcher;
 import okhttp3.OkHttpClient;
 
@@ -167,8 +179,12 @@ public class SplunkHecSinkCommand extends SimpleSinkCommand<SplunkHecOutboundEve
             .callTimeout(Duration.ofSeconds(60))
             .followRedirects(false)
             .followSslRedirects(false);
+    ProxySelector jvmProxySelector = ProxySelector.getDefault();
+    if (jvmProxySelector != null) {
+      builder.proxySelector(new FirstProxyOnly(jvmProxySelector));
+    }
     if (verifySsl) {
-      return builder.build();
+      return withJvmDefaultTls(builder).build();
     }
     try {
       TrustAllManager trustAll = new TrustAllManager();
@@ -180,6 +196,44 @@ public class SplunkHecSinkCommand extends SimpleSinkCommand<SplunkHecOutboundEve
           .build();
     } catch (Exception e) {
       throw new RuntimeException("Failed to build trust-all HttpClient", e);
+    }
+  }
+
+  /** The JVM's default SSL context, so a default client key store still sends its certificate. */
+  private static OkHttpClient.Builder withJvmDefaultTls(OkHttpClient.Builder builder) {
+    try {
+      TrustManagerFactory trustManagers =
+          TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+      trustManagers.init((KeyStore) null);
+      X509TrustManager trustManager =
+          Arrays.stream(trustManagers.getTrustManagers())
+              .filter(X509TrustManager.class::isInstance)
+              .map(X509TrustManager.class::cast)
+              .findFirst()
+              .orElseThrow();
+      return builder.sslSocketFactory(SSLContext.getDefault().getSocketFactory(), trustManager);
+    } catch (GeneralSecurityException e) {
+      throw new RuntimeException("Failed to load the JVM default TLS settings", e);
+    }
+  }
+
+  /**
+   * Hands OkHttp only the first proxy the JVM selects. OkHttp would otherwise fall back to the next
+   * entry, often a direct connection, when that proxy refuses.
+   */
+  @RequiredArgsConstructor
+  private static final class FirstProxyOnly extends ProxySelector {
+    private final ProxySelector jvmProxySelector;
+
+    @Override
+    public List<Proxy> select(URI uri) {
+      List<Proxy> proxies = jvmProxySelector.select(uri);
+      return proxies.isEmpty() ? List.of(Proxy.NO_PROXY) : List.of(proxies.getFirst());
+    }
+
+    @Override
+    public void connectFailed(URI uri, SocketAddress address, IOException failure) {
+      jvmProxySelector.connectFailed(uri, address, failure);
     }
   }
 }

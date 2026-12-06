@@ -35,7 +35,7 @@ import io.fleak.zephflow.lib.TestUtils;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
 import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
 import io.fleak.zephflow.lib.serdes.encode.EncodeTestSupport;
-import io.fleak.zephflow.lib.utils.MultiAddressTestResolverProvider;
+import io.fleak.zephflow.lib.utils.TestHostsResolverProvider;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.Serializable;
@@ -409,7 +409,7 @@ class SplunkHecSinkCommandTest {
     try (StubHec hec = new StubHec()) {
       SplunkHecSinkCommand command =
           command(
-              hec.url(MultiAddressTestResolverProvider.IPV6_FIRST_HOST),
+              hec.url(TestHostsResolverProvider.IPV6_FIRST_HOST),
               jobContext(true),
               false,
               null,

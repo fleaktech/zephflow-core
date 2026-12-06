@@ -168,12 +168,9 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
             .post(new OneShotJsonBody(bodyBytes))
             .build();
 
-    int status;
-    String responseBody;
-    try (Response response = send(request)) {
-      status = response.code();
-      responseBody = response.body().string();
-    }
+    HecReply reply = send(request);
+    int status = reply.status();
+    String responseBody = reply.body();
 
     if (status == 200) {
       log.debug("Successfully sent {} events to Splunk HEC", slice.size());
@@ -204,31 +201,37 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
     throw failure;
   }
 
+  private record HecReply(int status, String body) {}
+
   /**
-   * Sends on the client's dispatcher so that an interrupt of the calling thread cancels the call. A
-   * timeout is reported as an {@link HttpTimeoutException}: OkHttp's {@link InterruptedIOException}
-   * would otherwise read as an interrupt and stop the retries.
+   * Sends and reads the whole reply on the client's dispatcher, so that an interrupt of the calling
+   * thread cancels the call at any point. A timeout is reported as an {@link HttpTimeoutException}:
+   * OkHttp's {@link InterruptedIOException} would otherwise read as an interrupt and stop the
+   * retries.
    */
-  private Response send(Request request) throws IOException, InterruptedException {
+  private HecReply send(Request request) throws IOException, InterruptedException {
     Call call = httpClient.newCall(request);
-    CompletableFuture<Response> response = new CompletableFuture<>();
+    CompletableFuture<HecReply> reply = new CompletableFuture<>();
     call.enqueue(
         new Callback() {
           @Override
           public void onFailure(Call failedCall, IOException failure) {
-            response.completeExceptionally(failure);
+            reply.completeExceptionally(failure);
           }
 
           @Override
-          public void onResponse(Call answeredCall, Response answer) {
-            response.complete(answer);
+          public void onResponse(Call answeredCall, Response response) {
+            try (response) {
+              reply.complete(new HecReply(response.code(), response.body().string()));
+            } catch (IOException failure) {
+              reply.completeExceptionally(failure);
+            }
           }
         });
     try {
-      return response.get();
+      return reply.get();
     } catch (InterruptedException interrupted) {
       call.cancel();
-      response.thenAccept(Response::close);
       throw interrupted;
     } catch (ExecutionException failed) {
       if (failed.getCause() instanceof InterruptedIOException timeout) {

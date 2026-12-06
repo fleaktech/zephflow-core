@@ -29,7 +29,7 @@ import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
 import io.fleak.zephflow.lib.deadletter.DeadLetter;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
-import io.fleak.zephflow.lib.utils.MultiAddressTestResolverProvider;
+import io.fleak.zephflow.lib.utils.TestHostsResolverProvider;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
@@ -55,6 +55,8 @@ import okhttp3.OkHttpClient;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SplunkHecSinkFlusherTest {
 
@@ -275,7 +277,7 @@ class SplunkHecSinkFlusherTest {
       var hooks = boundedHooks();
       try (var sink =
           fastRetryingFlusher(
-              hec.url(MultiAddressTestResolverProvider.IPV6_FIRST_HOST),
+              hec.url(TestHostsResolverProvider.IPV6_FIRST_HOST),
               SplunkHecSinkCommand.buildHttpClient(true),
               100,
               JobContext.builder().executionHooks(hooks).build())) {
@@ -288,25 +290,10 @@ class SplunkHecSinkFlusherTest {
     }
   }
 
-  @Test
-  void requestTimeout_isRetriedLikeOtherIoFailures() throws Exception {
-    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-    server.setExecutor(Executors.newCachedThreadPool());
-    List<List<String>> requests = Collections.synchronizedList(new ArrayList<>());
-    server.createContext(
-        "/services/collector/event",
-        exchange -> {
-          exchange.getRequestBody().readAllBytes();
-          requests.add(List.of());
-          try {
-            Thread.sleep(2_000);
-          } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-          }
-          exchange.close();
-        });
-    server.start();
-    hec = new FakeHec(server, requests, new CountDownLatch(0));
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void requestTimeout_isRetriedLikeOtherIoFailures(boolean stallAfterHeaders) throws Exception {
+    hec = stallingHec(stallAfterHeaders, Duration.ofSeconds(2));
     OkHttpClient timingOutClient =
         SplunkHecSinkCommand.buildHttpClient(true)
             .newBuilder()
@@ -328,7 +315,64 @@ class SplunkHecSinkFlusherTest {
                     new RecordFleakData(Map.of("msg", new StringPrimitiveFleakData("b"))),
                     reason))),
         result);
-    assertEquals(3, requests.size());
+    assertEquals(3, hec.requests().size());
+  }
+
+  @Test
+  void interruptWhileTheResponseBodyStalls_endsTheFlushPromptly() throws Exception {
+    hec = stallingHec(true, Duration.ofSeconds(10));
+    SplunkHecSinkFlusher flusher = flusher(2);
+    Thread worker =
+        new Thread(
+            () -> {
+              try {
+                flusher.flush(events("a", "b"), Map.of());
+              } catch (Exception e) {
+                fail(e);
+              }
+            });
+    worker.start();
+    assertTrue(hec.firstRequest().await(5, TimeUnit.SECONDS));
+    Thread.sleep(200);
+
+    worker.interrupt();
+    worker.join(2_000);
+
+    assertFalse(worker.isAlive());
+  }
+
+  /** Answers every request after {@code stall}, either before any header or halfway through. */
+  private static FakeHec stallingHec(boolean stallAfterHeaders, Duration stall) throws IOException {
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.setExecutor(Executors.newCachedThreadPool());
+    List<List<String>> requests = Collections.synchronizedList(new ArrayList<>());
+    CountDownLatch firstRequest = new CountDownLatch(1);
+    server.createContext(
+        "/services/collector/event",
+        exchange -> {
+          exchange.getRequestBody().readAllBytes();
+          requests.add(List.of());
+          firstRequest.countDown();
+          byte[] body = SUCCESS.getBytes(StandardCharsets.UTF_8);
+          try (OutputStream out = exchange.getResponseBody()) {
+            if (stallAfterHeaders) {
+              exchange.sendResponseHeaders(200, body.length);
+              out.write(body, 0, 1);
+              out.flush();
+            }
+            Thread.sleep(stall.toMillis());
+            if (!stallAfterHeaders) {
+              exchange.sendResponseHeaders(200, body.length);
+              out.write(body, 0, 1);
+            }
+            out.write(body, 1, body.length - 1);
+          } catch (InterruptedException | IOException e) {
+            Thread.currentThread().interrupt();
+          }
+          exchange.close();
+        });
+    server.start();
+    return new FakeHec(server, requests, firstRequest);
   }
 
   @Test

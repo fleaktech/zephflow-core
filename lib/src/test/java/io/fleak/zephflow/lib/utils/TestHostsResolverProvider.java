@@ -21,12 +21,14 @@ import java.util.stream.Stream;
 
 /**
  * Resolves {@link #IPV6_FIRST_HOST} to the IPv6 loopback first and the IPv4 loopback second, so a
- * test server bound to 127.0.0.1 only is the host's second address. Every other name goes to the
- * built-in resolver.
+ * test server bound to 127.0.0.1 only is the host's second address, and {@link #CERTIFICATE_HOST},
+ * the name in the Splunk HEC test certificate, to 127.0.0.1. Every other name goes to the built-in
+ * resolver.
  */
-public class MultiAddressTestResolverProvider extends InetAddressResolverProvider {
+public class TestHostsResolverProvider extends InetAddressResolverProvider {
 
   public static final String IPV6_FIRST_HOST = "ipv6-first.multi-address.test";
+  public static final String CERTIFICATE_HOST = "splunk-hec.invalid";
 
   private static final byte[] IPV6_LOOPBACK = new byte[16];
   private static final byte[] IPV4_LOOPBACK = {127, 0, 0, 1};
@@ -42,12 +44,14 @@ public class MultiAddressTestResolverProvider extends InetAddressResolverProvide
       @Override
       public Stream<InetAddress> lookupByName(String host, LookupPolicy lookupPolicy)
           throws UnknownHostException {
-        if (!IPV6_FIRST_HOST.equals(host)) {
-          return builtin.lookupByName(host, lookupPolicy);
-        }
-        return Stream.of(
-            InetAddress.getByAddress(host, IPV6_LOOPBACK),
-            InetAddress.getByAddress(host, IPV4_LOOPBACK));
+        return switch (host) {
+          case IPV6_FIRST_HOST ->
+              Stream.of(
+                  InetAddress.getByAddress(host, IPV6_LOOPBACK),
+                  InetAddress.getByAddress(host, IPV4_LOOPBACK));
+          case CERTIFICATE_HOST -> Stream.of(InetAddress.getByAddress(host, IPV4_LOOPBACK));
+          default -> builtin.lookupByName(host, lookupPolicy);
+        };
       }
 
       @Override
@@ -59,6 +63,6 @@ public class MultiAddressTestResolverProvider extends InetAddressResolverProvide
 
   @Override
   public String name() {
-    return "multi-address-test";
+    return "test-hosts";
   }
 }
