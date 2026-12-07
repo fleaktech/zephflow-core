@@ -442,6 +442,21 @@ class SplunkHecSinkCommandTest {
   }
 
   @Test
+  void initializingTwiceAsksForTheWriteFailureCounterOnce() throws Exception {
+    CapturingMetrics metrics = new CapturingMetrics();
+    try (StubHec hec = new StubHec()) {
+      SplunkHecSinkCommand command = command(hec, jobContext(false), true, null, metrics);
+      try {
+        command.initialize(metrics);
+      } finally {
+        command.terminate();
+      }
+
+      assertEquals(1, metrics.requests.get("sink_write_failure_count").get());
+    }
+  }
+
+  @Test
   void storeOn_forbidden_storesBatchAndDeliversItOnceHecAccepts() throws Exception {
     CapturingMetrics metrics = new CapturingMetrics();
     try (StubHec hec = new StubHec()) {
@@ -750,6 +765,7 @@ class SplunkHecSinkCommandTest {
       extends MetricClientProvider.NoopMetricClientProvider {
     private final Map<String, AtomicLong> totals = new ConcurrentHashMap<>();
     private final Map<String, Map<String, String>> tags = new ConcurrentHashMap<>();
+    private final Map<String, AtomicLong> requests = new ConcurrentHashMap<>();
 
     Map<String, Long> totals(List<String> names) {
       Map<String, Long> result = new LinkedHashMap<>();
@@ -762,6 +778,7 @@ class SplunkHecSinkCommandTest {
     @Override
     public FleakCounter counter(String name, Map<String, String> tags) {
       this.tags.put(name, tags);
+      requests.computeIfAbsent(name, k -> new AtomicLong()).incrementAndGet();
       AtomicLong total = totals.computeIfAbsent(name, k -> new AtomicLong());
       return new FleakCounter() {
         @Override
