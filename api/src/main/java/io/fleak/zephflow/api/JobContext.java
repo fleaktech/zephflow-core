@@ -20,6 +20,7 @@ import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import io.fleak.zephflow.api.execution.ExecutionHooks;
 import java.io.Serializable;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import lombok.AllArgsConstructor;
@@ -43,6 +44,13 @@ public class JobContext implements Serializable {
   public static final String REPLICA_COUNT = "REPLICA_COUNT";
   public static final String STORE_FORWARD_DIR = "STORE_FORWARD_DIR";
   public static final String SINK_SPILL_AFTER_MS = "SINK_SPILL_AFTER_MS";
+
+  /**
+   * Ids of the nodes whose checks against a remote system are left to the worker that runs them.
+   * The control plane sets it when it compiles a DAG it cannot reach that system from, such as a
+   * sink whose connection runs through a customer cluster's private network.
+   */
+  public static final String REMOTE_CHECKS_ON_THE_WORKER = "REMOTE_CHECKS_ON_THE_WORKER";
 
   private @Builder.Default Map<String, Serializable> otherProperties = new HashMap<>();
   private @Builder.Default Map<String, String> metricTags = new HashMap<>();
@@ -71,6 +79,12 @@ public class JobContext implements Serializable {
   public boolean isBoundedExecution() {
     return executionHooks != null
         || (otherProperties != null && Boolean.TRUE.equals(otherProperties.get(FLAG_BOUNDED_MODE)));
+  }
+
+  public boolean checksRemotelyOnTheWorker(String nodeId) {
+    return otherProperties != null
+        && otherProperties.get(REMOTE_CHECKS_ON_THE_WORKER) instanceof Collection<?> nodeIds
+        && nodeIds.contains(nodeId);
   }
 
   @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "type")

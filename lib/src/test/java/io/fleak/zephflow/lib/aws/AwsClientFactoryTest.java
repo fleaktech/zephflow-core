@@ -13,13 +13,19 @@
  */
 package io.fleak.zephflow.lib.aws;
 
+import static io.fleak.zephflow.lib.TestUtils.USERNAME_PASSWORD_CREDENTIAL;
+import static io.fleak.zephflow.lib.TestUtils.causeChainMessages;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import io.fleak.zephflow.lib.commands.fssource.backend.s3.S3Backend;
+import io.fleak.zephflow.lib.commands.fssource.backend.s3.S3BackendConfig;
 import io.fleak.zephflow.lib.utils.BoundedLogCapture;
 import java.net.URI;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 
@@ -55,5 +61,28 @@ class AwsClientFactoryTest {
             "Configuring s3 to use Path-Style URLs: http://storage.local:8333"),
         messages);
     assertEquals(Optional.of(URI.create(endpoint)), endpointOverride);
+  }
+
+  @Test
+  void malformedEndpointOverrideStaysOutOfTheMessage() {
+    String endpoint = "https://user:s3cr3t-sentinel@s3 host:9000";
+    AwsClientFactory factory = new AwsClientFactory();
+    String expectedMessage = "s3EndpointOverride is not a valid URI";
+
+    assertEquals(
+        List.of(List.of(expectedMessage), List.of(expectedMessage), List.of(expectedMessage)),
+        List.of(
+            failureMessages(
+                () -> factory.createS3Client("us-east-1", USERNAME_PASSWORD_CREDENTIAL, endpoint)),
+            failureMessages(
+                () ->
+                    factory.createS3TransferResources(
+                        "us-east-1", USERNAME_PASSWORD_CREDENTIAL, endpoint)),
+            failureMessages(
+                () -> S3Backend.client(new S3BackendConfig("us-east-1", null, null, endpoint)))));
+  }
+
+  private static List<String> failureMessages(Executable creation) {
+    return causeChainMessages(assertThrows(IllegalArgumentException.class, creation));
   }
 }

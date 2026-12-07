@@ -24,6 +24,7 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
@@ -89,7 +90,7 @@ class JdbcStrictFetchTest {
     when(resultSet.next()).thenReturn(true).thenThrow(failure);
     try (var driverManager = mockStatic(DriverManager.class)) {
       driverManager
-          .when(() -> DriverManager.getConnection("jdbc:strict-test"))
+          .when(() -> DriverManager.getConnection(eq("jdbc:strict-test"), any(Properties.class)))
           .thenReturn(connection);
       var fetcher = new JdbcSourceFetcher("jdbc:strict-test", null, null, "SELECT id", null, 10, 0);
       var rows = new ArrayList<Map<String, Object>>();

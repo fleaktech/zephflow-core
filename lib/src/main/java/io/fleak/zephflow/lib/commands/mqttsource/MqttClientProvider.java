@@ -13,18 +13,34 @@
  */
 package io.fleak.zephflow.lib.commands.mqttsource;
 
+import static io.fleak.zephflow.lib.utils.SecurityUtils.withoutUserInfo;
+
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import org.eclipse.paho.mqttv5.client.MqttClient;
 import org.eclipse.paho.mqttv5.client.MqttConnectionOptions;
 import org.eclipse.paho.mqttv5.client.MqttConnectionOptionsBuilder;
+import org.eclipse.paho.mqttv5.client.internal.NetworkModuleService;
 import org.eclipse.paho.mqttv5.client.persist.MemoryPersistence;
 import org.eclipse.paho.mqttv5.common.MqttException;
 
 public class MqttClientProvider {
 
+  private static final Set<String> WEBSOCKET_SCHEMES = Set.of("ws", "wss");
+
   public MqttClient createClient(MqttSourceDto.Config config) throws MqttException {
-    return new MqttClient(config.getBrokerUrl(), config.getClientId(), new MemoryPersistence());
+    try {
+      NetworkModuleService.validateURI(config.getBrokerUrl());
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException("brokerUrl is not a valid MQTT broker URL");
+    }
+    return new MqttClient(
+        withoutUserInfo(config.getBrokerUrl()), config.getClientId(), new MemoryPersistence());
   }
 
   public MqttConnectionOptions buildConnectionOptions(
@@ -43,6 +59,27 @@ public class MqttClientProvider {
       optionsBuilder.password(credential.getPassword().getBytes(StandardCharsets.UTF_8));
     }
 
-    return optionsBuilder.build();
+    MqttConnectionOptions options = optionsBuilder.build();
+    websocketAuthorization(config.getBrokerUrl())
+        .ifPresent(
+            authorization ->
+                options.setCustomWebSocketHeaders(Map.of("Authorization", authorization)));
+    return options;
+  }
+
+  /**
+   * Paho sends a WebSocket URL's user info as HTTP Basic credentials on the upgrade request and
+   * ignores it on other schemes. The client only gets the URL without user info, since it logs it,
+   * so the header is built here as Paho builds it.
+   */
+  private static Optional<String> websocketAuthorization(String brokerUrl) {
+    URI uri = URI.create(brokerUrl);
+    if (uri.getUserInfo() == null || !WEBSOCKET_SCHEMES.contains(uri.getScheme().toLowerCase())) {
+      return Optional.empty();
+    }
+    return Optional.of(
+        "Basic "
+            + Base64.getEncoder()
+                .encodeToString(uri.getUserInfo().getBytes(StandardCharsets.UTF_8)));
   }
 }

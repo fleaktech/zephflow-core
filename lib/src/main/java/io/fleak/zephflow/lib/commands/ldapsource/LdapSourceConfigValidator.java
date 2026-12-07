@@ -37,8 +37,7 @@ public class LdapSourceConfigValidator implements ConfigValidator {
         url.startsWith("ldap://") || url.startsWith("ldaps://"),
         of("ldapUrl"),
         "ldapUrl must start with ldap:// or ldaps://.",
-        "ldapUrl must start with ldap:// or ldaps://: %s",
-        config.getLdapUrl());
+        "ldapUrl must start with ldap:// or ldaps://");
 
     require(
         StringUtils.isNotBlank(config.getBaseDn()),

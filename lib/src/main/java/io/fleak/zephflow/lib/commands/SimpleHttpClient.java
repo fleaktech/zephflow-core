@@ -22,6 +22,7 @@ import io.fleak.zephflow.api.execution.ExecutionStoppedException;
 import io.fleak.zephflow.lib.utils.MiscUtils;
 import io.fleak.zephflow.lib.utils.SecurityUtils;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -30,6 +31,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
@@ -48,14 +50,29 @@ public class SimpleHttpClient {
   private final long delay;
   private final HttpClient httpClient;
   private final LimitedSizeBodyHandler handler;
+  private final Predicate<InetAddress> trustedAddress;
 
   @VisibleForTesting
   public SimpleHttpClient(
       int maxRetries, long delay, HttpClient httpClient, LimitedSizeBodyHandler handler) {
+    this(maxRetries, delay, httpClient, handler, address -> false);
+  }
+
+  /**
+   * For tests only: besides public addresses, the client sends to the addresses {@code
+   * trustedAddress} trusts, so a test can reach a local stand-in for a service.
+   */
+  public SimpleHttpClient(
+      int maxRetries,
+      long delay,
+      HttpClient httpClient,
+      LimitedSizeBodyHandler handler,
+      Predicate<InetAddress> trustedAddress) {
     this.maxRetries = maxRetries;
     this.delay = delay;
     this.httpClient = httpClient;
     this.handler = handler;
+    this.trustedAddress = trustedAddress;
   }
 
   public static SimpleHttpClient getInstance(int maxResponseSizeBytes) {
@@ -76,7 +93,7 @@ public class SimpleHttpClient {
       @NonNull HttpMethodType method,
       String requestBody,
       @NonNull List<String> headerEntries) {
-    if (!SecurityUtils.isUrlAllowed(url)) {
+    if (!SecurityUtils.isUrlAllowed(url, trustedAddress)) {
       throw new SecurityException("Unauthorized URL access: " + url);
     }
     return callHttpEndpointNoSecureCheck(url, method, requestBody, headerEntries);
@@ -131,13 +148,13 @@ public class SimpleHttpClient {
     }
   }
 
-  private static HttpRequest buildBytesRequest(
+  private HttpRequest buildBytesRequest(
       String url,
       HttpMethodType method,
       byte[] requestBodyBytes,
       List<String> headerEntries,
       HttpClient.Version version) {
-    if (!SecurityUtils.isUrlAllowed(url)) {
+    if (!SecurityUtils.isUrlAllowed(url, trustedAddress)) {
       throw new SecurityException("Unauthorized URL access: " + url);
     }
     HttpRequest.Builder requestBuilder =
@@ -158,7 +175,7 @@ public class SimpleHttpClient {
       @NonNull List<String> headerEntries,
       ExecutionHooks hooks) {
     if (hooks == null) return callHttpEndpoint(url, method, requestBody, headerEntries);
-    if (!SecurityUtils.isUrlAllowed(url)) {
+    if (!SecurityUtils.isUrlAllowed(url, trustedAddress)) {
       throw new SecurityException("Unauthorized URL access: " + url);
     }
     HttpRequest request =
