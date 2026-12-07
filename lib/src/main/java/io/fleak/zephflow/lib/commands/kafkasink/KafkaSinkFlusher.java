@@ -37,7 +37,11 @@ import org.apache.kafka.clients.producer.Callback;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
+import org.apache.kafka.common.InvalidRecordException;
+import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.PartitionInfo;
+import org.apache.kafka.common.errors.RecordBatchTooLargeException;
+import org.apache.kafka.common.errors.RecordTooLargeException;
 
 /**
  * Kafka sink flusher with two delivery modes. In <b>synchronous</b> mode (the default, {@code
@@ -54,6 +58,9 @@ import org.apache.kafka.common.PartitionInfo;
 @Slf4j
 public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakData> {
   private static final String NO_RECORD_ERROR = "Serializer produced no record";
+  // Set by the Kafka producer's Sender on the records batched with an invalid one.
+  private static final String SHARED_BATCH_WITH_INVALID_RECORD_MESSAGE =
+      "Failed to append record because it was part of a batch which had one more more invalid records";
 
   private final KafkaProducer<byte[], byte[]> producer;
   private final String topic;
@@ -147,26 +154,41 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
 
   private SimpleSinkCommand.FlushResult flushDeferringConfirmation(
       List<RecordFleakData> events, Map<String, String> metricTags) {
-    ensureBrokerReachable();
+    try {
+      ensureBrokerReachable();
+    } catch (RuntimeException e) {
+      holdCommitUnlessPermanent(e);
+      throw e;
+    }
 
     List<ErrorOutput> errorOutputs = new ArrayList<>();
     int sentCount = 0;
     for (RecordFleakData event : events) {
+      byte[] eventValue;
+      byte[] eventKey;
       try {
-        byte[] eventValue = serializeValue(event);
-        if (eventValue == null) {
-          errorOutputs.add(new ErrorOutput(event, NO_RECORD_ERROR));
-          continue;
-        }
+        eventValue = serializeValue(event);
+        eventKey = keyBytes(event);
+      } catch (Exception e) {
+        errorOutputs.add(new ErrorOutput(event, e.getMessage()));
+        continue;
+      }
+      if (eventValue == null) {
+        errorOutputs.add(new ErrorOutput(event, NO_RECORD_ERROR));
+        continue;
+      }
+      try {
         PendingAck ack = new PendingAck(eventValue.length, metricTags);
-        producer.send(new ProducerRecord<>(topic, keyBytes(event), eventValue), ack);
+        producer.send(new ProducerRecord<>(topic, eventKey, eventValue), ack);
         Exception rejection = ack.rejectionDuringSend();
         if (rejection != null) {
+          holdCommitUnlessPermanent(rejection);
           errorOutputs.add(new ErrorOutput(event, rejection.getMessage()));
           continue;
         }
         sentCount++;
       } catch (Exception e) {
+        holdCommitUnlessPermanent(e);
         errorOutputs.add(new ErrorOutput(event, e.getMessage()));
       }
     }
@@ -174,8 +196,38 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
   }
 
   /**
-   * Waits for every deferred send. A connectivity failure means a record may be lost, so it is
-   * thrown to keep the source from committing; other failures were already counted as sink errors.
+   * Keeps the source from committing past a record that failed for any reason other than the record
+   * itself: such a failure may go away, so the record is sent again after the run is retried.
+   */
+  private void holdCommitUnlessPermanent(Exception failure) {
+    if (!isPermanentRecordFailure(failure)) {
+      undeliveredFailure.compareAndSet(null, failure);
+    }
+  }
+
+  /** Failures caused by the record itself, which no retry can fix. */
+  private static boolean isPermanentRecordFailure(Exception failure) {
+    return failure instanceof RecordTooLargeException
+        || failure instanceof RecordBatchTooLargeException
+        || failure instanceof InvalidRecordException
+        || isSharedBatchWithInvalidRecord(failure);
+  }
+
+  /**
+   * The broker rejects a whole batch for one invalid record and fails its other records with a
+   * plain KafkaException; sending them again in the same batch would fail the same way on every
+   * retry.
+   */
+  private static boolean isSharedBatchWithInvalidRecord(Exception failure) {
+    return failure.getClass() == KafkaException.class
+        && failure.getMessage() != null
+        && failure.getMessage().startsWith(SHARED_BATCH_WITH_INVALID_RECORD_MESSAGE);
+  }
+
+  /**
+   * Waits for every deferred send. A failure other than a permanent per-record one means a record
+   * may be lost, so it is thrown to keep the source from committing; permanent per-record failures
+   * were already counted as sink errors.
    */
   @Override
   public void awaitDeliveryConfirmation() {
@@ -435,10 +487,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
       log.error("Kafka broker did not acknowledge a record sent to topic {}", topic, exception);
       asyncErrorCounter.increase(metricTags);
       asyncErrorCounter.recordErrorSample(exception.getMessage());
-      if (connectionFailureClassifier != null
-          && connectionFailureClassifier.isConnectionFailure(exception)) {
-        undeliveredFailure.compareAndSet(null, exception);
-      }
+      holdCommitUnlessPermanent(exception);
     }
 
     Exception rejectionDuringSend() {
