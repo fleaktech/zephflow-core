@@ -99,7 +99,7 @@ public class NoSourceDagRunner {
   private final List<Node<OperatorCommand>> endOfInputNodes;
   private final Map<String, String> endOfInputUpstreams;
   private final boolean hasKeyedStatefulNodes;
-  private final ReentrantLock pipelineLock = new ReentrantLock();
+  private final ReentrantLock pipelineLock;
   private final AtomicBoolean terminated = new AtomicBoolean(false);
   private final Object commandLifecycleLock = new Object();
   private boolean commandsClosed;
@@ -125,12 +125,32 @@ public class NoSourceDagRunner {
       DagRunCounters counters,
       boolean useDlq,
       BoundedDefinition boundedDefinition) {
+    this(
+        edgesFromSource,
+        compiledDagWithoutSource,
+        metricClientProvider,
+        counters,
+        useDlq,
+        boundedDefinition,
+        new ReentrantLock());
+  }
+
+  /** Takes the pipeline lock, so a test can observe when it is taken and released. */
+  NoSourceDagRunner(
+      List<Edge> edgesFromSource,
+      Dag<OperatorCommand> compiledDagWithoutSource,
+      MetricClientProvider metricClientProvider,
+      DagRunCounters counters,
+      boolean useDlq,
+      BoundedDefinition boundedDefinition,
+      ReentrantLock pipelineLock) {
     this.edgesFromSource = edgesFromSource;
     this.compiledDagWithoutSource = compiledDagWithoutSource;
     this.metricClientProvider = metricClientProvider;
     this.counters = counters;
     this.useDlq = useDlq;
     this.boundedDefinition = boundedDefinition;
+    this.pipelineLock = pipelineLock;
     this.windowedNodes =
         compiledDagWithoutSource.getNodes().stream()
             .filter(n -> n.getNodeContent() instanceof WindowFlushable)

@@ -28,7 +28,6 @@ import io.fleak.zephflow.lib.commands.sample.SampleCommandFactory;
 import io.fleak.zephflow.runner.dag.Dag;
 import io.fleak.zephflow.runner.dag.Edge;
 import io.fleak.zephflow.runner.dag.Node;
-import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -62,12 +61,9 @@ class TerminateFlushThenCloseTest {
   void aRecordRunWhileTerminateReleasesThePipelineLockIsReportedAsTerminated() throws Exception {
     CapturingSinkCommand sink = new CapturingSinkCommand("sink", null);
     OperatorCommand sample = sample();
-    NoSourceDagRunner runner = sampleToSink(sample, sink);
-    runner.run(List.of(event("a"), event("a"), event("a")), "user", RUN_CONFIG);
     PausingLock lock = new PausingLock(() -> !sample.isInitialized() && !sink.isInitialized());
-    Field pipelineLock = NoSourceDagRunner.class.getDeclaredField("pipelineLock");
-    pipelineLock.setAccessible(true);
-    pipelineLock.set(runner, lock);
+    NoSourceDagRunner runner = sampleToSink(sample, sink, lock);
+    runner.run(List.of(event("a"), event("a"), event("a")), "user", RUN_CONFIG);
 
     Thread terminator = Thread.ofPlatform().daemon().unstarted(runner::terminate);
     lock.pausedThread = terminator;
@@ -112,7 +108,8 @@ class TerminateFlushThenCloseTest {
     return sample;
   }
 
-  private static NoSourceDagRunner sampleToSink(OperatorCommand sample, CapturingSinkCommand sink) {
+  private static NoSourceDagRunner sampleToSink(
+      OperatorCommand sample, CapturingSinkCommand sink, ReentrantLock pipelineLock) {
     return new NoSourceDagRunner(
         List.of(Edge.builder().from("source").to("sample").build()),
         new Dag<>(
@@ -121,7 +118,9 @@ class TerminateFlushThenCloseTest {
         new MetricClientProvider.NoopMetricClientProvider(),
         DagRunCounters.createPipelineCounters(
             new MetricClientProvider.NoopMetricClientProvider(), Map.of()),
-        false);
+        false,
+        null,
+        pipelineLock);
   }
 
   private static Node<OperatorCommand> node(String id, OperatorCommand command) {
@@ -148,7 +147,7 @@ class TerminateFlushThenCloseTest {
     @Override
     public void unlock() {
       super.unlock();
-      if (Thread.currentThread() != pausedThread
+      if (!Thread.currentThread().equals(pausedThread)
           || isHeldByCurrentThread()
           || !paused.compareAndSet(false, true)) {
         return;
