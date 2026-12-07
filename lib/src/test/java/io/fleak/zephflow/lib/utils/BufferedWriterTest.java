@@ -100,6 +100,42 @@ class BufferedWriterTest {
   }
 
   @Test
+  void flushReturnsOnlyAfterABatchTheTimerIsFlushingIsDone() throws Exception {
+    List<List<String>> flushedBatches = new ArrayList<>();
+    CountDownLatch timerFlushStarted = new CountDownLatch(1);
+    CountDownLatch releaseTimerFlush = new CountDownLatch(1);
+    BufferedWriter.FlushHandler<String> handler =
+        batch -> {
+          if (timerFlushStarted.getCount() > 0) {
+            timerFlushStarted.countDown();
+            releaseTimerFlush.await();
+          }
+          synchronized (flushedBatches) {
+            flushedBatches.add(batch);
+          }
+        };
+
+    try (BufferedWriter<String> writer =
+        new BufferedWriter<>(100, 50, handler, "test-thread", false)) {
+      writer.start();
+      writer.write("held-by-timer");
+      assertTrue(timerFlushStarted.await(10, TimeUnit.SECONDS));
+
+      Thread flushing = new Thread(writer::flush);
+      flushing.start();
+      flushing.join(300);
+      assertTrue(flushing.isAlive(), "flush returned while the timer's batch was still flushing");
+
+      releaseTimerFlush.countDown();
+      flushing.join(10_000);
+      assertFalse(flushing.isAlive());
+      synchronized (flushedBatches) {
+        assertEquals(List.of(List.of("held-by-timer")), flushedBatches);
+      }
+    }
+  }
+
+  @Test
   void testFlushAndGet() {
     List<List<String>> flushedBatches = new ArrayList<>();
 

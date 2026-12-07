@@ -217,6 +217,21 @@ class SimpleSourceCommandBatchEmittingTest {
   }
 
   @Test
+  void aDeadLetterIsStoredBeforeTheRecordIsCommitted() {
+    when(fetcher.fetch()).thenReturn(List.of("a"));
+    when(fetcher.isExhausted()).thenReturn(true);
+    doAnswer(invocation -> events.add("flush dlq")).when(dlqWriter).flush();
+
+    run(
+        converter(
+            (sourceRecord, emitter) -> {
+              throw new IllegalStateException("bug");
+            }));
+
+    assertEquals(List.of("ack a", "flush dlq", "commit"), events);
+  }
+
+  @Test
   void aNodeExecutionExceptionEscapingEmitNamesTheFailingNode() {
     when(fetcher.fetch()).thenReturn(List.of("a"));
     when(fetcher.isExhausted()).thenReturn(true);

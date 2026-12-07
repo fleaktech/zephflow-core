@@ -472,8 +472,9 @@ The first plan is the version of this design that was agreed before implementati
   avro block can need 150–250 times `maxDocumentBytes`, and a protobuf message about 300 times its
   limit. Parquet's footer and row group budget becomes `maxFileBytes`, with rows up to that size. A
   large `maxFileBytes` needs a heap to match.
-- A file is checkpointed while its DLQ entries may still be in the DLQ writer's buffer. A crash at
-  that moment loses them, as before.
+- A file is checkpointed only after its DLQ entries are uploaded, so the checkpoint waits for one
+  DLQ upload when the file has entries. An entry whose upload fails after the writer's retries is
+  counted as not written and the file is still checkpointed, as before.
 - Several replicas on one machine each use up to `localSpoolMaxBytes` of its disk.
 - The memory limits of the S3 realtime spec 9 (tree documents near the limit, the DLQ writer's
   buffer) apply here too.

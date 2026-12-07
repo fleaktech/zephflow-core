@@ -209,6 +209,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       converter.acknowledge(sourceRecord);
       if (committer != null) {
         sourceEventAcceptor.beforeCommit();
+        flushDeadLetters(context.dlqWriter());
         try {
           committer.commit();
         } catch (Exception e) {
@@ -287,7 +288,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
 
       if (committer != null
           && commitStrategy.shouldCommitNow(recordCount, timeSinceLastCommit)
-          && commitOrDefer(committer, sourceEventAcceptor, handledRecords)) {
+          && commitOrDefer(committer, sourceEventAcceptor, dlqWriter, handledRecords)) {
         committedThrough = handledRecords;
         recordCount = 0;
         lastCommitTime = currentTime;
@@ -301,13 +302,17 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         && anySucceeded
         && handledRecords > committedThrough
         && commitStrategy.getCommitMode() != CommitStrategy.CommitMode.NONE
-        && commitOrDefer(committer, sourceEventAcceptor, handledRecords)) {
+        && commitOrDefer(committer, sourceEventAcceptor, dlqWriter, handledRecords)) {
       log.debug("Final commit for batch with {} remaining records", recordCount);
     }
   }
 
   private boolean commitOrDefer(
-      Fetcher.Committer committer, SourceEventAcceptor sourceEventAcceptor, int handledRecords) {
+      Fetcher.Committer committer,
+      SourceEventAcceptor sourceEventAcceptor,
+      DlqWriter dlqWriter,
+      int handledRecords) {
+    flushDeadLetters(dlqWriter);
     if (committer instanceof Fetcher.PositionCommitter positions) {
       DeliveryCheck delivery = sourceEventAcceptor.markDelivery();
       deferredCommits.add(delivery, positions.positionThrough(handledRecords));
@@ -320,6 +325,13 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     } catch (Exception e) {
       log.error("failed to commit", e);
       return false;
+    }
+  }
+
+  /** A position past a dead-lettered record is committed only once the dead letter is stored. */
+  private static void flushDeadLetters(DlqWriter dlqWriter) {
+    if (dlqWriter != null) {
+      dlqWriter.flush();
     }
   }
 

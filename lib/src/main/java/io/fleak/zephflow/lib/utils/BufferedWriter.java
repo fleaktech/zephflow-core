@@ -39,6 +39,8 @@ public class BufferedWriter<T> implements Closeable {
 
   private List<T> buffer = new ArrayList<>();
   private final Object bufferLock = new Object();
+  // Held from swapping a batch out of the buffer until its flush handler returns
+  private final Object flushLock = new Object();
   private ScheduledExecutorService scheduler;
   private ScheduledFuture<?> flushTask;
   private volatile boolean started = false;
@@ -128,25 +130,23 @@ public class BufferedWriter<T> implements Closeable {
       throw new IllegalStateException("BufferedWriter is closed");
     }
 
-    List<T> toFlush = null;
-
+    boolean full;
     synchronized (bufferLock) {
       buffer.addAll(items);
       log.debug(
           "Added {} items to buffer. Buffer size: {} / {}", items.size(), buffer.size(), batchSize);
-
-      if (autoFlush && (syncMode || buffer.size() >= batchSize)) {
+      full = autoFlush && (syncMode || buffer.size() >= batchSize);
+      if (full) {
         log.info(
             "Triggering flush: syncMode={}, bufferSize={}, batchSize={}",
             syncMode,
             buffer.size(),
             batchSize);
-        toFlush = swapBuffer();
       }
     }
 
-    if (toFlush != null && !toFlush.isEmpty()) {
-      doFlush(toFlush);
+    if (full) {
+      flush();
     }
   }
 
@@ -161,15 +161,19 @@ public class BufferedWriter<T> implements Closeable {
     }
   }
 
+  /**
+   * Hands every item written before the call to the flush handler and returns once it is done,
+   * including a batch the timer thread is flushing at that moment.
+   */
   public void flush() {
-    List<T> toFlush;
-    synchronized (bufferLock) {
-      if (buffer.isEmpty()) {
-        return;
+    synchronized (flushLock) {
+      List<T> toFlush;
+      synchronized (bufferLock) {
+        if (buffer.isEmpty()) {
+          return;
+        }
+        toFlush = swapBuffer();
       }
-      toFlush = swapBuffer();
-    }
-    if (!toFlush.isEmpty()) {
       doFlush(toFlush);
     }
   }
@@ -185,16 +189,18 @@ public class BufferedWriter<T> implements Closeable {
 
   private void scheduledFlush() {
     try {
-      List<T> toFlush;
-      synchronized (bufferLock) {
-        if (buffer.isEmpty()) {
-          log.trace("Scheduled flush skipped: buffer empty");
-          return;
+      synchronized (flushLock) {
+        List<T> toFlush;
+        synchronized (bufferLock) {
+          if (buffer.isEmpty()) {
+            log.trace("Scheduled flush skipped: buffer empty");
+            return;
+          }
+          log.info("Scheduled flush triggered: {} items buffered", buffer.size());
+          toFlush = swapBuffer();
         }
-        log.info("Scheduled flush triggered: {} items buffered", buffer.size());
-        toFlush = swapBuffer();
+        doFlush(toFlush);
       }
-      doFlush(toFlush);
     } catch (Exception e) {
       log.error("Error during scheduled flush", e);
     } catch (Error e) {

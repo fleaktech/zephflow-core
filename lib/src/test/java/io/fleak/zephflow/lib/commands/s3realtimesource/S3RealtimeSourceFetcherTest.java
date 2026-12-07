@@ -26,6 +26,7 @@ import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.*;
@@ -227,6 +228,23 @@ class S3RealtimeSourceFetcherTest {
     verify(dlqWriter).writeToDlq(anyLong(), any(), eq(NOT_S3_ERROR), eq("nodeId"));
     verify(sqsClient).deleteMessage(deleteFor("receipt-1"));
     verify(deserializeFailureCounter).increase(Map.of());
+  }
+
+  @Test
+  void fetch_deadLetteredMessagesAreDeletedOnlyAfterOneDlqFlush() {
+    stubReceive(
+        message("msg-1", "receipt-1", 1, PLAIN_JSON),
+        message("msg-2", "receipt-2", MAX_RETRIES + 1, objectCreated("b", "k.json")),
+        message("msg-3", "receipt-3", 1, "not-json"));
+
+    fetcher.fetch();
+
+    InOrder order = inOrder(dlqWriter, sqsClient);
+    order.verify(dlqWriter, times(3)).writeToDlq(anyLong(), any(), anyString(), eq("nodeId"));
+    order.verify(dlqWriter).flush();
+    order.verify(sqsClient).deleteMessage(deleteFor("receipt-1"));
+    order.verify(sqsClient).deleteMessage(deleteFor("receipt-2"));
+    order.verify(sqsClient).deleteMessage(deleteFor("receipt-3"));
   }
 
   @Test
