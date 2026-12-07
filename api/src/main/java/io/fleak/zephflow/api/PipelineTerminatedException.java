@@ -11,6 +11,15 @@
  * express or implied. See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package io.fleak.zephflow.lib.commands.azureblobsink;
+package io.fleak.zephflow.api;
 
-public record AzureBlobOutboundMessage(String content) {}
+/**
+ * Thrown by {@link SourceEventAcceptor#accept} once the pipeline has been terminated and its
+ * operators closed. The records were not processed: the source must stop without dead-lettering,
+ * acknowledging or committing them, so that they are read again by the next run.
+ */
+public class PipelineTerminatedException extends RuntimeException {
+  public PipelineTerminatedException(String message) {
+    super(message);
+  }
+}

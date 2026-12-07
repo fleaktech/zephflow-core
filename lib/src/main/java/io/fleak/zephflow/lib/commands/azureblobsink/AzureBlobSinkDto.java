@@ -14,13 +14,19 @@
 package io.fleak.zephflow.lib.commands.azureblobsink;
 
 import io.fleak.zephflow.api.CommandConfig;
+import io.fleak.zephflow.lib.serdes.encode.EncodingConfig;
 import lombok.*;
 
 public interface AzureBlobSinkDto {
 
-  int DEFAULT_BATCH_SIZE = 100;
-  String DEFAULT_BLOB_NAME_PREFIX = "events/";
+  int DEFAULT_BATCH_SIZE = 10_000;
+  long DEFAULT_FLUSH_INTERVAL_MILLIS = 10_000;
+  String DEFAULT_BLOB_NAME_PREFIX = "events";
 
+  /**
+   * Where and how to write. Auth: {@code connectionString}, else {@code credentialId} (username =
+   * storage account name, password = account key).
+   */
   @Data
   @Builder
   @NoArgsConstructor
@@ -31,15 +37,17 @@ public interface AzureBlobSinkDto {
     /** Azure Storage connection string. If provided, takes priority over credentialId. */
     private String connectionString;
 
-    /**
-     * ID of a stored UsernamePasswordCredential where username=storageAccountName and
-     * password=storageAccountKey.
-     */
+    /** ID of a stored UsernamePasswordCredential; see the class doc for what it holds. */
     private String credentialId;
 
-    /** Prefix for generated blob names. Defaults to {@link #DEFAULT_BLOB_NAME_PREFIX}. */
+    /** Folder inside the container. Defaults to {@link #DEFAULT_BLOB_NAME_PREFIX}. */
     private String blobNamePrefix;
 
+    /** How each batch is written: the file format (csv, json, parquet, ...) and compression. */
+    private EncodingConfig encoding;
+
     @Builder.Default private Integer batchSize = DEFAULT_BATCH_SIZE;
+
+    @Builder.Default private Long flushIntervalMillis = DEFAULT_FLUSH_INTERVAL_MILLIS;
   }
 }

@@ -11,18 +11,21 @@
  * express or implied. See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package io.fleak.zephflow.lib.commands.azureblobsink;
+package io.fleak.zephflow.api;
 
-import static io.fleak.zephflow.lib.utils.JsonUtils.toJsonString;
+/**
+ * Thrown by {@link SourceEventAcceptor#beforeCommit} when records handed over may not have reached
+ * their sinks. The run must end as failed, so that it is retried from the last committed position.
+ */
+public class DeliveryNotConfirmedException extends RuntimeException {
+  private final String nodeId;
 
-import io.fleak.zephflow.api.structure.RecordFleakData;
-import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+  public DeliveryNotConfirmedException(String nodeId, Throwable cause) {
+    super("Sink " + nodeId + " could not confirm delivery: " + cause.getMessage(), cause);
+    this.nodeId = nodeId;
+  }
 
-public class AzureBlobSinkMessageProcessor
-    implements SimpleSinkCommand.SinkMessagePreProcessor<AzureBlobOutboundMessage> {
-
-  @Override
-  public AzureBlobOutboundMessage preprocess(RecordFleakData event, long ts) {
-    return new AzureBlobOutboundMessage(toJsonString(event));
+  public String getNodeId() {
+    return nodeId;
   }
 }

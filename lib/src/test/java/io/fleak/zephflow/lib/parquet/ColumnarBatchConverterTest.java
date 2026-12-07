@@ -27,6 +27,9 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 class ColumnarBatchConverterTest {
 
+  private static final String ISO_TIMESTAMP = "2026-06-20T15:03:51Z";
+  private static final long ISO_TIMESTAMP_MICROS = 1_781_967_831_000_000L;
+
   @Test
   void partitionColumnProjectionPreservesOriginalAndRemainingColumnOrder() {
     StructType schema =
@@ -183,6 +186,88 @@ class ColumnarBatchConverterTest {
           var filteredBatch = batch.next();
           assertEquals(2, filteredBatch.getData().getSize());
         });
+  }
+
+  @Test
+  void isoTimestampStringWritesAsMicrosAtTopLevel() {
+    assertEquals(ISO_TIMESTAMP_MICROS, column(TimestampType.TIMESTAMP, ISO_TIMESTAMP).getLong(0));
+    assertEquals(
+        ISO_TIMESTAMP_MICROS, column(TimestampNTZType.TIMESTAMP_NTZ, ISO_TIMESTAMP).getLong(0));
+  }
+
+  @Test
+  void isoTimestampStringKeepsOffsetAndMicroseconds() {
+    assertEquals(
+        ISO_TIMESTAMP_MICROS + 123_456L,
+        column(TimestampType.TIMESTAMP, "2026-06-20T17:03:51.123456+02:00").getLong(0));
+  }
+
+  @Test
+  void isoTimestampStringWritesInNestedStructArrayAndMap() {
+    StructType nested =
+        new StructType()
+            .add(
+                "ApplicationArea",
+                new StructType()
+                    .add("CreationDateTime", TimestampType.TIMESTAMP, true)
+                    .add("History", new ArrayType(TimestampType.TIMESTAMP, true), true),
+                true);
+    ColumnVector applicationArea =
+        column(
+                nested,
+                Map.of(
+                    "ApplicationArea",
+                    Map.of("CreationDateTime", ISO_TIMESTAMP, "History", List.of(ISO_TIMESTAMP))))
+            .getChild(0);
+
+    assertEquals(ISO_TIMESTAMP_MICROS, applicationArea.getChild(0).getLong(0));
+    assertEquals(ISO_TIMESTAMP_MICROS, applicationArea.getChild(1).getChild(0).getLong(0));
+    assertEquals(
+        ISO_TIMESTAMP_MICROS,
+        column(new ArrayType(TimestampType.TIMESTAMP, true), List.of(ISO_TIMESTAMP))
+            .getChild(0)
+            .getLong(0));
+    assertEquals(
+        ISO_TIMESTAMP_MICROS,
+        column(
+                new MapType(StringType.STRING, TimestampType.TIMESTAMP, true),
+                Map.of("key", ISO_TIMESTAMP))
+            .getMap(0)
+            .getValues()
+            .getLong(0));
+  }
+
+  @Test
+  void numericTimestampStringStillReadsAsEpochMillis() {
+    assertEquals(ISO_TIMESTAMP_MICROS, column(TimestampType.TIMESTAMP, "1781967831000").getLong(0));
+  }
+
+  @Test
+  void nestedNumericTimestampKeepsItsValue() {
+    StructType nested = new StructType().add("at", TimestampType.TIMESTAMP, true);
+    assertEquals(
+        1_781_967_831_000L,
+        column(nested, Map.of("at", 1_781_967_831_000L)).getChild(0).getLong(0));
+  }
+
+  @Test
+  void timestampStringsWithoutZoneOrInvalidAreRejected() {
+    StructType nested = new StructType().add("at", TimestampType.TIMESTAMP, true);
+    for (String text :
+        List.of("2026-06-20T15:03:51", "invalid_timestamp", "+300000-01-01T00:00:00Z")) {
+      assertThrows(InvalidRecordException.class, () -> column(TimestampType.TIMESTAMP, text));
+      assertThrows(
+          InvalidRecordException.class,
+          () -> column(nested, Map.of("at", text)).getChild(0).getLong(0));
+    }
+  }
+
+  @Test
+  void nestedNumericTimestampStringIsRejected() {
+    StructType nested = new StructType().add("at", TimestampType.TIMESTAMP, true);
+    assertThrows(
+        InvalidRecordException.class,
+        () -> column(nested, Map.of("at", "1781967831000")).getChild(0).getLong(0));
   }
 
   private static ColumnVector column(DataType type, Object value) {

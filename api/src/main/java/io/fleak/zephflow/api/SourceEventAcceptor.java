@@ -17,13 +17,17 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import java.util.List;
 import java.util.function.Consumer;
 
-/** Created by bolei on 11/14/24 */
+/**
+ * Takes the records a source reads. {@link #accept} throws {@link PipelineTerminatedException} once
+ * the pipeline has been terminated.
+ */
 public interface SourceEventAcceptor extends Consumer<List<RecordFleakData>> {
   void terminate() throws Exception;
 
   /**
-   * Called before the source commits its read position. Throws if records handed over so far may
-   * not have reached their sinks, in which case the source must stop without committing.
+   * Called before the source commits its read position. Throws {@link
+   * DeliveryNotConfirmedException} if records handed over so far may not have reached their sinks,
+   * in which case the source must stop without committing and let the exception end the run.
    */
   default void beforeCommit() {}
 

@@ -261,6 +261,7 @@ public class BatchS3Flusher extends AbstractBufferedFlusher<RecordFleakData> {
             bucketName);
         return new SimpleSinkCommand.FlushResult(recordCount, totalSize, List.of());
       } catch (RuntimeException e) {
+        countFailedAttempt(e);
         if (boundedHooks != null || !shouldRetry(attempt, e)) {
           throw e;
         }

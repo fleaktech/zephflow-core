@@ -66,6 +66,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   private volatile SinkStoreForward storeForward = SinkStoreForward.noop();
   private volatile DestinationFailureClassifier destinationFailureClassifier;
   private volatile boolean closing;
+  private volatile FleakCounter writeFailureCounter;
   // flushNow replays records a store already holds, so that store's loop owns the retrying
   private final ThreadLocal<Boolean> replaying = ThreadLocal.withInitial(() -> false);
 
@@ -735,6 +736,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
       try {
         return doFlush(batch);
       } catch (Exception e) {
+        countFailedAttempt(e);
         if (!shouldRetry(attempt, e)) {
           throw e;
         }
@@ -756,6 +758,14 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     return retriesUntilDelivered(failure) || attempt < MAX_WRITE_RETRIES;
   }
 
+  /**
+   * Whether a send that failed with {@code failure} is tried again until it is delivered, for
+   * subclasses with their own retry loop. False once closing or interrupted.
+   */
+  protected final boolean keepsRetryingUntilDelivered(Throwable failure) {
+    return !closing && !isInterrupt(failure) && retriesUntilDelivered(failure);
+  }
+
   private boolean retriesUntilDelivered(Throwable failure) {
     DestinationFailureClassifier classifier = destinationFailureClassifier;
     return boundedHooks == null
@@ -769,6 +779,21 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   /** Backoff before the next attempt: doubles from one second and caps at thirty. */
   protected long retryDelayMillis(int attempt) {
     return Math.min(INITIAL_RETRY_DELAY_MS << Math.min(attempt - 1, 20), MAX_RETRY_DELAY_MS);
+  }
+
+  public final void countWriteFailuresOn(FleakCounter counter) {
+    this.writeFailureCounter = counter;
+  }
+
+  protected final void countFailedAttempt(Throwable failure) {
+    FleakCounter writeFailures = writeFailureCounter;
+    if (writeFailures == null
+        || boundedHooks != null
+        || isInterrupt(failure)
+        || !isDestinationFailure(failure)) {
+      return;
+    }
+    writeFailures.increase(1, Map.of());
   }
 
   /**
