@@ -134,10 +134,48 @@ public final class JsonEncoding {
             .newDecoder()
             .onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT);
-    return ReaderInputStream.builder()
-        .setReader(new InputStreamReader(peeked, decoder))
-        .setCharset(StandardCharsets.UTF_8)
-        .get();
+    return new StrictTranscodingStream(
+        ReaderInputStream.builder()
+            .setReader(new InputStreamReader(peeked, decoder))
+            .setCharset(StandardCharsets.UTF_8)
+            .get());
+  }
+
+  /** Never reuses a transcoder's buffers after a failed read. */
+  private static final class StrictTranscodingStream extends InputStream {
+    private final InputStream input;
+    private IOException failure;
+
+    private StrictTranscodingStream(InputStream input) {
+      this.input = input;
+    }
+
+    @Override
+    public int read() throws IOException {
+      if (failure != null) throw failure;
+      try {
+        return input.read();
+      } catch (IOException exception) {
+        failure = exception;
+        throw exception;
+      }
+    }
+
+    @Override
+    public int read(byte[] bytes, int offset, int length) throws IOException {
+      if (failure != null) throw failure;
+      try {
+        return input.read(bytes, offset, length);
+      } catch (IOException exception) {
+        failure = exception;
+        throw exception;
+      }
+    }
+
+    @Override
+    public void close() throws IOException {
+      input.close();
+    }
   }
 
   static InputStream toUtf8(InputStream in) throws IOException {

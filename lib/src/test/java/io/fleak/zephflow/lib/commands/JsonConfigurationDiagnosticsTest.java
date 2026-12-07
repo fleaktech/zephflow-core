@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands;
 
+import static io.fleak.zephflow.lib.TestUtils.causeChainMessages;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.fleak.zephflow.api.ConfigurationPath;
@@ -203,5 +204,18 @@ class JsonConfigurationDiagnosticsTest {
                     .parseConfig(Map.of("unknown.key", true)));
     assertEquals(ConfigurationPath.of("unknown.key"), failure.issues().getFirst().path());
     assertTrue(failure.issues().getFirst().message().contains("groupId"));
+  }
+
+  @Test
+  void keepsAMalformedUriOutOfTheFailureAndItsCauses() {
+    var input =
+        Map.<String, Object>of("kinesisEndpoint", "https://user:s3cr3t-sentinel@kinesis host");
+    var failure =
+        assertThrows(
+            ConfigurationValidationException.class,
+            () -> new JsonConfigParser<>(KinesisSourceDto.Config.class).parseConfig(input));
+    assertEquals(
+        List.of("kinesisEndpoint is not a valid URI", "kinesisEndpoint is not a valid URI"),
+        causeChainMessages(failure));
   }
 }

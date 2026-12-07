@@ -16,6 +16,7 @@ package io.fleak.zephflow.lib.commands.sink;
 import static io.fleak.zephflow.lib.utils.JsonUtils.loadFleakDataFromJsonResource;
 import static io.fleak.zephflow.lib.utils.MiscUtils.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -178,6 +179,29 @@ class SimpleSinkCommandTest {
     verify(outputSizeCounter, never()).increase(anyLong(), any());
     verify(sinkErrorCounter).increase(eq(2L), any());
     verify(sinkErrorCounter).recordErrorSample("process error");
+  }
+
+  @Test
+  public void markDeliveryReturnsTheFlusherMark() throws Exception {
+    FakeSimpleSinkCommand sinkCommand =
+        (FakeSimpleSinkCommand)
+            new FakeSimpleSinkCommandFactory().createCommand(currentNodeId, jobContext);
+    sinkCommand.parseAndValidateArg(null);
+    sinkCommand.initialize(metricClientProvider);
+
+    assertSame(DeliveryCheck.DELIVERED, sinkCommand.markDelivery());
+  }
+
+  @Test
+  public void aFlusherWithoutDeliveryTrackingMarksDeliveryByWaitingForConfirmation()
+      throws Exception {
+    @SuppressWarnings("unchecked")
+    SimpleSinkCommand.Flusher<Integer> flusher =
+        mock(SimpleSinkCommand.Flusher.class, CALLS_REAL_METHODS);
+
+    assertSame(DeliveryCheck.DELIVERED, flusher.markDelivery());
+    verify(flusher).awaitDeliveryConfirmation();
+    assertEquals(0, flusher.undeliveredRecords());
   }
 
   @Test

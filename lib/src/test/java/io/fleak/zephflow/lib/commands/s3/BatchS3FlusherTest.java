@@ -268,6 +268,25 @@ class BatchS3FlusherTest {
     }
   }
 
+  @Test
+  void recordsCountAsDeliveredOnlyOnceTheyAreInS3() throws Exception {
+    flusher = createFlusher(100, 600_000);
+    flusher.initialize();
+    List<RecordFleakData> records = new ArrayList<>();
+    for (int i = 0; i < 10; i++) {
+      records.add((RecordFleakData) FleakData.wrap(Map.of("id", i)));
+    }
+    flusher.flush(events(records), Map.of());
+
+    var delivery = flusher.markDelivery();
+
+    assertFalse(delivery.isDelivered(), "the records are only in memory");
+    assertTrue(listS3Objects().isEmpty());
+    delivery.awaitDelivered();
+    assertTrue(delivery.isDelivered());
+    assertEquals(1, listS3Objects().size(), "a source may commit now, so the records are in S3");
+  }
+
   /**
    * A timer-driven flush never returns its FlushResult to SimpleSinkCommand, so reportMetrics is
    * the only thing that can count it. Before reportMetrics was implemented here, these flushes

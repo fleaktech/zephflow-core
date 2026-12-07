@@ -22,16 +22,20 @@ import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import java.net.http.HttpClient;
-import java.time.Duration;
+import java.util.function.Supplier;
 
 public class AzureMonitorSinkCommand extends SimpleSinkCommand<AzureMonitorSinkOutboundEvent> {
+
+  private final Supplier<HttpClient> httpClientSupplier;
 
   protected AzureMonitorSinkCommand(
       String nodeId,
       JobContext jobContext,
       ConfigParser configParser,
-      ConfigValidator configValidator) {
+      ConfigValidator configValidator,
+      Supplier<HttpClient> httpClientSupplier) {
     super(nodeId, jobContext, configParser, configValidator);
+    this.httpClientSupplier = httpClientSupplier;
   }
 
   @Override
@@ -59,7 +63,7 @@ public class AzureMonitorSinkCommand extends SimpleSinkCommand<AzureMonitorSinkO
             .map(UsernamePasswordCredential::getPassword)
             .orElse("");
 
-    HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build();
+    HttpClient httpClient = httpClientSupplier.get();
     EntraIdTokenProvider tokenProvider =
         new EntraIdTokenProvider(
             config.getTenantId(),

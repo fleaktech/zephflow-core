@@ -83,36 +83,60 @@ final class AutoRecordFramer {
       if (document != null) return document;
       bytes = new Retained(limits.maxRecordBytes());
     }
-    boolean quoted = false;
-    boolean fieldStart = bytes.length == 0;
-    boolean quoteSeen = false;
-    bytes.limit(limits.maxRecordBytes());
-    while (peek() >= 0) {
-      int character = read();
-      if (quoted) {
-        if (quoteSeen) {
-          if (character == '"') {
-            quoteSeen = false;
-            bytes.add(character);
-            continue;
+    try (SyslogPrefix recognition = new SyslogPrefix(limits, start == 0, flags)) {
+      for (byte value : bytes.bytes()) recognition.accept(value & 255);
+      boolean firstLine = true;
+      boolean syslog = recognition.status() == LogRecognition.PrefixStatus.MATCH;
+      boolean quoted = false;
+      boolean fieldStart = bytes.length == 0;
+      boolean quoteSeen = false;
+      bytes.limit(limits.maxRecordBytes());
+      while (peek() >= 0) {
+        int character = read();
+        boolean separator = character == '\n' || character == '\r';
+        if (firstLine) {
+          if (separator) {
+            syslog = recognition.finish() == LogRecognition.PrefixStatus.MATCH;
+            firstLine = false;
+          } else {
+            recognition.accept(character);
+            syslog = recognition.status() == LogRecognition.PrefixStatus.MATCH;
           }
-          quoted = false;
-          quoteSeen = false;
-        } else {
-          if (character == '"') quoteSeen = true;
+        }
+        if (syslog) {
+          if (separator) {
+            if (character == '\r' && peek() == '\n') read();
+            break;
+          }
           bytes.add(character);
           continue;
         }
+        if (quoted) {
+          if (quoteSeen) {
+            if (character == '"') {
+              quoteSeen = false;
+              bytes.add(character);
+              continue;
+            }
+            quoted = false;
+            quoteSeen = false;
+          } else {
+            if (character == '"') quoteSeen = true;
+            bytes.add(character);
+            continue;
+          }
+        }
+        if (character == '\n' || character == '\r') {
+          if (character == '\r' && peek() == '\n') read();
+          break;
+        }
+        if (fieldStart && character == '"') quoted = true;
+        fieldStart = character == ',';
+        bytes.add(character);
       }
-      if (character == '\n' || character == '\r') {
-        if (character == '\r' && peek() == '\n') read();
-        break;
-      }
-      if (fieldStart && character == '"') quoted = true;
-      fieldStart = character == ',';
-      bytes.add(character);
+      if (firstLine) recognition.finish();
+      return bytes.frame(start, limits.maxRecordBytes(), LimitKind.MAX_RECORD_BYTES);
     }
-    return bytes.frame(start, limits.maxRecordBytes(), LimitKind.MAX_RECORD_BYTES);
   }
 
   long consumedEnd() {

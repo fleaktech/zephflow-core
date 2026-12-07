@@ -24,20 +24,35 @@ import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
 import io.fleak.zephflow.lib.credentials.ApiKeyCredential;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
-import java.net.Socket;
-import java.net.http.HttpClient;
+import io.fleak.zephflow.lib.utils.TrustAllManager;
+import java.io.IOException;
+import java.net.Proxy;
+import java.net.ProxySelector;
+import java.net.SocketAddress;
+import java.net.URI;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
 import java.security.SecureRandom;
-import java.security.cert.X509Certificate;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLEngine;
 import javax.net.ssl.TrustManager;
-import javax.net.ssl.X509ExtendedTrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
+import lombok.RequiredArgsConstructor;
+import okhttp3.Dispatcher;
+import okhttp3.OkHttpClient;
 
 public class SplunkHecSinkCommand extends SimpleSinkCommand<SplunkHecOutboundEvent> {
 
   static final long FLUSH_INTERVAL_MS = 10_000;
+
+  private static final ThreadFactory DISPATCHER_THREADS =
+      Thread.ofPlatform().name("splunk-hec-http-", 0).daemon().factory();
 
   protected SplunkHecSinkCommand(
       String nodeId,
@@ -67,7 +82,7 @@ public class SplunkHecSinkCommand extends SimpleSinkCommand<SplunkHecOutboundEve
     String hecToken = credential.getKey();
 
     boolean verifySsl = config.getVerifySsl() == null || config.getVerifySsl();
-    HttpClient httpClient = buildHttpClient(verifySsl);
+    OkHttpClient httpClient = buildHttpClient(verifySsl);
 
     int batchSize =
         config.getBatchSize() != null ? config.getBatchSize() : SplunkHecSinkDto.DEFAULT_BATCH_SIZE;
@@ -149,49 +164,76 @@ public class SplunkHecSinkCommand extends SimpleSinkCommand<SplunkHecOutboundEve
   }
 
   /**
-   * Builds the HttpClient. When verifySsl is false, the client trusts all certificates and skips
-   * hostname verification — intended for self-signed Splunk deployments. The unsafe path is
-   * deliberately confined to this method so it is easy to grep for.
+   * Builds the HTTP client. It tries every address of the HEC host until one accepts the
+   * connection. When verifySsl is false, the client trusts all certificates and skips hostname
+   * verification — intended for self-signed Splunk deployments. The unsafe path is deliberately
+   * confined to this method so it is easy to grep for.
    */
-  static HttpClient buildHttpClient(boolean verifySsl) {
-    HttpClient.Builder builder = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30));
+  static OkHttpClient buildHttpClient(boolean verifySsl) {
+    OkHttpClient.Builder builder =
+        new OkHttpClient.Builder()
+            .dispatcher(new Dispatcher(Executors.newCachedThreadPool(DISPATCHER_THREADS)))
+            .connectTimeout(Duration.ofSeconds(30))
+            .readTimeout(Duration.ZERO)
+            .writeTimeout(Duration.ZERO)
+            .callTimeout(Duration.ofSeconds(60))
+            .followRedirects(false)
+            .followSslRedirects(false);
+    ProxySelector jvmProxySelector = ProxySelector.getDefault();
+    if (jvmProxySelector != null) {
+      builder.proxySelector(new FirstProxyOnly(jvmProxySelector));
+    }
     if (verifySsl) {
-      return builder.build();
+      return withJvmDefaultTls(builder).build();
     }
     try {
-      // An X509ExtendedTrustManager: for a plain X509TrustManager the JDK still checks the host
-      // name itself, and HttpClient ignores an empty endpoint identification algorithm.
-      TrustManager[] trustAll = new TrustManager[] {new TrustAllManager()};
+      TrustAllManager trustAll = new TrustAllManager();
       SSLContext sslContext = SSLContext.getInstance("TLSv1.3");
-      sslContext.init(null, trustAll, new SecureRandom());
-      return builder.sslContext(sslContext).build();
+      sslContext.init(null, new TrustManager[] {trustAll}, new SecureRandom());
+      return builder
+          .sslSocketFactory(sslContext.getSocketFactory(), trustAll)
+          .hostnameVerifier((hostname, session) -> true)
+          .build();
     } catch (Exception e) {
       throw new RuntimeException("Failed to build trust-all HttpClient", e);
     }
   }
 
-  static final class TrustAllManager extends X509ExtendedTrustManager {
-    @Override
-    public void checkClientTrusted(X509Certificate[] chain, String authType) {}
+  /** The JVM's default SSL context, so a default client key store still sends its certificate. */
+  private static OkHttpClient.Builder withJvmDefaultTls(OkHttpClient.Builder builder) {
+    try {
+      TrustManagerFactory trustManagers =
+          TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+      trustManagers.init((KeyStore) null);
+      X509TrustManager trustManager =
+          Arrays.stream(trustManagers.getTrustManagers())
+              .filter(X509TrustManager.class::isInstance)
+              .map(X509TrustManager.class::cast)
+              .findFirst()
+              .orElseThrow();
+      return builder.sslSocketFactory(SSLContext.getDefault().getSocketFactory(), trustManager);
+    } catch (GeneralSecurityException e) {
+      throw new RuntimeException("Failed to load the JVM default TLS settings", e);
+    }
+  }
+
+  /**
+   * Hands OkHttp only the first proxy the JVM selects. OkHttp would otherwise fall back to the next
+   * entry, often a direct connection, when that proxy refuses.
+   */
+  @RequiredArgsConstructor
+  private static final class FirstProxyOnly extends ProxySelector {
+    private final ProxySelector jvmProxySelector;
 
     @Override
-    public void checkServerTrusted(X509Certificate[] chain, String authType) {}
+    public List<Proxy> select(URI uri) {
+      List<Proxy> proxies = jvmProxySelector.select(uri);
+      return proxies.isEmpty() ? List.of(Proxy.NO_PROXY) : List.of(proxies.getFirst());
+    }
 
     @Override
-    public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket) {}
-
-    @Override
-    public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket) {}
-
-    @Override
-    public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine) {}
-
-    @Override
-    public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine) {}
-
-    @Override
-    public X509Certificate[] getAcceptedIssuers() {
-      return new X509Certificate[0];
+    public void connectFailed(URI uri, SocketAddress address, IOException failure) {
+      jvmProxySelector.connectFailed(uri, address, failure);
     }
   }
 }

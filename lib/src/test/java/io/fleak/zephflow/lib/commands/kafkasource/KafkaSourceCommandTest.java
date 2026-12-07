@@ -120,6 +120,81 @@ public class KafkaSourceCommandTest {
     }
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+  void sourceCommandPreservesKafkaHeadersAndKeys(boolean automatic) throws Exception {
+    String topic = "metadata-" + UUID.randomUUID();
+    adminClient
+        .createTopics(List.of(new NewTopic(topic, 1, (short) 1)))
+        .all()
+        .get(30, TimeUnit.SECONDS);
+    byte[] key = "source-key".getBytes(StandardCharsets.UTF_8);
+    for (int index = 0; index < 3; index++) {
+      var message =
+          new ProducerRecord<byte[], byte[]>(
+              topic,
+              index < 2 ? key : null,
+              ("{\"id\":" + index + "}").getBytes(StandardCharsets.UTF_8));
+      if (index == 0) message.headers().add("source", "zażółć".getBytes(StandardCharsets.UTF_8));
+      producer.send(message).get(30, TimeUnit.SECONDS);
+    }
+    KafkaSourceCommand command =
+        new KafkaSourceCommandFactory().createCommand("metadata", TestUtils.JOB_CONTEXT);
+    var config =
+        KafkaSourceDto.Config.builder()
+            .broker(KAFKA_CONTAINER.getBootstrapServers())
+            .topic(topic)
+            .groupId("metadata-" + UUID.randomUUID())
+            .properties(Map.of("auto.offset.reset", "earliest"))
+            .decoding(
+                new DecodingConfig(
+                    null,
+                    automatic
+                        ? new io.fleak.zephflow.lib.serdes.decode.config.AutoFormatConfig()
+                        : new JsonFormatConfig(JsonFormatConfig.Mode.OBJECT)))
+            .build();
+    command.parseAndValidateArg(OBJECT_MAPPER.convertValue(config, new TypeReference<>() {}));
+    var received = Collections.synchronizedList(new ArrayList<RecordFleakData>());
+    var completed = new java.util.concurrent.CountDownLatch(3);
+    SourceEventAcceptor acceptor =
+        new SourceEventAcceptor() {
+          @Override
+          public void terminate() {}
+
+          @Override
+          public void accept(List<RecordFleakData> records) {
+            received.addAll(records);
+            records.forEach(ignored -> completed.countDown());
+          }
+        };
+    var executor = Executors.newSingleThreadExecutor();
+    Future<?> execution = null;
+    try {
+      command.initialize(new MetricClientProvider.NoopMetricClientProvider());
+      execution = executor.submit(() -> command.execute("test-user", acceptor));
+      assertTrue(completed.await(30, TimeUnit.SECONDS), "three Kafka messages were not delivered");
+    } finally {
+      if (execution != null) execution.cancel(true);
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+      command.terminate();
+    }
+    assertEquals(3, received.size());
+    for (int index = 0; index < received.size(); index++) {
+      RecordFleakData record = received.get(index);
+      if (automatic) {
+        assertEquals(
+            "{\"id\":" + index + "}",
+            io.fleak.zephflow.lib.serdes.decode.auto.FormatRecord.text(record));
+        record = io.fleak.zephflow.lib.serdes.decode.auto.FormatRecord.project(record);
+      }
+      Map<String, Object> expected = new LinkedHashMap<>(Map.of("id", (long) index));
+      if (index < 2) expected.put("__md_key", Base64.getEncoder().encodeToString(key));
+      if (index == 0) expected.put("__md_kafka_header_source", "zażółć");
+      assertEquals(expected, record.unwrap());
+    }
+  }
+
   // - send a batch of events to kafka before consumer starts
   // - start the consumer with latest offset and wait for it to be connected
   // - send another batch of events
@@ -381,7 +456,8 @@ public class KafkaSourceCommandTest {
       ArgumentCaptor<SerializedEvent> value = ArgumentCaptor.forClass(SerializedEvent.class);
       ArgumentCaptor<String> text = ArgumentCaptor.forClass(String.class);
       verify(dlqWriter).writeToDlq(anyLong(), value.capture(), text.capture(), eq("my_node"));
-      assertEquals(new SerializedEvent(null, bad, null).toString(), value.getValue().toString());
+      assertEquals(
+          new SerializedEvent(null, bad, Map.of()).toString(), value.getValue().toString());
       List<String> lines = text.getValue().lines().toList();
       assertEquals(
           List.of(

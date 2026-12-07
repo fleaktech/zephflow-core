@@ -50,14 +50,14 @@ xz = "1.10"
 parquet = "1.18.1"
 snappyJava = "1.1.10.7"
 splunk = "1.9.5"
-gcs = "2.49.0"
-pubsub = "1.131.0"
+gcs = "2.75.0"
+pubsub = "1.157.0"
 activemqClassic = "6.1.0"
 activemqArtemis = "2.53.0"
 jakartaJms = "3.1.0"
 pahoMqttV5 = "1.2.5"
 h2 = "2.2.224"
-postgresql = "42.7.3"
+postgresql = "42.7.14"
 mysql = "26.7.0"
 mariadb = "3.5.2"
 ojdbc = "23.7.0.25.01"
@@ -66,6 +66,7 @@ angusMail = "2.0.3"
 unboundidLdapsdk = "7.0.1"
 azureStorageBlob = "12.28.0"
 azureCoreHttpOkHttp = "1.12.6"
+okhttp = "4.12.0"
 azureMessagingEventhubs = "5.20.3"
 azureMessagingEventhubsCheckpointstoreBlob = "1.20.7"
 azureIdentity = "1.16.2"
@@ -223,6 +224,7 @@ angus-mail = { module = "org.eclipse.angus:angus-mail", version.ref = "angusMail
 unboundid-ldapsdk = { module = "com.unboundid:unboundid-ldapsdk", version.ref = "unboundidLdapsdk" }
 azure-storage-blob = { module = "com.azure:azure-storage-blob", version.ref = "azureStorageBlob" }
 azure-core-http-okhttp = { module = "com.azure:azure-core-http-okhttp", version.ref = "azureCoreHttpOkHttp" }
+okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
 azure-messaging-eventhubs = { module = "com.azure:azure-messaging-eventhubs", version.ref = "azureMessagingEventhubs" }
 azure-messaging-eventhubs-checkpointstore-blob = { module = "com.azure:azure-messaging-eventhubs-checkpointstore-blob", version.ref = "azureMessagingEventhubsCheckpointstoreBlob" }
 azure-identity = { module = "com.azure:azure-identity", version.ref = "azureIdentity" }

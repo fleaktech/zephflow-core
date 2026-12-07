@@ -34,12 +34,14 @@ import io.fleak.zephflow.lib.commands.azureeventhubsource.AzureEventHubSourceDto
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.serdes.encode.EncodeTestSupport;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntPredicate;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 import lombok.extern.slf4j.Slf4j;
@@ -108,13 +110,8 @@ public class AzureEventHubIntegrationTest {
             .withConfig(Transferable.of(EMULATOR_CONFIG_JSON));
     eventHubs.start();
 
-    // The blob-backed checkpoint store requires its container to already exist.
-    BlobContainerClient container =
-        new BlobContainerClientBuilder()
-            .connectionString(azurite.getConnectionString())
-            .containerName(CHECKPOINT_CONTAINER)
-            .buildClient();
-    container.createIfNotExists();
+    // Pre-created: the source must leave an existing container as it is.
+    containerClient(CHECKPOINT_CONTAINER).createIfNotExists();
   }
 
   @AfterAll
@@ -132,10 +129,11 @@ public class AzureEventHubIntegrationTest {
   void publishesAndConsumesEventsWithCheckpointing() throws Exception {
     int eventCount = 5;
 
-    publishEvents(eventCount);
+    publishEvents(0, eventCount);
 
-    CollectingAcceptor acceptor = new CollectingAcceptor(eventCount);
-    AzureEventHubSourceCommand sourceCommand = buildSourceCommand();
+    // Ids from 100 belong to the missing-container test, which may run first on the same hub.
+    CollectingAcceptor acceptor = new CollectingAcceptor(eventCount, id -> id < 100);
+    AzureEventHubSourceCommand sourceCommand = buildSourceCommand(CHECKPOINT_CONTAINER);
 
     ExecutorService executor = Executors.newSingleThreadExecutor();
     try {
@@ -151,12 +149,15 @@ public class AzureEventHubIntegrationTest {
       List<Integer> ids =
           acceptor.received.stream()
               .map(r -> ((Number) r.unwrap().get("id")).intValue())
+              .filter(id -> id < 100)
               .sorted()
               .collect(Collectors.toList());
       assertEquals(List.of(0, 1, 2, 3, 4), ids);
 
       // Checkpoint path exercised end-to-end: a checkpoint blob was written to Azurite.
-      assertTrue(checkpointBlobWritten(), "expected a checkpoint blob to be written to Azurite");
+      assertTrue(
+          checkpointBlobWritten(CHECKPOINT_CONTAINER),
+          "expected a checkpoint blob to be written to Azurite");
     } finally {
       sourceCommand.terminate();
       executor.shutdownNow();
@@ -165,7 +166,62 @@ public class AzureEventHubIntegrationTest {
     }
   }
 
-  private void publishEvents(int eventCount) throws Exception {
+  @Test
+  void createsMissingCheckpointContainerAndConsumes() throws Exception {
+    // Never created up front: the source must create it before the processor claims partitions.
+    String missingContainer = "missing-checkpoints";
+    assertFalse(containerClient(missingContainer).exists());
+    publishEvents(100, 3);
+
+    // A fresh container has no checkpoints, so EARLIEST also replays the other test's events.
+    CollectingAcceptor acceptor = new CollectingAcceptor(3, id -> id >= 100);
+    AzureEventHubSourceCommand sourceCommand = buildSourceCommand(missingContainer);
+
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      executor.submit(
+          () -> {
+            sourceCommand.initialize(new MetricClientProvider.NoopMetricClientProvider());
+            sourceCommand.execute("test_user", acceptor);
+          });
+
+      assertTrue(
+          acceptor.latch.await(90, TimeUnit.SECONDS),
+          "did not receive the events: the checkpoint container was not created");
+      assertTrue(containerClient(missingContainer).exists());
+      assertTrue(
+          checkpointBlobWritten(missingContainer),
+          "expected a checkpoint blob in the created container");
+    } finally {
+      sourceCommand.terminate();
+      executor.shutdownNow();
+      //noinspection ResultOfMethodCallIgnored
+      executor.awaitTermination(10, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
+  void failsToStartWhenTheCheckpointContainerCannotBeUsed() {
+    // A wrong account key is refused on create and on the probe, as an unusable credential is.
+    String wrongKey = Base64.getEncoder().encodeToString(new byte[64]);
+    String storage =
+        azurite.getConnectionString().replaceFirst("AccountKey=[^;]+", "AccountKey=" + wrongKey);
+    AzureEventHubSourceCommand sourceCommand =
+        buildSourceCommand("missing-checkpoints-denied", storage);
+
+    IllegalStateException e =
+        assertThrows(
+            IllegalStateException.class,
+            () -> sourceCommand.initialize(new MetricClientProvider.NoopMetricClientProvider()));
+    assertTrue(
+        e.getMessage()
+            .startsWith(
+                "Cannot use checkpoint container 'missing-checkpoints-denied' in storage account"
+                    + " 'devstoreaccount1': 403"),
+        e.getMessage());
+  }
+
+  private void publishEvents(int firstId, int eventCount) throws Exception {
     AzureEventHubSinkDto.Config config =
         AzureEventHubSinkDto.Config.builder()
             .connectionString(eventHubs.getConnectionString())
@@ -180,7 +236,7 @@ public class AzureEventHubIntegrationTest {
     sink.initialize(new MetricClientProvider.NoopMetricClientProvider());
 
     List<RecordFleakData> events = new ArrayList<>();
-    for (int i = 0; i < eventCount; i++) {
+    for (int i = firstId; i < firstId + eventCount; i++) {
       events.add((RecordFleakData) FleakData.wrap(java.util.Map.of("id", i)));
     }
 
@@ -190,14 +246,19 @@ public class AzureEventHubIntegrationTest {
     sink.terminate();
   }
 
-  private AzureEventHubSourceCommand buildSourceCommand() {
+  private AzureEventHubSourceCommand buildSourceCommand(String checkpointContainer) {
+    return buildSourceCommand(checkpointContainer, azurite.getConnectionString());
+  }
+
+  private AzureEventHubSourceCommand buildSourceCommand(
+      String checkpointContainer, String checkpointStorage) {
     AzureEventHubSourceDto.Config config =
         AzureEventHubSourceDto.Config.builder()
             .connectionString(eventHubs.getConnectionString())
             .eventHubName(EVENT_HUB_NAME)
             .consumerGroup(CONSUMER_GROUP)
-            .checkpointStorageConnectionString(azurite.getConnectionString())
-            .checkpointContainerName(CHECKPOINT_CONTAINER)
+            .checkpointStorageConnectionString(checkpointStorage)
+            .checkpointContainerName(checkpointContainer)
             .decoding(Decodings.uncompressed(Decodings.JSON_OBJECT))
             .initialPosition(AzureEventHubSourceDto.InitialPosition.EARLIEST)
             .commitStrategy(AzureEventHubSourceDto.CommitStrategyType.PER_RECORD)
@@ -210,28 +271,34 @@ public class AzureEventHubIntegrationTest {
     return command;
   }
 
-  private boolean checkpointBlobWritten() {
-    BlobContainerClient container =
-        new BlobContainerClientBuilder()
-            .connectionString(azurite.getConnectionString())
-            .containerName(CHECKPOINT_CONTAINER)
-            .buildClient();
-    return StreamSupport.stream(container.listBlobs().spliterator(), false)
+  private static BlobContainerClient containerClient(String containerName) {
+    return new BlobContainerClientBuilder()
+        .connectionString(azurite.getConnectionString())
+        .containerName(containerName)
+        .buildClient();
+  }
+
+  private boolean checkpointBlobWritten(String containerName) {
+    return StreamSupport.stream(containerClient(containerName).listBlobs().spliterator(), false)
         .anyMatch(b -> b.getName().contains("checkpoint"));
   }
 
   private static class CollectingAcceptor implements SourceEventAcceptor {
     private final List<RecordFleakData> received = Collections.synchronizedList(new ArrayList<>());
     private final CountDownLatch latch;
+    private final IntPredicate counted;
 
-    CollectingAcceptor(int expected) {
+    CollectingAcceptor(int expected, IntPredicate counted) {
       this.latch = new CountDownLatch(expected);
+      this.counted = counted;
     }
 
     @Override
     public void accept(List<RecordFleakData> records) {
       received.addAll(records);
-      records.forEach(r -> latch.countDown());
+      records.stream()
+          .filter(r -> counted.test(((Number) r.unwrap().get("id")).intValue()))
+          .forEach(r -> latch.countDown());
     }
 
     @Override

@@ -19,6 +19,7 @@ import static io.fleak.zephflow.runner.DagResult.sinkResultToOutputEvent;
 
 import com.google.common.base.Preconditions;
 import io.fleak.zephflow.api.CommitBarrierSink;
+import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.EndOfInputFlushable;
 import io.fleak.zephflow.api.ExecutionContext;
 import io.fleak.zephflow.api.KeyedStatefulCommand;
@@ -322,13 +323,27 @@ public class NoSourceDagRunner {
   }
 
   public void awaitDeliveryConfirmation() {
+    forEachInitializedBarrierSink(CommitBarrierSink::awaitDeliveryConfirmation);
+  }
+
+  public DeliveryCheck markDelivery() {
+    List<DeliveryCheck> checks = new ArrayList<>();
+    forEachInitializedBarrierSink(sink -> checks.add(sink.markDelivery()));
+    return DeliveryCheck.allOf(checks);
+  }
+
+  private interface BarrierSinkAction {
+    void apply(CommitBarrierSink sink) throws Exception;
+  }
+
+  private void forEachInitializedBarrierSink(BarrierSinkAction action) {
     for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
       OperatorCommand command = node.getNodeContent();
       if (!(command instanceof CommitBarrierSink sink) || !command.isInitialized()) {
         continue;
       }
       try {
-        sink.awaitDeliveryConfirmation();
+        action.apply(sink);
       } catch (NodeExecutionException e) {
         throw e;
       } catch (Exception e) {
@@ -454,8 +469,17 @@ public class NoSourceDagRunner {
         tags.put(METRIC_TAG_NODE_ID, nee.getNodeId());
         tags.put(METRIC_TAG_COMMAND_NAME, nee.getCommandName());
         counters.increaseErrorEventCounter(events.size(), tags);
+        recordProcessingErrorSample(
+            compiledDagWithoutSource.lookupNode(nee.getNodeId()).getNodeContent(),
+            nee.getMessage());
         log.debug("node {} failed; isolating branch", nee.getNodeId(), nee);
       }
+    }
+  }
+
+  private void recordProcessingErrorSample(OperatorCommand command, String errorMessage) {
+    if (!(command instanceof ScalarSinkCommand)) {
+      counters.recordProcessingErrorSample(errorMessage);
     }
   }
 
@@ -489,6 +513,9 @@ public class NoSourceDagRunner {
             result.getOutput(),
             result.getFailureEvents(),
             counters);
+        if (CollectionUtils.isNotEmpty(result.getFailureEvents())) {
+          counters.recordProcessingErrorSample(result.getFailureEvents().getFirst().errorMessage());
+        }
 
         routeToDownstream(
             currentNodeId, command.commandName(), result.getOutput(), downstreamEdges, runContext);
@@ -813,6 +840,7 @@ public class NoSourceDagRunner {
         tags.put(METRIC_TAG_NODE_ID, nodeId);
         tags.put(METRIC_TAG_COMMAND_NAME, command.commandName());
         counters.increaseErrorEventCounter(1, tags);
+        recordProcessingErrorSample(command, e.getMessage());
         continue;
       }
       if (CollectionUtils.isEmpty(output)) {

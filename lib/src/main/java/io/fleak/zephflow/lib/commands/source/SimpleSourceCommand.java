@@ -39,6 +39,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
   // Set only by requestStop() and terminate(); finished is also set when the fetcher is exhausted.
   private final AtomicBoolean stopping = new AtomicBoolean();
   private final SourcePause pause = new SourcePause();
+  private final DeferredCommits deferredCommits = new DeferredCommits();
 
   protected SimpleSourceCommand(
       String nodeId,
@@ -65,8 +66,10 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       rawDataSampler.open();
       int sleep = SLEEP_INIT;
       while (!finished.get()) {
+        // Also runs while input is idle, so delivered positions do not wait for the next record
+        deferredCommits.commitDelivered();
         if (pause.requested()) {
-          pauseFetching(fetcher, sourceEventAcceptor);
+          pauseFetching(fetcher, committer, sourceEventAcceptor);
           continue;
         }
         // 1. Fetch source-specific records
@@ -126,8 +129,14 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
   }
 
   /** Every handled record is committed by the time a fetch has been processed. */
-  private void pauseFetching(Fetcher<T> fetcher, SourceEventAcceptor sourceEventAcceptor) {
-    sourceEventAcceptor.beforeCommit();
+  private void pauseFetching(
+      Fetcher<T> fetcher, Fetcher.Committer committer, SourceEventAcceptor sourceEventAcceptor)
+      throws Exception {
+    if (committer instanceof Fetcher.PositionCommitter) {
+      deferredCommits.commitAll(sourceEventAcceptor);
+    } else {
+      sourceEventAcceptor.beforeCommit();
+    }
     try {
       fetcher.pause();
     } catch (FatalPauseException e) {
@@ -276,17 +285,13 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       long currentTime = System.currentTimeMillis();
       long timeSinceLastCommit = currentTime - lastCommitTime;
 
-      if (committer != null && commitStrategy.shouldCommitNow(recordCount, timeSinceLastCommit)) {
-        sourceEventAcceptor.beforeCommit();
-        try {
-          committer.commitThrough(handledRecords);
-          committedThrough = handledRecords;
-          recordCount = 0;
-          lastCommitTime = currentTime;
-          log.debug("Committed batch of records after {} ms", timeSinceLastCommit);
-        } catch (Exception e) {
-          log.error("failed to commit", e);
-        }
+      if (committer != null
+          && commitStrategy.shouldCommitNow(recordCount, timeSinceLastCommit)
+          && commitOrDefer(committer, sourceEventAcceptor, handledRecords)) {
+        committedThrough = handledRecords;
+        recordCount = 0;
+        lastCommitTime = currentTime;
+        log.debug("Committed batch of records after {} ms", timeSinceLastCommit);
       }
     }
 
@@ -295,14 +300,26 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     if (committer != null
         && anySucceeded
         && handledRecords > committedThrough
-        && commitStrategy.getCommitMode() != CommitStrategy.CommitMode.NONE) {
-      sourceEventAcceptor.beforeCommit();
-      try {
-        committer.commitThrough(handledRecords);
-        log.debug("Final commit for batch with {} remaining records", recordCount);
-      } catch (Exception e) {
-        log.error("failed to commit final batch", e);
-      }
+        && commitStrategy.getCommitMode() != CommitStrategy.CommitMode.NONE
+        && commitOrDefer(committer, sourceEventAcceptor, handledRecords)) {
+      log.debug("Final commit for batch with {} remaining records", recordCount);
+    }
+  }
+
+  private boolean commitOrDefer(
+      Fetcher.Committer committer, SourceEventAcceptor sourceEventAcceptor, int handledRecords) {
+    if (committer instanceof Fetcher.PositionCommitter positions) {
+      DeliveryCheck delivery = sourceEventAcceptor.markDelivery();
+      deferredCommits.add(delivery, positions.positionThrough(handledRecords));
+      return true;
+    }
+    sourceEventAcceptor.beforeCommit();
+    try {
+      committer.commitThrough(handledRecords);
+      return true;
+    } catch (Exception e) {
+      log.error("failed to commit", e);
+      return false;
     }
   }
 

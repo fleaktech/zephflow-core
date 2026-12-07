@@ -27,6 +27,8 @@ import io.fleak.zephflow.lib.serdes.decode.internal.WholeInputReader;
 import io.fleak.zephflow.lib.serdes.decode.json.JsonEncoding;
 import io.fleak.zephflow.lib.serdes.decode.json.JsonRecognition;
 import io.fleak.zephflow.lib.serdes.decode.yaml.YamlRecognition;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
@@ -82,20 +84,24 @@ public final class AutoFormatCursor implements FormatCursor {
         };
       }
       prefix = new RecognitionPrefix(text, limits.maxDocumentBytes(), flags);
-      if (jsonDocument()) {
-        done = true;
-        return record(prefix.whole(), 0);
+      if (possibleSyslog(peeked.head()) && syslogFile()) {
+        framer = new AutoRecordFramer(prefix.replay(), limits, flags, false);
+      } else {
+        if (jsonDocument()) {
+          done = true;
+          return record(prefix.whole(), 0);
+        }
+        int yamlDocuments =
+            YamlRecognition.candidate(prefix.probe())
+                ? YamlRecognition.documentCount(prefix.probe(), limits.maxDocumentBytes())
+                : 0;
+        if (flags.anySet()) throw new IOException("Input failed during format recognition");
+        if (yamlDocuments == 1) {
+          done = true;
+          return record(prefix.whole(), 0);
+        }
+        framer = new AutoRecordFramer(prefix.replay(), limits, flags, yamlDocuments > 1);
       }
-      int yamlDocuments =
-          YamlRecognition.candidate(prefix.probe())
-              ? YamlRecognition.documentCount(prefix.probe(), limits.maxDocumentBytes())
-              : 0;
-      if (flags.anySet()) throw new IOException("Input failed during format recognition");
-      if (yamlDocuments == 1) {
-        done = true;
-        return record(prefix.whole(), 0);
-      }
-      framer = new AutoRecordFramer(prefix.replay(), limits, flags, yamlDocuments > 1);
     }
     AutoRecordFramer.Frame frame = framer.next();
     if (frame == null) {
@@ -116,6 +122,67 @@ public final class AutoFormatCursor implements FormatCursor {
           false);
     }
     return record(frame.bytes(), frame.offset());
+  }
+
+  private boolean possibleSyslog(byte[] head) {
+    // Reuse the binary-signature peek before asking the transcoder for more bytes. A definite
+    // non-log prefix keeps the existing document probes' source-read boundaries unchanged.
+    try (InputStream probe = JsonEncoding.strictUtf8(new ByteArrayInputStream(head))) {
+      SyslogPrefix recognition = new SyslogPrefix(limits, true, flags);
+      try {
+        for (int character; (character = probe.read()) >= 0; ) {
+          if (character == '\n' || character == '\r') {
+            if (!recognition.blank())
+              return recognition.finish() == LogRecognition.PrefixStatus.MATCH;
+            recognition.close();
+            recognition = new SyslogPrefix(limits, false, flags);
+          } else {
+            recognition.accept(character);
+            if (!recognition.blank()
+                && recognition.status() == LogRecognition.PrefixStatus.NO_MATCH) return false;
+          }
+        }
+        // The peek may end inside an encoded character or header; it is not the input's EOF.
+        return true;
+      } finally {
+        recognition.close();
+      }
+    } catch (IOException incompletePeek) {
+      return true;
+    }
+  }
+
+  private boolean syslogFile() throws IOException {
+    try (InputStream source = prefix.syslogProbe()) {
+      InputStream probe = source;
+      SyslogPrefix recognition = new SyslogPrefix(limits, true, flags);
+      try {
+        long readBytes = 0;
+        int character;
+        while ((character = probe.read()) >= 0) {
+          readBytes++;
+          if (character == '\n' || character == '\r') {
+            if (recognition.blank()) {
+              if (readBytes >= SyslogPrefix.budget(limits)) return false;
+              recognition.close();
+              recognition = new SyslogPrefix(limits, false, flags);
+              continue;
+            }
+            return recognition.finish() == LogRecognition.PrefixStatus.MATCH;
+          }
+          recognition.accept(character);
+          if (probe == source && recognition.continuing()) probe = new BufferedInputStream(source);
+          if (recognition.blank() && readBytes >= SyslogPrefix.budget(limits)) return false;
+          if (!recognition.blank()
+              && recognition.status() != LogRecognition.PrefixStatus.NEED_MORE) {
+            return recognition.status() == LogRecognition.PrefixStatus.MATCH;
+          }
+        }
+        return recognition.finish() == LogRecognition.PrefixStatus.MATCH;
+      } finally {
+        recognition.close();
+      }
+    }
   }
 
   private boolean jsonDocument() throws IOException {

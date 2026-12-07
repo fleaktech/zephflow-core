@@ -308,18 +308,19 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
 
   @Override
   public Committer committer() {
-    return new Committer() {
+    return new PositionCommitter() {
       @Override
       public void commit() {
         markHandled(progress.rest());
-        checkpointHandled();
+        checkpoint(takeHandled());
       }
 
       @Override
-      public void commitThrough(int handledRecords) {
+      public Position positionThrough(int handledRecords) {
         int events = Math.min(handledRecords, drainedThroughEvent.length);
         markHandled(progress.through(events == 0 ? 0 : drainedThroughEvent[events - 1]));
-        checkpointHandled();
+        List<ShardRecord> handled = takeHandled();
+        return () -> checkpoint(handled);
       }
     };
   }
@@ -330,18 +331,24 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
     }
   }
 
-  private void checkpointHandled() {
-    for (ShardRecord handled : latestHandledByShard.values()) {
+  private List<ShardRecord> takeHandled() {
+    List<ShardRecord> handled = List.copyOf(latestHandledByShard.values());
+    latestHandledByShard.clear();
+    return handled;
+  }
+
+  private void checkpoint(List<ShardRecord> handled) {
+    for (ShardRecord shardRecord : handled) {
       try {
-        handled
+        shardRecord
             .checkpointer()
-            .checkpoint(handled.record().sequenceNumber(), handled.record().subSequenceNumber());
-        lastCheckpointedByShard.put(handled.shardId(), handled);
+            .checkpoint(
+                shardRecord.record().sequenceNumber(), shardRecord.record().subSequenceNumber());
+        lastCheckpointedByShard.put(shardRecord.shardId(), shardRecord);
       } catch (Exception e) {
-        log.error("Failed to checkpoint shard {}", handled.shardId(), e);
+        log.error("Failed to checkpoint shard {}", shardRecord.shardId(), e);
       }
     }
-    latestHandledByShard.clear();
   }
 
   /**

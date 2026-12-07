@@ -19,20 +19,33 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsParameters;
 import com.sun.net.httpserver.HttpsServer;
+import io.fleak.zephflow.lib.utils.TestHostsResolverProvider;
+import io.fleak.zephflow.lib.utils.TrustAllManager;
+import java.io.IOException;
 import java.io.InputStream;
+import java.net.ConnectException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.Proxy;
+import java.net.ProxySelector;
+import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketAddress;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.security.KeyStore;
 import java.security.cert.X509Certificate;
+import java.util.List;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLHandshakeException;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.TrustManagerFactory;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -44,26 +57,7 @@ class SplunkHecSinkHttpClientTest {
 
   @BeforeEach
   void startServer() throws Exception {
-    char[] password = "changeit".toCharArray();
-    KeyStore keyStore = KeyStore.getInstance("PKCS12");
-    try (InputStream in = getClass().getResourceAsStream("/splunkhecsink/mismatched-host.p12")) {
-      keyStore.load(in, password);
-    }
-    KeyManagerFactory keyManagers =
-        KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-    keyManagers.init(keyStore, password);
-    SSLContext sslContext = SSLContext.getInstance("TLS");
-    sslContext.init(keyManagers.getKeyManagers(), null, null);
-
-    server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-    server.setHttpsConfigurator(new HttpsConfigurator(sslContext));
-    server.createContext(
-        "/",
-        exchange -> {
-          exchange.sendResponseHeaders(200, -1);
-          exchange.close();
-        });
-    server.start();
+    server = startServer(false);
   }
 
   @AfterEach
@@ -71,12 +65,65 @@ class SplunkHecSinkHttpClientTest {
     server.stop(0);
   }
 
-  private int get(HttpClient client) throws Exception {
-    HttpRequest request =
-        HttpRequest.newBuilder(
-                URI.create("https://localhost:" + server.getAddress().getPort() + "/"))
+  private static HttpsServer startServer(boolean needClientAuth) throws Exception {
+    SSLContext sslContext = testKeyStoreSslContext();
+    HttpsServer started = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    started.setHttpsConfigurator(
+        new HttpsConfigurator(sslContext) {
+          @Override
+          public void configure(HttpsParameters parameters) {
+            SSLParameters sslParameters = sslContext.getDefaultSSLParameters();
+            sslParameters.setNeedClientAuth(needClientAuth);
+            parameters.setSSLParameters(sslParameters);
+          }
+        });
+    started.createContext(
+        "/",
+        exchange -> {
+          exchange.sendResponseHeaders(200, -1);
+          exchange.close();
+        });
+    started.start();
+    return started;
+  }
+
+  /** Keys and trust both come from the test key store, so its certificate trusts itself. */
+  private static SSLContext testKeyStoreSslContext() throws Exception {
+    char[] password = "changeit".toCharArray();
+    KeyStore keyStore = testKeyStore();
+    KeyManagerFactory keyManagers =
+        KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+    keyManagers.init(keyStore, password);
+    TrustManagerFactory trustManagers =
+        TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+    trustManagers.init(keyStore);
+    SSLContext sslContext = SSLContext.getInstance("TLS");
+    sslContext.init(keyManagers.getKeyManagers(), trustManagers.getTrustManagers(), null);
+    return sslContext;
+  }
+
+  private static KeyStore testKeyStore() throws Exception {
+    KeyStore keyStore = KeyStore.getInstance("PKCS12");
+    try (InputStream in =
+        SplunkHecSinkHttpClientTest.class.getResourceAsStream(
+            "/splunkhecsink/mismatched-host.p12")) {
+      keyStore.load(in, "changeit".toCharArray());
+    }
+    return keyStore;
+  }
+
+  private int get(OkHttpClient client) throws Exception {
+    return get(client, "localhost");
+  }
+
+  private int get(OkHttpClient client, String host) throws Exception {
+    Request request =
+        new Request.Builder()
+            .url("https://" + host + ":" + server.getAddress().getPort() + "/")
             .build();
-    return client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
+    try (Response response = client.newCall(request).execute()) {
+      return response.code();
+    }
   }
 
   @Test
@@ -86,12 +133,9 @@ class SplunkHecSinkHttpClientTest {
 
   @Test
   void trustAllManager_acceptsAnyChainFromEveryEntryPoint() throws Exception {
-    KeyStore keyStore = KeyStore.getInstance("PKCS12");
-    try (InputStream in = getClass().getResourceAsStream("/splunkhecsink/mismatched-host.p12")) {
-      keyStore.load(in, "changeit".toCharArray());
-    }
+    KeyStore keyStore = testKeyStore();
     X509Certificate[] chain = {(X509Certificate) keyStore.getCertificate("hec")};
-    SplunkHecSinkCommand.TrustAllManager manager = new SplunkHecSinkCommand.TrustAllManager();
+    TrustAllManager manager = new TrustAllManager();
     SSLEngine engine = SSLContext.getDefault().createSSLEngine();
 
     assertAll(
@@ -108,5 +152,50 @@ class SplunkHecSinkHttpClientTest {
   void verifySslOn_rejectsAnUntrustedCertificate() {
     assertThrows(
         SSLHandshakeException.class, () -> get(SplunkHecSinkCommand.buildHttpClient(true)));
+  }
+
+  @Test
+  void verifySslOn_usesTheJvmDefaultSslContextAndItsClientCertificate() throws Exception {
+    server.stop(0);
+    server = startServer(true);
+    SSLContext jvmDefault = SSLContext.getDefault();
+    OkHttpClient client;
+    SSLContext.setDefault(testKeyStoreSslContext());
+    try {
+      client = SplunkHecSinkCommand.buildHttpClient(true);
+    } finally {
+      SSLContext.setDefault(jvmDefault);
+    }
+
+    assertEquals(200, get(client, TestHostsResolverProvider.CERTIFICATE_HOST));
+  }
+
+  @Test
+  void onlyTheFirstProxyOfTheDefaultSelectorIsTried() throws Exception {
+    int refusingPort;
+    try (ServerSocket socket = new ServerSocket(0, 0, InetAddress.getLoopbackAddress())) {
+      refusingPort = socket.getLocalPort();
+    }
+    Proxy refusingProxy =
+        new Proxy(Proxy.Type.HTTP, new InetSocketAddress("127.0.0.1", refusingPort));
+    ProxySelector jvmDefault = ProxySelector.getDefault();
+    OkHttpClient client;
+    ProxySelector.setDefault(
+        new ProxySelector() {
+          @Override
+          public List<Proxy> select(URI uri) {
+            return List.of(refusingProxy, Proxy.NO_PROXY);
+          }
+
+          @Override
+          public void connectFailed(URI uri, SocketAddress address, IOException failure) {}
+        });
+    try {
+      client = SplunkHecSinkCommand.buildHttpClient(false);
+    } finally {
+      ProxySelector.setDefault(jvmDefault);
+    }
+
+    assertThrows(ConnectException.class, () -> get(client));
   }
 }

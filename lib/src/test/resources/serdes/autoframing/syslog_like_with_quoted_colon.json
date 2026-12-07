@@ -3,18 +3,48 @@
     "failure" : null,
     "normalizedEnd" : 142,
     "outcomes" : [ {
-      "length" : 142,
+      "length" : 47,
       "offset" : 0,
       "record" : {
         "__format__" : {
           "id" : "syslog_plain",
           "metadata" : { },
           "record" : { },
-          "text" : "<34>Oct 11 22:14:15 host app: {\"user\": \"alice\"}\n<34>Oct 11 22:14:16 host app: {\"user\": \"bob\"}\n<34>Oct 11 22:14:17 host app: {\"user\": \"carol\"}\n"
+          "text" : "<34>Oct 11 22:14:15 host app: {\"user\": \"alice\"}"
         }
       },
       "recordCount" : 1,
       "recordIndex" : 1,
+      "terminal" : false,
+      "type" : "decoded"
+    }, {
+      "length" : 45,
+      "offset" : 48,
+      "record" : {
+        "__format__" : {
+          "id" : "syslog_plain",
+          "metadata" : { },
+          "record" : { },
+          "text" : "<34>Oct 11 22:14:16 host app: {\"user\": \"bob\"}"
+        }
+      },
+      "recordCount" : 1,
+      "recordIndex" : 2,
+      "terminal" : false,
+      "type" : "decoded"
+    }, {
+      "length" : 47,
+      "offset" : 94,
+      "record" : {
+        "__format__" : {
+          "id" : "syslog_plain",
+          "metadata" : { },
+          "record" : { },
+          "text" : "<34>Oct 11 22:14:17 host app: {\"user\": \"carol\"}"
+        }
+      },
+      "recordCount" : 1,
+      "recordIndex" : 3,
       "terminal" : false,
       "type" : "decoded"
     } ]
@@ -23,18 +53,48 @@
     "failure" : null,
     "normalizedEnd" : 142,
     "outcomes" : [ {
-      "length" : 142,
+      "length" : 47,
       "offset" : 0,
       "record" : {
         "__format__" : {
           "id" : "syslog_plain",
           "metadata" : { },
           "record" : { },
-          "text" : "<34>Oct 11 22:14:15 host app: {\"user\": \"alice\"}\n<34>Oct 11 22:14:16 host app: {\"user\": \"bob\"}\n<34>Oct 11 22:14:17 host app: {\"user\": \"carol\"}\n"
+          "text" : "<34>Oct 11 22:14:15 host app: {\"user\": \"alice\"}"
         }
       },
       "recordCount" : 1,
       "recordIndex" : 1,
+      "terminal" : false,
+      "type" : "decoded"
+    }, {
+      "length" : 45,
+      "offset" : 48,
+      "record" : {
+        "__format__" : {
+          "id" : "syslog_plain",
+          "metadata" : { },
+          "record" : { },
+          "text" : "<34>Oct 11 22:14:16 host app: {\"user\": \"bob\"}"
+        }
+      },
+      "recordCount" : 1,
+      "recordIndex" : 2,
+      "terminal" : false,
+      "type" : "decoded"
+    }, {
+      "length" : 47,
+      "offset" : 94,
+      "record" : {
+        "__format__" : {
+          "id" : "syslog_plain",
+          "metadata" : { },
+          "record" : { },
+          "text" : "<34>Oct 11 22:14:17 host app: {\"user\": \"carol\"}"
+        }
+      },
+      "recordCount" : 1,
+      "recordIndex" : 3,
       "terminal" : false,
       "type" : "decoded"
     } ]
@@ -43,18 +103,48 @@
     "failure" : null,
     "normalizedEnd" : 142,
     "outcomes" : [ {
-      "length" : 142,
+      "length" : 47,
       "offset" : 0,
       "record" : {
         "__format__" : {
           "id" : "syslog_plain",
           "metadata" : { },
           "record" : { },
-          "text" : "<34>Oct 11 22:14:15 host app: {\"user\": \"alice\"}\n<34>Oct 11 22:14:16 host app: {\"user\": \"bob\"}\n<34>Oct 11 22:14:17 host app: {\"user\": \"carol\"}\n"
+          "text" : "<34>Oct 11 22:14:15 host app: {\"user\": \"alice\"}"
         }
       },
       "recordCount" : 1,
       "recordIndex" : 1,
+      "terminal" : false,
+      "type" : "decoded"
+    }, {
+      "length" : 45,
+      "offset" : 48,
+      "record" : {
+        "__format__" : {
+          "id" : "syslog_plain",
+          "metadata" : { },
+          "record" : { },
+          "text" : "<34>Oct 11 22:14:16 host app: {\"user\": \"bob\"}"
+        }
+      },
+      "recordCount" : 1,
+      "recordIndex" : 2,
+      "terminal" : false,
+      "type" : "decoded"
+    }, {
+      "length" : 47,
+      "offset" : 94,
+      "record" : {
+        "__format__" : {
+          "id" : "syslog_plain",
+          "metadata" : { },
+          "record" : { },
+          "text" : "<34>Oct 11 22:14:17 host app: {\"user\": \"carol\"}"
+        }
+      },
+      "recordCount" : 1,
+      "recordIndex" : 3,
       "terminal" : false,
       "type" : "decoded"
     } ]
@@ -63,18 +153,48 @@
     "failure" : null,
     "normalizedEnd" : 142,
     "outcomes" : [ {
-      "length" : 142,
+      "length" : 47,
       "offset" : 0,
       "record" : {
         "__format__" : {
           "id" : "syslog_plain",
           "metadata" : { },
           "record" : { },
-          "text" : "<34>Oct 11 22:14:15 host app: {\"user\": \"alice\"}\n<34>Oct 11 22:14:16 host app: {\"user\": \"bob\"}\n<34>Oct 11 22:14:17 host app: {\"user\": \"carol\"}\n"
+          "text" : "<34>Oct 11 22:14:15 host app: {\"user\": \"alice\"}"
         }
       },
       "recordCount" : 1,
       "recordIndex" : 1,
+      "terminal" : false,
+      "type" : "decoded"
+    }, {
+      "length" : 45,
+      "offset" : 48,
+      "record" : {
+        "__format__" : {
+          "id" : "syslog_plain",
+          "metadata" : { },
+          "record" : { },
+          "text" : "<34>Oct 11 22:14:16 host app: {\"user\": \"bob\"}"
+        }
+      },
+      "recordCount" : 1,
+      "recordIndex" : 2,
+      "terminal" : false,
+      "type" : "decoded"
+    }, {
+      "length" : 47,
+      "offset" : 94,
+      "record" : {
+        "__format__" : {
+          "id" : "syslog_plain",
+          "metadata" : { },
+          "record" : { },
+          "text" : "<34>Oct 11 22:14:17 host app: {\"user\": \"carol\"}"
+        }
+      },
+      "recordCount" : 1,
+      "recordIndex" : 3,
       "terminal" : false,
       "type" : "decoded"
     } ]
@@ -83,18 +203,48 @@
     "failure" : null,
     "normalizedEnd" : 142,
     "outcomes" : [ {
-      "length" : 142,
+      "length" : 47,
       "offset" : 0,
       "record" : {
         "__format__" : {
           "id" : "syslog_plain",
           "metadata" : { },
           "record" : { },
-          "text" : "<34>Oct 11 22:14:15 host app: {\"user\": \"alice\"}\n<34>Oct 11 22:14:16 host app: {\"user\": \"bob\"}\n<34>Oct 11 22:14:17 host app: {\"user\": \"carol\"}\n"
+          "text" : "<34>Oct 11 22:14:15 host app: {\"user\": \"alice\"}"
         }
       },
       "recordCount" : 1,
       "recordIndex" : 1,
+      "terminal" : false,
+      "type" : "decoded"
+    }, {
+      "length" : 45,
+      "offset" : 48,
+      "record" : {
+        "__format__" : {
+          "id" : "syslog_plain",
+          "metadata" : { },
+          "record" : { },
+          "text" : "<34>Oct 11 22:14:16 host app: {\"user\": \"bob\"}"
+        }
+      },
+      "recordCount" : 1,
+      "recordIndex" : 2,
+      "terminal" : false,
+      "type" : "decoded"
+    }, {
+      "length" : 47,
+      "offset" : 94,
+      "record" : {
+        "__format__" : {
+          "id" : "syslog_plain",
+          "metadata" : { },
+          "record" : { },
+          "text" : "<34>Oct 11 22:14:17 host app: {\"user\": \"carol\"}"
+        }
+      },
+      "recordCount" : 1,
+      "recordIndex" : 3,
       "terminal" : false,
       "type" : "decoded"
     } ]
@@ -103,18 +253,48 @@
     "failure" : null,
     "normalizedEnd" : 142,
     "outcomes" : [ {
-      "length" : 142,
+      "length" : 47,
       "offset" : 0,
       "record" : {
         "__format__" : {
           "id" : "syslog_plain",
           "metadata" : { },
           "record" : { },
-          "text" : "<34>Oct 11 22:14:15 host app: {\"user\": \"alice\"}\n<34>Oct 11 22:14:16 host app: {\"user\": \"bob\"}\n<34>Oct 11 22:14:17 host app: {\"user\": \"carol\"}\n"
+          "text" : "<34>Oct 11 22:14:15 host app: {\"user\": \"alice\"}"
         }
       },
       "recordCount" : 1,
       "recordIndex" : 1,
+      "terminal" : false,
+      "type" : "decoded"
+    }, {
+      "length" : 45,
+      "offset" : 48,
+      "record" : {
+        "__format__" : {
+          "id" : "syslog_plain",
+          "metadata" : { },
+          "record" : { },
+          "text" : "<34>Oct 11 22:14:16 host app: {\"user\": \"bob\"}"
+        }
+      },
+      "recordCount" : 1,
+      "recordIndex" : 2,
+      "terminal" : false,
+      "type" : "decoded"
+    }, {
+      "length" : 47,
+      "offset" : 94,
+      "record" : {
+        "__format__" : {
+          "id" : "syslog_plain",
+          "metadata" : { },
+          "record" : { },
+          "text" : "<34>Oct 11 22:14:17 host app: {\"user\": \"carol\"}"
+        }
+      },
+      "recordCount" : 1,
+      "recordIndex" : 3,
       "terminal" : false,
       "type" : "decoded"
     } ]

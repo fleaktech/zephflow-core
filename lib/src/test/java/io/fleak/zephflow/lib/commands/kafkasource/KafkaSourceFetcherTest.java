@@ -22,6 +22,7 @@ import static org.mockito.Mockito.*;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.commands.source.BatchCommitStrategy;
+import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.MessageDecodingConverter;
 import io.fleak.zephflow.lib.commands.source.SourceExecutionContext;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
@@ -201,6 +202,7 @@ class KafkaSourceFetcherTest {
     polled.put(p0, List.of(record(p0, 10), record(p0, 11), record(p0, 12)));
     polled.put(p1, List.of(record(p1, 40), record(p1, 41)));
     when(consumer.poll(Duration.ofMillis(1000))).thenReturn(new ConsumerRecords<>(polled));
+    when(consumer.assignment()).thenReturn(Set.of(p0, p1));
     KafkaSourceFetcher fetcher = new KafkaSourceFetcher(consumer, null);
     fetcher.fetch();
 
@@ -214,6 +216,47 @@ class KafkaSourceFetcherTest {
             eq(Map.of(p0, new OffsetAndMetadata(13), p1, new OffsetAndMetadata(41))), any());
     verify(consumer, times(2)).commitAsync(anyMap(), any());
     verify(consumer, never()).commitAsync(any(OffsetCommitCallback.class));
+  }
+
+  @Test
+  void aPositionTakenBeforeTheNextFetchCommitsTheOffsetsOfItsOwnFetch() throws Exception {
+    KafkaConsumer<byte[], byte[]> consumer = mock();
+    TopicPartition p0 = new TopicPartition("topic", 0);
+    when(consumer.poll(Duration.ofMillis(1000)))
+        .thenReturn(new ConsumerRecords<>(Map.of(p0, List.of(record(p0, 10), record(p0, 11)))))
+        .thenReturn(new ConsumerRecords<>(Map.of(p0, List.of(record(p0, 12)))));
+    when(consumer.assignment()).thenReturn(Set.of(p0));
+    KafkaSourceFetcher fetcher = new KafkaSourceFetcher(consumer, null);
+    fetcher.fetch();
+    Fetcher.Position firstFetch =
+        ((Fetcher.PositionCommitter) fetcher.committer()).positionThrough(2);
+
+    fetcher.fetch();
+    firstFetch.commit();
+
+    verify(consumer).commitAsync(eq(Map.of(p0, new OffsetAndMetadata(12))), any());
+    verify(consumer, times(1)).commitAsync(anyMap(), any());
+  }
+
+  @Test
+  void aPositionSkipsPartitionsRevokedBeforeItCommits() throws Exception {
+    KafkaConsumer<byte[], byte[]> consumer = mock();
+    TopicPartition p0 = new TopicPartition("topic", 0);
+    TopicPartition p1 = new TopicPartition("topic", 1);
+    when(consumer.poll(Duration.ofMillis(1000)))
+        .thenReturn(
+            new ConsumerRecords<>(
+                Map.of(p0, List.of(record(p0, 10)), p1, List.of(record(p1, 40)))));
+    KafkaSourceFetcher fetcher = new KafkaSourceFetcher(consumer, null);
+    fetcher.fetch();
+    Fetcher.Position position =
+        ((Fetcher.PositionCommitter) fetcher.committer()).positionThrough(2);
+    when(consumer.assignment()).thenReturn(Set.of(p1));
+
+    position.commit();
+
+    verify(consumer).commitAsync(eq(Map.of(p1, new OffsetAndMetadata(41))), any());
+    verify(consumer, times(1)).commitAsync(anyMap(), any());
   }
 
   private static ConsumerRecord<byte[], byte[]> record(TopicPartition partition, long offset) {

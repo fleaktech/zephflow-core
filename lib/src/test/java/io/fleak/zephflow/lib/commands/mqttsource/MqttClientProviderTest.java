@@ -13,11 +13,13 @@
  */
 package io.fleak.zephflow.lib.commands.mqttsource;
 
+import static io.fleak.zephflow.lib.TestUtils.causeChainMessages;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import org.eclipse.paho.mqttv5.client.MqttConnectionOptions;
 import org.junit.jupiter.api.Test;
 
@@ -92,5 +94,29 @@ public class MqttClientProviderTest {
     MqttConnectionOptions options = mqttClientProvider.buildConnectionOptions(config, null);
 
     assertTrue(options.isAutomaticReconnect());
+  }
+
+  @Test
+  void testCreateClient_malformedBrokerUrlStaysOutOfTheMessage() {
+    MqttSourceDto.Config config = baseConfig();
+    config.setBrokerUrl("tcp://user:s3cr3t-sentinel@broker host:1883");
+
+    IllegalArgumentException failure =
+        assertThrows(
+            IllegalArgumentException.class, () -> new MqttClientProvider().createClient(config));
+
+    assertEquals(List.of("brokerUrl is not a valid MQTT broker URL"), causeChainMessages(failure));
+  }
+
+  @Test
+  void testCreateClient_overlengthClientIdIsNotReportedAsABadBrokerUrl() {
+    MqttSourceDto.Config config = baseConfig();
+    config.setClientId("c".repeat(65536));
+
+    IllegalArgumentException failure =
+        assertThrows(
+            IllegalArgumentException.class, () -> new MqttClientProvider().createClient(config));
+
+    assertEquals(List.of("ClientId longer than 65535 characters"), causeChainMessages(failure));
   }
 }

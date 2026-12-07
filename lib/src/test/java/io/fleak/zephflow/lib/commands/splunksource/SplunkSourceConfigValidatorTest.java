@@ -13,10 +13,14 @@
  */
 package io.fleak.zephflow.lib.commands.splunksource;
 
+import static io.fleak.zephflow.lib.TestUtils.causeChainMessages;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.fleak.zephflow.lib.TestUtils;
+import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class SplunkSourceConfigValidatorTest {
 
@@ -195,5 +199,30 @@ class SplunkSourceConfigValidatorTest {
 
     assertDoesNotThrow(
         () -> validator.validateConfig(validConfig, "test-node", TestUtils.JOB_CONTEXT));
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "htps://user:s3cr3t-sentinel@splunk.example.com:8089 | splunkUrl is not a valid URL",
+        "ftp://user:s3cr3t-sentinel@splunk.example.com:8089 | splunkUrl must have http or https scheme",
+        "https://:8089/?token=s3cr3t-sentinel | splunkUrl must have a host"
+      })
+  void invalidSplunkUrlStaysOutOfTheMessage(String splunkUrl, String expectedMessage) {
+    var invalidConfig =
+        SplunkSourceDto.Config.builder()
+            .splunkUrl(splunkUrl)
+            .searchQuery("search index=main")
+            .credentialId("splunk-cred")
+            .build();
+
+    var failure =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                new SplunkSourceConfigValidator()
+                    .validateConfig(invalidConfig, "test-node", TestUtils.JOB_CONTEXT));
+    assertEquals(List.of(expectedMessage, expectedMessage), causeChainMessages(failure));
   }
 }

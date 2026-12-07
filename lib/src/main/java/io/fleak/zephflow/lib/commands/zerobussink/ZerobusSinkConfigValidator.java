@@ -88,8 +88,7 @@ public class ZerobusSinkConfigValidator implements ConfigValidator {
     // will receive. Reject surrounding whitespace rather than silently trimming here (which would
     // validate one string while the SDK gets another).
     if (!zerobusEndpoint.equals(zerobusEndpoint.trim())) {
-      errors.add(
-          "zerobusEndpoint must not have leading/trailing whitespace. Got: " + zerobusEndpoint);
+      errors.add("zerobusEndpoint must not have leading/trailing whitespace");
       return;
     }
     // Validate it's a well-formed https URL. We deliberately do NOT constrain the host shape
@@ -97,10 +96,10 @@ public class ZerobusSinkConfigValidator implements ConfigValidator {
     try {
       URI uri = URI.create(zerobusEndpoint);
       if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null) {
-        errors.add("zerobusEndpoint must be an https URL. Got: " + zerobusEndpoint);
+        errors.add("zerobusEndpoint must be an https URL");
       }
     } catch (IllegalArgumentException e) {
-      errors.add("zerobusEndpoint is not a valid URL: " + zerobusEndpoint);
+      errors.add("zerobusEndpoint is not a valid URL");
     }
   }
 

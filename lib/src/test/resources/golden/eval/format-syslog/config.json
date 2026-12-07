@@ -1,0 +1,3 @@
+{
+  "expression": "dict(format=format_classify($, \"__raw__\").__format__.id, record=format_record(format_classify($, \"__raw__\")))"
+}
