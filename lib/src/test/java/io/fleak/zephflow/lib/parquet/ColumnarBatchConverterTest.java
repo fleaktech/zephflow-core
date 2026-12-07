@@ -27,6 +27,9 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 class ColumnarBatchConverterTest {
 
+  private static final String ISO_TIMESTAMP = "2026-06-20T15:03:51Z";
+  private static final long ISO_TIMESTAMP_MICROS = 1_781_967_831_000_000L;
+
   @Test
   void partitionColumnProjectionPreservesOriginalAndRemainingColumnOrder() {
     StructType schema =
@@ -184,9 +187,6 @@ class ColumnarBatchConverterTest {
           assertEquals(2, filteredBatch.getData().getSize());
         });
   }
-
-  private static final String ISO_TIMESTAMP = "2026-06-20T15:03:51Z";
-  private static final long ISO_TIMESTAMP_MICROS = 1_781_967_831_000_000L;
 
   @Test
   void isoTimestampStringWritesAsMicrosAtTopLevel() {
