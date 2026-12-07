@@ -14,6 +14,7 @@
 package io.fleak.zephflow.lib.commands.splunkhecsink;
 
 import static io.fleak.zephflow.lib.utils.JsonUtils.OBJECT_MAPPER;
+import static io.fleak.zephflow.lib.utils.MiscUtils.basicCommandMetricTags;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mockConstruction;
@@ -427,6 +428,20 @@ class SplunkHecSinkCommandTest {
   }
 
   @Test
+  void initializeAsksForTheWriteFailureCounterWithTheCommandTags() throws Exception {
+    CapturingMetrics metrics = new CapturingMetrics();
+    JobContext jobContext = jobContext(true);
+    try (StubHec hec = new StubHec()) {
+      SplunkHecSinkCommand command = command(hec, jobContext, false, null, metrics);
+      command.terminate();
+
+      assertEquals(
+          basicCommandMetricTags(jobContext.getMetricTags(), command.commandName(), "splunkNode"),
+          metrics.tags.get("sink_write_failure_count"));
+    }
+  }
+
+  @Test
   void storeOn_forbidden_storesBatchAndDeliversItOnceHecAccepts() throws Exception {
     CapturingMetrics metrics = new CapturingMetrics();
     try (StubHec hec = new StubHec()) {
@@ -734,6 +749,7 @@ class SplunkHecSinkCommandTest {
   private static final class CapturingMetrics
       extends MetricClientProvider.NoopMetricClientProvider {
     private final Map<String, AtomicLong> totals = new ConcurrentHashMap<>();
+    private final Map<String, Map<String, String>> tags = new ConcurrentHashMap<>();
 
     Map<String, Long> totals(List<String> names) {
       Map<String, Long> result = new LinkedHashMap<>();
@@ -745,6 +761,7 @@ class SplunkHecSinkCommandTest {
 
     @Override
     public FleakCounter counter(String name, Map<String, String> tags) {
+      this.tags.put(name, tags);
       AtomicLong total = totals.computeIfAbsent(name, k -> new AtomicLong());
       return new FleakCounter() {
         @Override

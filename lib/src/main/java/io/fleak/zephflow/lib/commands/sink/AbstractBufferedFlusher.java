@@ -66,6 +66,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   private volatile SinkStoreForward storeForward = SinkStoreForward.noop();
   private volatile DestinationFailureClassifier destinationFailureClassifier;
   private volatile boolean closing;
+  private volatile FleakCounter writeFailureCounter;
   // flushNow replays records a store already holds, so that store's loop owns the retrying
   private final ThreadLocal<Boolean> replaying = ThreadLocal.withInitial(() -> false);
 
@@ -771,12 +772,20 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     return Math.min(INITIAL_RETRY_DELAY_MS << Math.min(attempt - 1, 20), MAX_RETRY_DELAY_MS);
   }
 
+  public final void countWriteFailuresOn(FleakCounter counter) {
+    this.writeFailureCounter = counter;
+  }
+
   /**
    * Logs the failed attempt and sleeps the backoff. Rethrows {@code failure} with the interrupt
    * flag set when the sleep is interrupted.
    */
   protected final <E extends Exception> void awaitRetry(int attempt, E failure) throws E {
     long delayMs = retryDelayMillis(attempt);
+    FleakCounter writeFailures = writeFailureCounter;
+    if (writeFailures != null) {
+      writeFailures.increase(1, Map.of());
+    }
     log.warn(
         "Sink {} send failed (attempt {}), retrying in {} ms: {}",
         nodeId,

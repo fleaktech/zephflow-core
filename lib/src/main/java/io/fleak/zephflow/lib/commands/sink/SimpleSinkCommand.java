@@ -82,6 +82,13 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   @Override
   public void initialize(MetricClientProvider metricClientProvider) {
     super.initialize(metricClientProvider);
+    if (executionContext instanceof SinkExecutionContext<?> sinkContext
+        && sinkContext.flusher() instanceof AbstractBufferedFlusher<?> buffered) {
+      buffered.countWriteFailuresOn(
+          metricClientProvider.counter(
+              METRIC_NAME_SINK_WRITE_FAILURE_COUNT,
+              basicCommandMetricTags(jobContext.getMetricTags(), commandName(), nodeId)));
+    }
     if (spillAfterMillis == 0 || executionHooks != null) {
       return;
     }
