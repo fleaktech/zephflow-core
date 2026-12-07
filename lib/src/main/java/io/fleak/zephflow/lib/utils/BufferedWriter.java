@@ -14,8 +14,10 @@
 package io.fleak.zephflow.lib.utils;
 
 import java.io.Closeable;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -31,13 +33,14 @@ import lombok.extern.slf4j.Slf4j;
  */
 @Slf4j
 public class BufferedWriter<T> implements Closeable {
-  private static final long FLUSHES_IN_FLIGHT_WAIT_NANOS = TimeUnit.SECONDS.toNanos(30);
+  private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(30);
 
   private final int batchSize;
   private final long flushIntervalMs;
   private final FlushHandler<T> flushHandler;
   private final String threadName;
   private final boolean syncMode;
+  private final Duration closeTimeout;
 
   private List<T> buffer = new ArrayList<>();
   private final Object bufferLock = new Object();
@@ -45,8 +48,9 @@ public class BufferedWriter<T> implements Closeable {
   private ScheduledFuture<?> flushTask;
   private volatile boolean started = false;
   private volatile boolean closed = false;
-  // Batches taken from the buffer whose flush handler has not returned yet; guarded by bufferLock
-  private int flushesInFlight;
+  // Threads running the flush handler on a batch taken from the buffer; guarded by bufferLock
+  private final List<Thread> flushingThreads = new ArrayList<>();
+  private final CountDownLatch closeFinished = new CountDownLatch(1);
 
   @FunctionalInterface
   public interface FlushHandler<T> {
@@ -64,11 +68,22 @@ public class BufferedWriter<T> implements Closeable {
       FlushHandler<T> flushHandler,
       String threadName,
       boolean syncMode) {
+    this(batchSize, flushIntervalMs, flushHandler, threadName, syncMode, CLOSE_TIMEOUT);
+  }
+
+  BufferedWriter(
+      int batchSize,
+      long flushIntervalMs,
+      FlushHandler<T> flushHandler,
+      String threadName,
+      boolean syncMode,
+      Duration closeTimeout) {
     this.batchSize = batchSize;
     this.flushIntervalMs = flushIntervalMs;
     this.flushHandler = flushHandler;
     this.threadName = threadName;
     this.syncMode = syncMode;
+    this.closeTimeout = closeTimeout;
   }
 
   public synchronized void start() {
@@ -221,7 +236,7 @@ public class BufferedWriter<T> implements Closeable {
   private List<T> takeBatchToFlush() {
     List<T> batch = swapBuffer();
     if (!batch.isEmpty()) {
-      flushesInFlight++;
+      flushingThreads.add(Thread.currentThread());
     }
     return batch;
   }
@@ -234,20 +249,23 @@ public class BufferedWriter<T> implements Closeable {
       doFlush(batch);
     } finally {
       synchronized (bufferLock) {
-        flushesInFlight--;
+        flushingThreads.remove(Thread.currentThread());
         bufferLock.notifyAll();
       }
     }
   }
 
-  /** Waits, bounded, for flushes a write started before close, so close returns after them. */
-  private void awaitFlushesInFlight() {
-    long deadline = System.nanoTime() + FLUSHES_IN_FLIGHT_WAIT_NANOS;
+  /**
+   * Waits until {@code deadline} for flushes other threads started before close, so close returns
+   * after them. A flush handler that closes its own writer does not wait for itself.
+   */
+  private void awaitOtherFlushes(long deadline) {
+    Thread current = Thread.currentThread();
     synchronized (bufferLock) {
-      while (flushesInFlight > 0) {
+      while (flushingThreads.stream().anyMatch(thread -> thread != current)) {
         long remaining = deadline - System.nanoTime();
         if (remaining <= 0) {
-          log.warn("Closing with {} flushes still running", flushesInFlight);
+          log.warn("Closing with flushes still running");
           return;
         }
         try {
@@ -272,56 +290,86 @@ public class BufferedWriter<T> implements Closeable {
     }
   }
 
+  /**
+   * Stops the scheduler, flushes what is buffered and waits for flushes already running, all within
+   * one close timeout. A later close waits for the first one to finish, except from a flush
+   * handler, which returns at once so that it never waits on its own flush.
+   */
   @Override
-  public synchronized void close() {
-    if (closed) {
+  public void close() {
+    boolean firstClose;
+    boolean flushing;
+    synchronized (bufferLock) {
+      firstClose = !closed;
+      closed = true;
+      flushing = flushingThreads.contains(Thread.currentThread());
+    }
+    if (!firstClose) {
+      if (!flushing) awaitCloseFinished();
       return;
     }
-    synchronized (bufferLock) {
-      closed = true;
+    try {
+      long deadline = System.nanoTime() + closeTimeout.toNanos();
+      stopScheduler(deadline);
+      flush();
+      awaitOtherFlushes(deadline);
+    } finally {
+      closeFinished.countDown();
     }
+  }
 
+  private void awaitCloseFinished() {
+    try {
+      closeFinished.await();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private synchronized void stopScheduler(long deadline) {
     if (flushTask != null) {
       log.debug("Cancelling flush task");
       flushTask.cancel(false);
       flushTask = null;
     }
-
-    if (scheduler != null) {
-      log.debug("Shutting down scheduler");
-      scheduler.shutdown();
-      try {
-        if (!scheduler.awaitTermination(30, TimeUnit.SECONDS)) {
-          log.warn("Scheduler did not terminate in time, forcing shutdown");
-          scheduler.shutdownNow();
-        }
-      } catch (InterruptedException e) {
-        log.warn("Interrupted while waiting for scheduler to terminate");
-        scheduler.shutdownNow();
-        Thread.currentThread().interrupt();
-      }
-      scheduler = null;
+    if (scheduler == null) {
+      return;
     }
-
-    // Final flush
-    flush();
-    awaitFlushesInFlight();
+    log.debug("Shutting down scheduler");
+    scheduler.shutdown();
+    try {
+      if (!scheduler.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+        log.warn("Scheduler did not terminate in time, forcing shutdown");
+        scheduler.shutdownNow();
+      }
+    } catch (InterruptedException e) {
+      log.warn("Interrupted while waiting for scheduler to terminate");
+      scheduler.shutdownNow();
+      Thread.currentThread().interrupt();
+    }
+    scheduler = null;
   }
 
   /** Stops scheduled work and discards buffered records without invoking the flush handler. */
-  public synchronized void abort() {
-    if (closed) return;
+  public void abort() {
     synchronized (bufferLock) {
+      if (closed) return;
       closed = true;
     }
-    if (flushTask != null) {
-      flushTask.cancel(true);
-      flushTask = null;
-    }
-    ExecutorShutdown.awaitExit(scheduler, true);
-    scheduler = null;
-    synchronized (bufferLock) {
-      buffer.clear();
+    try {
+      synchronized (this) {
+        if (flushTask != null) {
+          flushTask.cancel(true);
+          flushTask = null;
+        }
+        ExecutorShutdown.awaitExit(scheduler, true);
+        scheduler = null;
+      }
+      synchronized (bufferLock) {
+        buffer.clear();
+      }
+    } finally {
+      closeFinished.countDown();
     }
   }
 }

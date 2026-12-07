@@ -16,6 +16,7 @@ package io.fleak.zephflow.lib.utils;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.lang.reflect.Field;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
@@ -67,6 +68,8 @@ class BufferedWriterTest {
         new LateWrite(flushed, writeFailure.get(), writer.getBufferSize()));
   }
 
+  record CloseOutcome(List<String> events, boolean threadsFinished) {}
+
   @Test
   void closeWaitsForAFlushThatAWriteStartedBeforeIt() throws Exception {
     List<String> events = new CopyOnWriteArrayList<>();
@@ -78,7 +81,7 @@ class BufferedWriterTest {
             60_000,
             batch -> {
               flushing.countDown();
-              releaseFlush.await();
+              assertTrue(releaseFlush.await(WAIT_SECONDS, TimeUnit.SECONDS));
               events.add("flushed " + batch);
             },
             "in-flight-flush",
@@ -86,8 +89,9 @@ class BufferedWriterTest {
     writer.start();
     Thread flushingWriter = Thread.ofPlatform().daemon().start(() -> writer.write("record"));
     Thread closer = null;
+    boolean threadsFinished;
     try {
-      flushing.await();
+      assertTrue(flushing.await(WAIT_SECONDS, TimeUnit.SECONDS));
       closer =
           Thread.ofPlatform()
               .daemon()
@@ -96,17 +100,148 @@ class BufferedWriterTest {
                     writer.close();
                     events.add("close returned");
                   });
-      while (!EnumSet.of(Thread.State.TERMINATED, Thread.State.WAITING, Thread.State.TIMED_WAITING)
-          .contains(closer.getState())) {
-        Thread.onSpinWait();
-      }
+      awaitWaitingOrDone(closer);
     } finally {
       releaseFlush.countDown();
-      flushingWriter.join(10_000);
-      if (closer != null) closer.join(10_000);
+      threadsFinished = joined(flushingWriter, closer);
     }
 
-    assertEquals(List.of("flushed [record]", "close returned"), events);
+    assertEquals(
+        new CloseOutcome(List.of("flushed [record]", "close returned"), true),
+        new CloseOutcome(events, threadsFinished));
+  }
+
+  @Test
+  void closeWaitsForAStuckScheduledFlushOnlyUntilOneDeadline() throws Exception {
+    Duration closeTimeout = Duration.ofSeconds(1);
+    CountDownLatch flushing = new CountDownLatch(1);
+    CountDownLatch releaseFlush = new CountDownLatch(1);
+    BufferedWriter<String> writer =
+        new BufferedWriter<>(
+            100,
+            10,
+            batch -> {
+              flushing.countDown();
+              awaitIgnoringInterrupts(releaseFlush);
+            },
+            "stuck-scheduled-flush",
+            false,
+            closeTimeout);
+    writer.start();
+    writer.write(List.of("record"), false);
+    long closeNanos;
+    try {
+      assertTrue(flushing.await(WAIT_SECONDS, TimeUnit.SECONDS));
+      long start = System.nanoTime();
+      writer.close();
+      closeNanos = System.nanoTime() - start;
+    } finally {
+      releaseFlush.countDown();
+    }
+
+    assertTrue(
+        closeNanos < closeTimeout.multipliedBy(3).dividedBy(2).toNanos(),
+        "close took " + Duration.ofNanos(closeNanos));
+  }
+
+  @Test
+  void aFlushHandlerThatClosesItsOwnWriterDoesNotWaitForItself() throws Exception {
+    List<String> events = new CopyOnWriteArrayList<>();
+    AtomicReference<BufferedWriter<String>> writerReference = new AtomicReference<>();
+    BufferedWriter<String> writer =
+        new BufferedWriter<>(
+            1,
+            60_000,
+            batch -> {
+              events.add("flushed " + batch);
+              writerReference.get().close();
+              events.add("handler closed");
+            },
+            "self-closing-flush",
+            true,
+            Duration.ofMinutes(1));
+    writerReference.set(writer);
+    writer.start();
+    Thread flushingWriter = Thread.ofPlatform().daemon().start(() -> writer.write("record"));
+
+    boolean threadsFinished = joined(flushingWriter);
+
+    assertEquals(
+        new CloseOutcome(List.of("flushed [record]", "handler closed"), true),
+        new CloseOutcome(events, threadsFinished));
+  }
+
+  @Test
+  void aFlushHandlerClosingWhileAnotherThreadClosesDoesNotBlockEitherClose() throws Exception {
+    List<String> events = new CopyOnWriteArrayList<>();
+    CountDownLatch flushing = new CountDownLatch(1);
+    CountDownLatch releaseFlush = new CountDownLatch(1);
+    AtomicReference<BufferedWriter<String>> writerReference = new AtomicReference<>();
+    BufferedWriter<String> writer =
+        new BufferedWriter<>(
+            1,
+            60_000,
+            batch -> {
+              flushing.countDown();
+              assertTrue(releaseFlush.await(WAIT_SECONDS, TimeUnit.SECONDS));
+              writerReference.get().close();
+              events.add("handler closed");
+            },
+            "closing-flush",
+            true,
+            Duration.ofMinutes(1));
+    writerReference.set(writer);
+    writer.start();
+    Thread flushingWriter = Thread.ofPlatform().daemon().start(() -> writer.write("record"));
+    Thread closer = null;
+    boolean threadsFinished;
+    try {
+      assertTrue(flushing.await(WAIT_SECONDS, TimeUnit.SECONDS));
+      closer =
+          Thread.ofPlatform()
+              .daemon()
+              .start(
+                  () -> {
+                    writer.close();
+                    events.add("close returned");
+                  });
+      awaitWaitingOrDone(closer);
+    } finally {
+      releaseFlush.countDown();
+      threadsFinished = joined(flushingWriter, closer);
+    }
+
+    assertEquals(
+        new CloseOutcome(List.of("handler closed", "close returned"), true),
+        new CloseOutcome(events, threadsFinished));
+  }
+
+  private static final long WAIT_SECONDS = 10;
+
+  private static void awaitWaitingOrDone(Thread thread) {
+    while (!EnumSet.of(Thread.State.TERMINATED, Thread.State.WAITING, Thread.State.TIMED_WAITING)
+        .contains(thread.getState())) {
+      Thread.onSpinWait();
+    }
+  }
+
+  private static void awaitIgnoringInterrupts(CountDownLatch latch) {
+    while (true) {
+      try {
+        latch.await();
+        return;
+      } catch (InterruptedException ignored) {
+        // stands for a handler that does not react to the scheduler's shutdownNow
+      }
+    }
+  }
+
+  private static boolean joined(Thread... threads) throws InterruptedException {
+    boolean allJoined = true;
+    for (Thread thread : threads) {
+      if (thread != null) allJoined &= thread.join(Duration.ofSeconds(WAIT_SECONDS));
+    }
+    return allJoined;
   }
 
   @Test
