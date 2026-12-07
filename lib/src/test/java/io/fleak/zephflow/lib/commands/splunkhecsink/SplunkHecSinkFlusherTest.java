@@ -822,6 +822,22 @@ class SplunkHecSinkFlusherTest {
   }
 
   @Test
+  void forbidden_withStore_storesBatchAndCountsTheFailedAttempt() throws Exception {
+    hec = FakeHec.replying(lines -> Reply.hec(403, 4, "Invalid token"));
+    SplunkHecSinkFlusher flusher = flusher(2);
+    RecordingCounter writeFailures = new RecordingCounter();
+    flusher.countWriteFailuresOn(writeFailures);
+    enableStore(flusher);
+
+    SimpleSinkCommand.FlushResult result = flusher.flush(events("a", "b"), Map.of());
+
+    assertEquals(new SimpleSinkCommand.FlushResult(0, 0, List.of()), result);
+    assertTrue(store.isBuffering());
+    assertEquals(1, hec.requests().size());
+    assertEquals(1, writeFailures.total.get());
+  }
+
+  @Test
   void timerFlush_destinationFailure_withStore_storesInsteadOfCountingLost() throws Exception {
     hec = FakeHec.replying(lines -> Reply.hec(401, 2, "Token is required"));
     SplunkHecSinkFlusher flusher = flusher(500);

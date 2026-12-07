@@ -49,6 +49,7 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   private static final ConnectionFailureClassifier RETRY_EVERY_FAILURE = failure -> true;
 
   private final long spillAfterMillis;
+  private boolean writeFailureCounterWired;
   private transient volatile boolean spillNextBatch;
 
   protected SimpleSinkCommand(
@@ -82,6 +83,17 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   @Override
   public void initialize(MetricClientProvider metricClientProvider) {
     super.initialize(metricClientProvider);
+    synchronized (this) {
+      if (!writeFailureCounterWired
+          && executionContext instanceof SinkExecutionContext<?> sinkContext
+          && sinkContext.flusher() instanceof AbstractBufferedFlusher<?> buffered) {
+        buffered.countWriteFailuresOn(
+            metricClientProvider.counter(
+                METRIC_NAME_SINK_WRITE_FAILURE_COUNT,
+                basicCommandMetricTags(jobContext.getMetricTags(), commandName(), nodeId)));
+      }
+      writeFailureCounterWired = true;
+    }
     if (spillAfterMillis == 0 || executionHooks != null) {
       return;
     }
