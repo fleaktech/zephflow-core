@@ -16,6 +16,7 @@ package io.fleak.zephflow.runner;
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_ENV;
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_SERVICE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
@@ -35,6 +36,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -50,14 +52,19 @@ class TerminateFlushThenCloseTest {
   private static final NoSourceDagRunner.DagRunConfig RUN_CONFIG =
       new NoSourceDagRunner.DagRunConfig(true, false);
 
-  record Outcome(String lateRunFailure, List<RecordFleakData> delivered) {}
+  record Outcome(
+      boolean commandsClosedAtFirstRelease,
+      String lateRunFailure,
+      List<RecordFleakData> delivered,
+      boolean terminateFinished) {}
 
   @Test
   void aRecordRunWhileTerminateReleasesThePipelineLockIsReportedAsTerminated() throws Exception {
     CapturingSinkCommand sink = new CapturingSinkCommand("sink", null);
-    NoSourceDagRunner runner = sampleToSink(sink);
+    OperatorCommand sample = sample();
+    NoSourceDagRunner runner = sampleToSink(sample, sink);
     runner.run(List.of(event("a"), event("a"), event("a")), "user", RUN_CONFIG);
-    PausingLock lock = new PausingLock();
+    PausingLock lock = new PausingLock(() -> !sample.isInitialized() && !sink.isInitialized());
     Field pipelineLock = NoSourceDagRunner.class.getDeclaredField("pipelineLock");
     pipelineLock.setAccessible(true);
     pipelineLock.set(runner, lock);
@@ -66,8 +73,9 @@ class TerminateFlushThenCloseTest {
     lock.pausedThread = terminator;
     terminator.start();
     String lateRunFailure = null;
+    boolean terminateFinished;
     try {
-      lock.released.await();
+      assertTrue(lock.released.await(WAIT.toSeconds(), TimeUnit.SECONDS));
       try {
         runner.run(List.of(event("late")), "user", RUN_CONFIG);
       } catch (RuntimeException e) {
@@ -75,12 +83,12 @@ class TerminateFlushThenCloseTest {
       }
     } finally {
       lock.resume.countDown();
-      terminator.join(WAIT);
+      terminateFinished = terminator.join(WAIT);
     }
 
     assertEquals(
-        new Outcome("PipelineTerminatedException", List.of(sampled("a", 3))),
-        new Outcome(lateRunFailure, sink.captured));
+        new Outcome(true, "PipelineTerminatedException", List.of(sampled("a", 3)), true),
+        new Outcome(lock.closedAtFirstRelease, lateRunFailure, sink.captured, terminateFinished));
   }
 
   private static RecordFleakData event(String host) {
@@ -91,7 +99,7 @@ class TerminateFlushThenCloseTest {
     return event(host).copyAndMerge(Map.of("__sampled__", FleakData.wrap(groupSize)));
   }
 
-  private static NoSourceDagRunner sampleToSink(CapturingSinkCommand sink) {
+  private static OperatorCommand sample() {
     ScalarCommand sample =
         (ScalarCommand)
             new SampleCommandFactory()
@@ -101,6 +109,10 @@ class TerminateFlushThenCloseTest {
                         .metricTags(Map.of(METRIC_TAG_SERVICE, "test", METRIC_TAG_ENV, "test"))
                         .build());
     sample.parseAndValidateArg(Map.of("rules", List.of(Map.of("sampleRate", 10))));
+    return sample;
+  }
+
+  private static NoSourceDagRunner sampleToSink(OperatorCommand sample, CapturingSinkCommand sink) {
     return new NoSourceDagRunner(
         List.of(Edge.builder().from("source").to("sample").build()),
         new Dag<>(
@@ -117,14 +129,21 @@ class TerminateFlushThenCloseTest {
   }
 
   /**
-   * The first time {@link #pausedThread} fully releases the lock, holds that thread until the test
-   * lets it go on, so the test can take the lock in between.
+   * The first time {@link #pausedThread} fully releases the lock, records whether the commands are
+   * closed by then and holds that thread until the test lets it go on, so the test can take the
+   * lock in between.
    */
   private static class PausingLock extends ReentrantLock {
     final CountDownLatch released = new CountDownLatch(1);
     final CountDownLatch resume = new CountDownLatch(1);
     private final AtomicBoolean paused = new AtomicBoolean();
+    private final BooleanSupplier commandsClosed;
     volatile Thread pausedThread;
+    volatile boolean closedAtFirstRelease;
+
+    PausingLock(BooleanSupplier commandsClosed) {
+      this.commandsClosed = commandsClosed;
+    }
 
     @Override
     public void unlock() {
@@ -134,9 +153,10 @@ class TerminateFlushThenCloseTest {
           || !paused.compareAndSet(false, true)) {
         return;
       }
+      closedAtFirstRelease = commandsClosed.getAsBoolean();
       released.countDown();
       try {
-        resume.await();
+        resume.await(WAIT.toSeconds(), TimeUnit.SECONDS);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
       }
