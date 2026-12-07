@@ -24,10 +24,14 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.ToIntFunction;
+import java.util.stream.Collectors;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.tuple.Pair;
@@ -263,8 +267,28 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
 
     SinkResult sinkResult = new SinkResult();
     batches.stream().map(p -> writeOneBatch(p, ts, tags, context)).forEach(sinkResult::merge);
-
+    if (sinkContext.flusher() instanceof AbstractBufferedFlusher<?>) {
+      separateFailuresOfEarlierWrites(sinkResult, events);
+    }
     return sinkResult;
+  }
+
+  /**
+   * A buffered flush also sends records of earlier writes. Their failures must not fail this write
+   * and dead-letter an unrelated input, so they move to the earlier-write failures.
+   */
+  private static void separateFailuresOfEarlierWrites(
+      SinkResult sinkResult, List<RecordFleakData> events) {
+    if (sinkResult.getFailureEvents().isEmpty()) {
+      return;
+    }
+    Set<RecordFleakData> written = Collections.newSetFromMap(new IdentityHashMap<>());
+    written.addAll(events);
+    Map<Boolean, List<ErrorOutput>> failuresByWrite =
+        sinkResult.getFailureEvents().stream()
+            .collect(Collectors.partitioningBy(error -> written.contains(error.inputEvent())));
+    sinkResult.setFailureEvents(new ArrayList<>(failuresByWrite.get(true)));
+    sinkResult.setEarlierWriteFailureEvents(new ArrayList<>(failuresByWrite.get(false)));
   }
 
   protected abstract int batchSize();
