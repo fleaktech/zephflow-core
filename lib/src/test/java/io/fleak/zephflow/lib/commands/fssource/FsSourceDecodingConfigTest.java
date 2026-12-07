@@ -34,6 +34,7 @@ import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.fssource.api.FsBackendRegistry;
 import io.fleak.zephflow.lib.commands.fssource.backend.local.LocalFsBackend;
+import io.fleak.zephflow.lib.commands.fssource.checkpoint.CheckpointClient;
 import io.fleak.zephflow.lib.deadletter.DeadLetter;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.utils.BoundedLogCapture;
@@ -211,34 +212,58 @@ class FsSourceDecodingConfigTest {
             .toList());
   }
 
-  @Test
-  void aGzipFileReadAsTextWithNoCompressionIsRefused() throws Exception {
+  static Stream<Arguments> undeclaredCompressionCases() {
+    String text = "{\"type\":\"text\",\"framing\":{\"type\":\"line\"}}";
+    List<RecordFleakData> textRecords =
+        List.of(json("{\"__raw__\":\"a\"}"), json("{\"__raw__\":\"b\"}"));
+    String csv = "{\"type\":\"csv\"}";
+    List<RecordFleakData> csvRecords = List.of(json("{\"a\":\"b\"}"));
+    return Stream.of(
+        Arguments.of("text", text, textRecords, true),
+        Arguments.of("text", text, textRecords, false),
+        Arguments.of("csv", csv, csvRecords, true),
+        Arguments.of("csv", csv, csvRecords, false));
+  }
+
+  @ParameterizedTest(name = "{0} dlq={3}")
+  @MethodSource("undeclaredCompressionCases")
+  void aGzipFileReadWithNoCompressionIsReadAgainOnceTheCompressionIsSet(
+      String formatName, String format, List<RecordFleakData> expectedRecords, boolean withDlq)
+      throws Exception {
     ByteArrayOutputStream gzipped = new ByteArrayOutputStream();
     try (GZIPOutputStream out = new GZIPOutputStream(gzipped)) {
       out.write("a\nb\n".getBytes(StandardCharsets.UTF_8));
     }
     file("logs.gz", gzipped.toByteArray());
+    CheckpointClient checkpoints = new CheckpointClient.InMemCheckpointClient();
 
-    run(
-        "{\"compression\":[],\"format\":{\"type\":\"text\",\"framing\":{\"type\":\"line\"}}}",
-        Map.of());
-
-    assertEquals(
-        List.of(
-            List.of(
-                "",
-                Map.of(METADATA_FS_SOURCE_URN, urn("logs.gz")),
-                "MALFORMED text file: UndeclaredCompressionException",
-                "Action: check that the file is text as the source's decoding says,"
-                    + " or fix the listed records where the file is written; "
-                    + RENAME,
-                "file "
-                    + urn("logs.gz")
-                    + "; 1 outcome; recordIndex 1; the file ended at recordIndex 1")),
-        dlq.stream()
-            .map(e -> List.of(e.value(), e.metadata(), e.firstLine(), e.action(), e.lastLine()))
-            .toList());
+    try (BoundedLogCapture logs = new BoundedLogCapture(FsFileDecoder.class)) {
+      assertThrows(
+          IllegalStateException.class,
+          () -> runWith("{\"compression\":[],\"format\":" + format + "}", checkpoints, withDlq));
+      assertEquals(
+          List.of(
+              "fs_source skip file urn="
+                  + urn("logs.gz")
+                  + " due to a read failure; it is read again on every run until it is fixed."
+                  + " Check whether the file was still being written when it was listed, the"
+                  + " compression setting (decoding.compression), and whether its compressed"
+                  + " data is damaged or has bytes after its end, in which case rewrite the"
+                  + " file"),
+          logs.events().stream()
+              .filter(e -> e.getLevel() == Level.ERROR)
+              .map(e -> e.getMessage().getFormattedMessage())
+              .toList());
+    }
     assertEquals(List.of(), records);
+    assertEquals(List.of(), dlq);
+    assertEquals(
+        Map.of(METRIC_NAME_INPUT_FILE_SKIPPED_COUNT + "{skip_reason=read_error}", 1L), counters);
+
+    runWith("{\"compression\":[\"gzip\"],\"format\":" + format + "}", checkpoints, withDlq);
+
+    assertEquals(expectedRecords, records);
+    assertEquals(List.of(), dlq);
   }
 
   @Test
@@ -371,16 +396,36 @@ class FsSourceDecodingConfigTest {
 
   private void run(String decodingJson, Map<String, Object> extra) throws Exception {
     if (command == null) {
-      Map<String, Object> config = new HashMap<>(extra);
-      config.put("backend", "file");
-      config.put("root", root.toUri().toString());
-      config.put("decoding", JsonUtils.fromJsonString(decodingJson, Map.class));
-      command = new FsSourceCommand("source", JobContext.builder().build());
-      command.parseAndValidateArg(config);
-      command.initialize(new RecordingMetricClientProvider());
-      ((FsSourceExecutionContext) command.getExecutionContext()).dlqWriter =
-          new CapturingDlqWriter();
+      command = newCommand(decodingJson, extra);
     }
+    execute();
+  }
+
+  private void runWith(String decodingJson, CheckpointClient checkpoints, boolean withDlq)
+      throws Exception {
+    command = newCommand(decodingJson, Map.of());
+    FsSourceExecutionContext context = (FsSourceExecutionContext) command.getExecutionContext();
+    context.checkpointClient = checkpoints;
+    if (!withDlq) {
+      context.dlqWriter = null;
+    }
+    execute();
+  }
+
+  private FsSourceCommand newCommand(String decodingJson, Map<String, Object> extra) {
+    Map<String, Object> config = new HashMap<>(extra);
+    config.put("backend", "file");
+    config.put("root", root.toUri().toString());
+    config.put("decoding", JsonUtils.fromJsonString(decodingJson, Map.class));
+    FsSourceCommand sourceCommand = new FsSourceCommand("source", JobContext.builder().build());
+    sourceCommand.parseAndValidateArg(config);
+    sourceCommand.initialize(new RecordingMetricClientProvider());
+    ((FsSourceExecutionContext) sourceCommand.getExecutionContext()).dlqWriter =
+        new CapturingDlqWriter();
+    return sourceCommand;
+  }
+
+  private void execute() throws Exception {
     command.execute(
         "user",
         new SourceEventAcceptor() {
