@@ -988,29 +988,24 @@ public class NoSourceDagRunner {
     // Stop the timer first (no concurrent flush), then emit all pending output (remaining windows,
     // incomplete sample groups) while sinks are still open, and only then close the commands.
     stopFlushScheduler();
-    if (!endOfInputNodes.isEmpty()) {
-      try {
-        flushAtTermination();
-      } catch (Exception e) {
-        log.error("final end-of-input flush failed", e);
-      }
-    }
-    if (hasKeyedStatefulNodes) {
-      // Closing nulls out execution contexts / keyed state; hold the lock so it can't race a
-      // concurrent run() (same contract as the run() lock, for a future multi-threaded source).
-      pipelineLock.lock();
-      try {
-        closeAllCommands();
-      } finally {
-        pipelineLock.unlock();
-      }
-    } else {
+    if (!hasKeyedStatefulNodes && endOfInputNodes.isEmpty()) {
       closeAllCommands();
+      return;
+    }
+    // One hold of the lock for both, so no run() can add state after the flush that the close would
+    // then discard; a later run() finds the commands closed and reports the pipeline terminated.
+    pipelineLock.lock();
+    try {
+      if (!endOfInputNodes.isEmpty()) {
+        flushAtTermination();
+      }
+      closeAllCommands();
+    } finally {
+      pipelineLock.unlock();
     }
   }
 
   private void flushAtTermination() {
-    pipelineLock.lock();
     try {
       String callingUser = Objects.requireNonNullElse(flushCallingUser, "");
       DagResult dagResult = new DagResult();
@@ -1029,8 +1024,8 @@ public class NoSourceDagRunner {
             failure.nodeId(),
             failure.errorMessage());
       }
-    } finally {
-      pipelineLock.unlock();
+    } catch (Exception e) {
+      log.error("final end-of-input flush failed", e);
     }
   }
 
