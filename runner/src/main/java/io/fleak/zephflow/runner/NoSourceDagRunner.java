@@ -100,6 +100,8 @@ public class NoSourceDagRunner {
   private final boolean hasKeyedStatefulNodes;
   private final ReentrantLock pipelineLock = new ReentrantLock();
   private final AtomicBoolean terminated = new AtomicBoolean(false);
+  private final Object commandLifecycleLock = new Object();
+  private boolean commandsClosed;
 
   private volatile ScheduledExecutorService flushScheduler;
   private volatile ScheduledFuture<?> flushTask;
@@ -704,12 +706,24 @@ public class NoSourceDagRunner {
   private void initializeAllCommands() {
     for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
       OperatorCommand command = node.getNodeContent();
+      synchronized (commandLifecycleLock) {
+        Preconditions.checkState(!commandsClosed, "Runner is terminated");
+      }
       try {
         command.initialize(metricClientProvider);
       } catch (NodeExecutionException e) {
         throw e;
       } catch (Exception e) {
         throw new NodeExecutionException(node.getId(), command.commandName(), e.getMessage(), e);
+      }
+      // terminate() may have closed the commands while this one was initializing; close what
+      // the initialization created, since closeAllCommands found nothing to close.
+      synchronized (commandLifecycleLock) {
+        if (commandsClosed) {
+          terminateCommand(command);
+          throw new IllegalStateException(
+              "Runner terminated while initializing node " + node.getId());
+        }
       }
     }
   }
@@ -1011,16 +1025,18 @@ public class NoSourceDagRunner {
   }
 
   private void closeAllCommands() {
-    compiledDagWithoutSource.getNodes().stream()
-        .map(Node::getNodeContent)
-        .forEach(
-            c -> {
-              try {
-                c.terminate();
-              } catch (Exception e) {
-                log.error("failed to terminate command: {}", c, e);
-              }
-            });
+    synchronized (commandLifecycleLock) {
+      commandsClosed = true;
+      compiledDagWithoutSource.getNodes().forEach(node -> terminateCommand(node.getNodeContent()));
+    }
+  }
+
+  private static void terminateCommand(OperatorCommand command) {
+    try {
+      command.terminate();
+    } catch (Exception e) {
+      log.error("failed to terminate command: {}", command, e);
+    }
   }
 
   public record DagRunConfig(boolean includeErrorByStep, boolean includeOutputByStep) {}
