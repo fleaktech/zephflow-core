@@ -44,6 +44,26 @@ class AzureBlobSinkCommandTest {
   }
 
   @Test
+  void theJobsDlqConfigReachesTheSink() {
+    JobContext jobContext =
+        JobContext.builder()
+            .metricTags(JOB_CONTEXT.getMetricTags())
+            .dlqConfig(new JobContext.DlqConfig() {})
+            .otherProperties(
+                new HashMap<>(
+                    Map.of("cred1", new UsernamePasswordCredential("principal", "secret"))))
+            .build();
+
+    assertThrows(
+        UnsupportedOperationException.class,
+        () ->
+            run(
+                factory(),
+                jobContext,
+                Map.of("containerName", "logs", "credentialId", "cred1", "encoding", JSON_LINES)));
+  }
+
+  @Test
   void blobNamePrefixDropsSlashesAndDefaultsWhenMissing() {
     assertEquals("audit/firewall", AzureBlobSinkCommand.blobNamePrefix("/audit/firewall/"));
     assertEquals("", AzureBlobSinkCommand.blobNamePrefix(""));
@@ -61,13 +81,20 @@ class AzureBlobSinkCommandTest {
   }
 
   private static void run(AzureClientFactory factory, Map<String, Object> config) throws Exception {
-    JobContext jobContext =
+    run(
+        factory,
         JobContext.builder()
             .metricTags(JOB_CONTEXT.getMetricTags())
             .otherProperties(
                 new HashMap<>(
                     Map.of("cred1", new UsernamePasswordCredential("principal", "secret"))))
-            .build();
+            .build(),
+        config);
+  }
+
+  private static void run(
+      AzureClientFactory factory, JobContext jobContext, Map<String, Object> config)
+      throws Exception {
     AzureBlobSinkCommand command =
         new AzureBlobSinkCommand(
             "node",

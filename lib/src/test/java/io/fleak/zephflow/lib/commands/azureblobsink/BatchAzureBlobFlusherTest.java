@@ -30,7 +30,9 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
 import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.serdes.encode.EncodingCompiler;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -91,6 +93,11 @@ class BatchAzureBlobFlusherTest {
 
   private BatchAzureBlobFlusher flusher(
       String prefix, String format, JobContext job, int batchSize) {
+    return flusher(prefix, format, job, batchSize, null);
+  }
+
+  private BatchAzureBlobFlusher flusher(
+      String prefix, String format, JobContext job, int batchSize, DlqWriter dlqWriter) {
     flusher =
         new BatchAzureBlobFlusher(
             new BatchAzureBlobFlusher.Target(
@@ -100,7 +107,7 @@ class BatchAzureBlobFlusherTest {
                     encoding("[]", format), AzureBlobSinkConfigValidator.CAPABILITY),
                 batchSize,
                 60000),
-            null,
+            dlqWriter,
             job,
             "azure",
             mock(),
@@ -165,6 +172,31 @@ class BatchAzureBlobFlusherTest {
             uploaded.size(),
             name.matches("logs/year=\\d{4}/month=\\d{2}/day=\\d{2}/" + UUID + "\\.[a-z]+"),
             uploaded.get(name)));
+  }
+
+  @Test
+  void recordsStillBufferedAtCloseAreUploaded() throws Exception {
+    uploadsSucceed();
+    BatchAzureBlobFlusher buffering = unbounded(TEXT_LINE, 100);
+    buffering.flush(events(List.of(raw("line 1"), raw("line 2"))), Map.of());
+    assertTrue(uploaded.isEmpty(), "the batch is not full and the timer has not fired");
+
+    buffering.close();
+    flusher = null;
+
+    assertEquals(List.of("line 1\nline 2\n"), List.copyOf(uploaded.values()));
+  }
+
+  @Test
+  void aDlqWriterThatFailsToCloseDoesNotFailTheClose() throws Exception {
+    DlqWriter dlqWriter = mock(DlqWriter.class);
+    doThrow(new IOException("dlq store unreachable")).when(dlqWriter).close();
+    BatchAzureBlobFlusher withDlq =
+        flusher("logs", TEXT_LINE, JobContext.builder().build(), 1, dlqWriter);
+
+    assertDoesNotThrow(withDlq::close);
+    flusher = null;
+    verify(dlqWriter).close();
   }
 
   @Test
