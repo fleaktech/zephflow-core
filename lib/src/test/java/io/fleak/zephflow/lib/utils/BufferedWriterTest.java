@@ -15,7 +15,6 @@ package io.fleak.zephflow.lib.utils;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.EnumSet;
@@ -29,6 +28,8 @@ import org.junit.jupiter.api.Test;
 
 class BufferedWriterTest {
 
+  private static final long WAIT_SECONDS = 10;
+
   record LateWrite(List<List<String>> flushed, String writeFailure, int bufferedAfterClose) {}
 
   @Test
@@ -36,12 +37,11 @@ class BufferedWriterTest {
       throws Exception {
     List<List<String>> flushed = new ArrayList<>();
     // Sync mode runs no scheduler, so close() never waits on a tick blocked on the held lock
+    Object bufferLock = new Object();
     BufferedWriter<String> writer =
-        new BufferedWriter<>(100, 60_000, flushed::add, "late-write", true);
+        new BufferedWriter<>(
+            100, 60_000, flushed::add, "late-write", true, Duration.ofMinutes(1), bufferLock);
     writer.start();
-    Field bufferLockField = BufferedWriter.class.getDeclaredField("bufferLock");
-    bufferLockField.setAccessible(true);
-    Object bufferLock = bufferLockField.get(writer);
     AtomicReference<String> writeFailure = new AtomicReference<>();
     Thread lateWriter;
     synchronized (bufferLock) {
@@ -126,7 +126,8 @@ class BufferedWriterTest {
             },
             "stuck-scheduled-flush",
             false,
-            closeTimeout);
+            closeTimeout,
+            new Object());
     writer.start();
     writer.write(List.of("record"), false);
     long closeNanos;
@@ -159,7 +160,8 @@ class BufferedWriterTest {
             },
             "self-closing-flush",
             true,
-            Duration.ofMinutes(1));
+            Duration.ofMinutes(1),
+            new Object());
     writerReference.set(writer);
     writer.start();
     Thread flushingWriter = Thread.ofPlatform().daemon().start(() -> writer.write("record"));
@@ -189,7 +191,8 @@ class BufferedWriterTest {
             },
             "closing-flush",
             true,
-            Duration.ofMinutes(1));
+            Duration.ofMinutes(1),
+            new Object());
     writerReference.set(writer);
     writer.start();
     Thread flushingWriter = Thread.ofPlatform().daemon().start(() -> writer.write("record"));
@@ -215,8 +218,6 @@ class BufferedWriterTest {
         new CloseOutcome(List.of("handler closed", "close returned"), true),
         new CloseOutcome(events, threadsFinished));
   }
-
-  private static final long WAIT_SECONDS = 10;
 
   private static void awaitWaitingOrDone(Thread thread) {
     while (!EnumSet.of(Thread.State.TERMINATED, Thread.State.WAITING, Thread.State.TIMED_WAITING)

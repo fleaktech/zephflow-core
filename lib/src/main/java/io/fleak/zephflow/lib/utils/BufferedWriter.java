@@ -43,7 +43,7 @@ public class BufferedWriter<T> implements Closeable {
   private final Duration closeTimeout;
 
   private List<T> buffer = new ArrayList<>();
-  private final Object bufferLock = new Object();
+  private final Object bufferLock;
   private ScheduledExecutorService scheduler;
   private ScheduledFuture<?> flushTask;
   private volatile boolean started = false;
@@ -68,7 +68,14 @@ public class BufferedWriter<T> implements Closeable {
       FlushHandler<T> flushHandler,
       String threadName,
       boolean syncMode) {
-    this(batchSize, flushIntervalMs, flushHandler, threadName, syncMode, CLOSE_TIMEOUT);
+    this(
+        batchSize,
+        flushIntervalMs,
+        flushHandler,
+        threadName,
+        syncMode,
+        CLOSE_TIMEOUT,
+        new Object());
   }
 
   BufferedWriter(
@@ -77,13 +84,15 @@ public class BufferedWriter<T> implements Closeable {
       FlushHandler<T> flushHandler,
       String threadName,
       boolean syncMode,
-      Duration closeTimeout) {
+      Duration closeTimeout,
+      Object bufferLock) {
     this.batchSize = batchSize;
     this.flushIntervalMs = flushIntervalMs;
     this.flushHandler = flushHandler;
     this.threadName = threadName;
     this.syncMode = syncMode;
     this.closeTimeout = closeTimeout;
+    this.bufferLock = bufferLock;
   }
 
   public synchronized void start() {
