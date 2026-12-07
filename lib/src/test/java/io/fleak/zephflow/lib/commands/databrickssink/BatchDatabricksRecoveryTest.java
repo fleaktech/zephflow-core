@@ -842,6 +842,29 @@ class BatchDatabricksRecoveryTest {
   }
 
   @Test
+  void countsFailedCopyAttemptsThatDatabricksCausedButNotARejection() throws Exception {
+    try (Fixture fixture = new Fixture(3, true)) {
+      fixture.retryDestinationFailuresUntilDelivered();
+      fixture.copyRetryAllowed = true;
+      FleakCounter writeFailures = mock(FleakCounter.class);
+      fixture.flusher.countWriteFailuresOn(writeFailures);
+      AtomicInteger copiesMade = new AtomicInteger();
+      fixture.copyBehavior =
+          ids -> {
+            if (copiesMade.incrementAndGet() == 1) throw submissionLost();
+            throw new StatementExecutionException(
+                "statement", StatementState.FAILED, "42000", "BAD_REQUEST", "rejected", true, null);
+          };
+
+      var result = fixture.flush(List.of(record(1, 1), record(2, 2), record(3, 3)));
+
+      assertEquals(2, fixture.copies.size());
+      verify(writeFailures, times(1)).increase(1, Map.of());
+      assertEquals(3, result.errorOutputList().size());
+    }
+  }
+
+  @Test
   void doesNotRetryACopyThatRanAndFailed() throws Exception {
     try (Fixture fixture = new Fixture(3, true)) {
       fixture.retryDestinationFailuresUntilDelivered();

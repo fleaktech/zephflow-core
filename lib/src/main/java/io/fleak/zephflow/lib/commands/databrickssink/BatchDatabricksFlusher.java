@@ -394,6 +394,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
             config.getFormatOptions());
         return;
       } catch (RuntimeException failure) {
+        countFailedAttempt(failure);
         if (!keepsRetryingUntilDelivered(failure)) {
           throw failure;
         }
@@ -422,6 +423,8 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
                 config.getFormatOptions())
             : sqlExecutor.awaitCopyIntoWithStats(unfinishedStatementId);
       } catch (RuntimeException failure) {
+        // A statement that ran and failed rejected the records; Databricks itself was reachable.
+        if (!ranAndFailed(failure)) countFailedAttempt(failure);
         if (reloadsLoadedFiles || ranAndFailed(failure) || !keepsRetryingUntilDelivered(failure)) {
           throw failure;
         }
@@ -513,6 +516,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
 
         } catch (Exception e) {
           lastException = e;
+          countFailedAttempt(e);
           if (boundedHooks != null) break;
           long delay = INITIAL_RETRY_DELAY_MS * (long) Math.pow(2, attempt);
 
