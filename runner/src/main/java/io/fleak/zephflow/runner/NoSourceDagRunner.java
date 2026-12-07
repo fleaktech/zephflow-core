@@ -1017,7 +1017,8 @@ public class NoSourceDagRunner {
     // Stop the timer first (no concurrent flush), then emit all pending output (remaining windows,
     // incomplete sample groups) while sinks are still open, and only then close the commands.
     stopFlushScheduler();
-    if (!hasKeyedStatefulNodes && endOfInputNodes.isEmpty()) {
+    // Every end-of-input node is keyed-stateful, so a DAG without keyed state has nothing to flush
+    if (!hasKeyedStatefulNodes) {
       closeAllCommands();
       return;
     }

@@ -17,6 +17,10 @@ import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_ENV;
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_SERVICE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
@@ -38,6 +42,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.mockito.stubbing.Answer;
 
 /**
  * terminate() emits a stateful node's pending output and then closes the commands. A record that a
@@ -87,6 +92,39 @@ class TerminateFlushThenCloseTest {
         new Outcome(lock.closedAtFirstRelease, lateRunFailure, sink.captured, terminateFinished));
   }
 
+  record Termination(boolean commandsClosed, boolean lockReleased, String terminateFailure) {}
+
+  @Test
+  void aFinalFlushThatThrowsStillClosesTheCommandsAndReleasesTheLock() {
+    CapturingSinkCommand sink = new CapturingSinkCommand("sink", null);
+    OperatorCommand sample = sample();
+    ReentrantLock lock = new ReentrantLock();
+    AtomicBoolean metricsDown = new AtomicBoolean();
+    DagRunCounters counters = mock(DagRunCounters.class);
+    Answer<Void> failWhileMetricsDown =
+        invocation -> {
+          if (metricsDown.get()) throw new IllegalStateException("metrics backend down");
+          return null;
+        };
+    doAnswer(failWhileMetricsDown).when(counters).increaseOutputEventCounter(anyLong(), any());
+    doAnswer(failWhileMetricsDown).when(counters).increaseErrorEventCounter(anyLong(), any());
+    NoSourceDagRunner runner = sampleToSink(sample, sink, counters, lock);
+    runner.run(List.of(event("a"), event("a"), event("a")), "user", RUN_CONFIG);
+    metricsDown.set(true);
+
+    String terminateFailure = null;
+    try {
+      runner.terminate();
+    } catch (RuntimeException e) {
+      terminateFailure = e.getClass().getSimpleName();
+    }
+
+    assertEquals(
+        new Termination(true, true, null),
+        new Termination(
+            !sample.isInitialized() && !sink.isInitialized(), !lock.isLocked(), terminateFailure));
+  }
+
   private static RecordFleakData event(String host) {
     return (RecordFleakData) FleakData.wrap(Map.of("host", host));
   }
@@ -110,14 +148,26 @@ class TerminateFlushThenCloseTest {
 
   private static NoSourceDagRunner sampleToSink(
       OperatorCommand sample, CapturingSinkCommand sink, ReentrantLock pipelineLock) {
+    return sampleToSink(
+        sample,
+        sink,
+        DagRunCounters.createPipelineCounters(
+            new MetricClientProvider.NoopMetricClientProvider(), Map.of()),
+        pipelineLock);
+  }
+
+  private static NoSourceDagRunner sampleToSink(
+      OperatorCommand sample,
+      CapturingSinkCommand sink,
+      DagRunCounters counters,
+      ReentrantLock pipelineLock) {
     return new NoSourceDagRunner(
         List.of(Edge.builder().from("source").to("sample").build()),
         new Dag<>(
             List.of(node("sample", sample), node("sink", sink)),
             List.of(Edge.builder().from("sample").to("sink").build())),
         new MetricClientProvider.NoopMetricClientProvider(),
-        DagRunCounters.createPipelineCounters(
-            new MetricClientProvider.NoopMetricClientProvider(), Map.of()),
+        counters,
         false,
         null,
         pipelineLock);
