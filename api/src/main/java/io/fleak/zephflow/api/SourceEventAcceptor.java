@@ -17,7 +17,10 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import java.util.List;
 import java.util.function.Consumer;
 
-/** Created by bolei on 11/14/24 */
+/**
+ * Takes the records a source reads. {@link #accept} throws {@link PipelineTerminatedException} once
+ * the pipeline has been terminated.
+ */
 public interface SourceEventAcceptor extends Consumer<List<RecordFleakData>> {
   void terminate() throws Exception;
 
