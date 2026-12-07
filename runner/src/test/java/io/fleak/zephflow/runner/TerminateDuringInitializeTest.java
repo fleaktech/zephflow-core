@@ -24,6 +24,8 @@ import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.runner.dag.Dag;
 import io.fleak.zephflow.runner.dag.Edge;
 import io.fleak.zephflow.runner.dag.Node;
+import java.io.IOException;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -36,37 +38,48 @@ import org.junit.jupiter.api.Timeout;
 class TerminateDuringInitializeTest {
 
   private static final String NODE_ID = "sink";
+  private static final Duration WAIT = Duration.ofSeconds(10);
 
-  record Lifecycle(int contextsCreated, int contextsClosed, boolean initialized, String failure) {}
+  record Outcome(
+      boolean terminateReturnedWhileInitializing,
+      int contextsCreated,
+      int contextsClosed,
+      boolean initialized,
+      String failure) {}
+
+  /** Where the command's initialization waits for the test to let it go on. */
+  enum Pause {
+    WHILE_CREATING_CONTEXT,
+    AFTER_PUBLISHING_CONTEXT
+  }
 
   @Test
   void closesAContextWhoseInitializationFinishesAfterTerminate() throws Exception {
-    BlockingCommand command = new BlockingCommand();
-    NoSourceDagRunner runner = runnerOf(command);
-    AtomicReference<String> failure = new AtomicReference<>();
-    Thread initializer =
-        Thread.ofPlatform()
-            .start(
-                () -> {
-                  try {
-                    runner.initializeCommands();
-                  } catch (RuntimeException e) {
-                    failure.set(e.getClass().getSimpleName());
-                  }
-                });
-    command.creating.await();
-
-    runner.terminate();
-    command.release.countDown();
-    initializer.join();
-
     assertEquals(
-        new Lifecycle(1, 1, false, "IllegalStateException"), command.lifecycle(failure.get()));
+        new Outcome(true, 1, 1, false, "PipelineTerminatedException"),
+        terminateWhileInitializing(
+            new ControlledCommand(Pause.WHILE_CREATING_CONTEXT, false, false)));
+  }
+
+  @Test
+  void closesAContextPublishedByAnInitializationThatThenFails() throws Exception {
+    assertEquals(
+        new Outcome(true, 1, 1, false, "PipelineTerminatedException"),
+        terminateWhileInitializing(
+            new ControlledCommand(Pause.WHILE_CREATING_CONTEXT, true, false)));
+  }
+
+  @Test
+  void closesAContextOnceWhenClosingItFails() throws Exception {
+    assertEquals(
+        new Outcome(true, 1, 1, true, "PipelineTerminatedException"),
+        terminateWhileInitializing(
+            new ControlledCommand(Pause.AFTER_PUBLISHING_CONTEXT, false, true)));
   }
 
   @Test
   void refusesToInitializeAfterTerminate() {
-    BlockingCommand command = new BlockingCommand();
+    ControlledCommand command = new ControlledCommand(Pause.WHILE_CREATING_CONTEXT, false, false);
     command.release.countDown();
     NoSourceDagRunner runner = runnerOf(command);
     runner.terminate();
@@ -78,7 +91,36 @@ class TerminateDuringInitializeTest {
       failure = e.getClass().getSimpleName();
     }
 
-    assertEquals(new Lifecycle(0, 0, false, "IllegalStateException"), command.lifecycle(failure));
+    assertEquals(
+        new Outcome(true, 0, 0, false, "PipelineTerminatedException"),
+        command.outcome(true, failure));
+  }
+
+  private static Outcome terminateWhileInitializing(ControlledCommand command)
+      throws InterruptedException {
+    NoSourceDagRunner runner = runnerOf(command);
+    AtomicReference<String> failure = new AtomicReference<>();
+    Thread initializer =
+        Thread.ofPlatform()
+            .daemon()
+            .start(
+                () -> {
+                  try {
+                    runner.initializeCommands();
+                  } catch (RuntimeException e) {
+                    failure.set(e.getClass().getSimpleName());
+                  }
+                });
+    boolean terminateReturned;
+    try {
+      command.paused.await();
+      Thread terminator = Thread.ofPlatform().daemon().start(runner::terminate);
+      terminateReturned = terminator.join(WAIT);
+    } finally {
+      command.release.countDown();
+    }
+    initializer.join(WAIT);
+    return command.outcome(terminateReturned, failure.get());
   }
 
   private static NoSourceDagRunner runnerOf(OperatorCommand command) {
@@ -94,19 +136,36 @@ class TerminateDuringInitializeTest {
         false);
   }
 
-  private static class BlockingCommand extends OperatorCommand {
-    final CountDownLatch creating = new CountDownLatch(1);
+  private static class ControlledCommand extends OperatorCommand {
+    final CountDownLatch paused = new CountDownLatch(1);
     final CountDownLatch release = new CountDownLatch(1);
     final AtomicInteger contextsCreated = new AtomicInteger();
     final AtomicInteger contextsClosed = new AtomicInteger();
+    private final Pause pause;
+    private final boolean failsAfterPublishing;
+    private final boolean closeFails;
 
-    BlockingCommand() {
+    ControlledCommand(Pause pause, boolean failsAfterPublishing, boolean closeFails) {
       super(NODE_ID, null, config -> null, (config, nodeId, jobContext) -> {});
+      this.pause = pause;
+      this.failsAfterPublishing = failsAfterPublishing;
+      this.closeFails = closeFails;
     }
 
     @Override
     public String commandName() {
-      return "blocking";
+      return "controlled";
+    }
+
+    @Override
+    public void initialize(MetricClientProvider metricClientProvider) {
+      super.initialize(metricClientProvider);
+      if (pause == Pause.AFTER_PUBLISHING_CONTEXT) {
+        pauseUntilReleased();
+      }
+      if (failsAfterPublishing) {
+        throw new IllegalStateException("wiring failed after the context was published");
+      }
     }
 
     @Override
@@ -116,18 +175,30 @@ class TerminateDuringInitializeTest {
         CommandConfig commandConfig,
         String nodeId) {
       contextsCreated.incrementAndGet();
-      creating.countDown();
+      if (pause == Pause.WHILE_CREATING_CONTEXT) {
+        pauseUntilReleased();
+      }
+      return () -> {
+        contextsClosed.incrementAndGet();
+        if (closeFails) {
+          throw new IOException("close failed");
+        }
+      };
+    }
+
+    private void pauseUntilReleased() {
+      paused.countDown();
       try {
         release.await();
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
         throw new IllegalStateException(e);
       }
-      return contextsClosed::incrementAndGet;
     }
 
-    Lifecycle lifecycle(String failure) {
-      return new Lifecycle(contextsCreated.get(), contextsClosed.get(), isInitialized(), failure);
+    Outcome outcome(boolean terminateReturned, String failure) {
+      return new Outcome(
+          terminateReturned, contextsCreated.get(), contextsClosed.get(), isInitialized(), failure);
     }
   }
 }

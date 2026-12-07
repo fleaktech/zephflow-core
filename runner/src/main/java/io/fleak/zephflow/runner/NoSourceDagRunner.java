@@ -25,6 +25,7 @@ import io.fleak.zephflow.api.EndOfInputFlushable;
 import io.fleak.zephflow.api.ExecutionContext;
 import io.fleak.zephflow.api.KeyedStatefulCommand;
 import io.fleak.zephflow.api.OperatorCommand;
+import io.fleak.zephflow.api.PipelineTerminatedException;
 import io.fleak.zephflow.api.ScalarCommand;
 import io.fleak.zephflow.api.ScalarSinkCommand;
 import io.fleak.zephflow.api.WindowFlushable;
@@ -102,6 +103,7 @@ public class NoSourceDagRunner {
   private final AtomicBoolean terminated = new AtomicBoolean(false);
   private final Object commandLifecycleLock = new Object();
   private boolean commandsClosed;
+  private final Set<String> nodesClosedByTerminate = new HashSet<>();
 
   private volatile ScheduledExecutorService flushScheduler;
   private volatile ScheduledFuture<?> flushTask;
@@ -707,24 +709,32 @@ public class NoSourceDagRunner {
     for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
       OperatorCommand command = node.getNodeContent();
       synchronized (commandLifecycleLock) {
-        Preconditions.checkState(!commandsClosed, "Runner is terminated");
-      }
-      try {
-        command.initialize(metricClientProvider);
-      } catch (NodeExecutionException e) {
-        throw e;
-      } catch (Exception e) {
-        throw new NodeExecutionException(node.getId(), command.commandName(), e.getMessage(), e);
-      }
-      // terminate() may have closed the commands while this one was initializing; close what
-      // the initialization created, since closeAllCommands found nothing to close.
-      synchronized (commandLifecycleLock) {
         if (commandsClosed) {
-          terminateCommand(command);
-          throw new IllegalStateException(
-              "Runner terminated while initializing node " + node.getId());
+          throw new PipelineTerminatedException("Pipeline is terminated");
         }
       }
+      RuntimeException failure = null;
+      try {
+        command.initialize(metricClientProvider);
+      } catch (RuntimeException e) {
+        failure = e;
+      }
+      // terminate() may have closed the commands while this one was initializing; close what
+      // the initialization published unless closeAllCommands already closed it.
+      synchronized (commandLifecycleLock) {
+        if (commandsClosed) {
+          if (!nodesClosedByTerminate.contains(node.getId())) terminateCommand(command);
+          PipelineTerminatedException terminated =
+              new PipelineTerminatedException(
+                  "Pipeline terminated while initializing node " + node.getId());
+          if (failure != null) terminated.addSuppressed(failure);
+          throw terminated;
+        }
+      }
+      if (failure instanceof NodeExecutionException nodeFailure) throw nodeFailure;
+      if (failure != null)
+        throw new NodeExecutionException(
+            node.getId(), command.commandName(), failure.getMessage(), failure);
     }
   }
 
@@ -1027,7 +1037,10 @@ public class NoSourceDagRunner {
   private void closeAllCommands() {
     synchronized (commandLifecycleLock) {
       commandsClosed = true;
-      compiledDagWithoutSource.getNodes().forEach(node -> terminateCommand(node.getNodeContent()));
+      for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
+        if (node.getNodeContent().isInitialized()) nodesClosedByTerminate.add(node.getId());
+        terminateCommand(node.getNodeContent());
+      }
     }
   }
 
