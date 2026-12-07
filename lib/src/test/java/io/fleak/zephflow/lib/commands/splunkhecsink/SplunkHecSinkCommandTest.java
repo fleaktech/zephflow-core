@@ -14,6 +14,7 @@
 package io.fleak.zephflow.lib.commands.splunkhecsink;
 
 import static io.fleak.zephflow.lib.utils.JsonUtils.OBJECT_MAPPER;
+import static io.fleak.zephflow.lib.utils.MiscUtils.basicCommandMetricTags;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mockConstruction;
@@ -35,6 +36,7 @@ import io.fleak.zephflow.lib.TestUtils;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
 import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
 import io.fleak.zephflow.lib.serdes.encode.EncodeTestSupport;
+import io.fleak.zephflow.lib.utils.TestHostsResolverProvider;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.Serializable;
@@ -404,6 +406,57 @@ class SplunkHecSinkCommandTest {
   }
 
   @Test
+  void hostWithARefusingFirstAddress_deliversToItsNextAddress() throws Exception {
+    try (StubHec hec = new StubHec()) {
+      SplunkHecSinkCommand command =
+          command(
+              hec.url(TestHostsResolverProvider.IPV6_FIRST_HOST),
+              jobContext(true),
+              false,
+              null,
+              new CapturingMetrics());
+      SinkResult result;
+      try {
+        result = write(command);
+      } finally {
+        command.terminate();
+      }
+
+      assertEquals(new SinkResult(2, 2, List.of()), result);
+      assertEquals(LINES_AB, hec.accepted());
+    }
+  }
+
+  @Test
+  void initializeAsksForTheWriteFailureCounterWithTheCommandTags() throws Exception {
+    CapturingMetrics metrics = new CapturingMetrics();
+    JobContext jobContext = jobContext(true);
+    try (StubHec hec = new StubHec()) {
+      SplunkHecSinkCommand command = command(hec, jobContext, false, null, metrics);
+      command.terminate();
+
+      assertEquals(
+          basicCommandMetricTags(jobContext.getMetricTags(), command.commandName(), "splunkNode"),
+          metrics.tags.get("sink_write_failure_count"));
+    }
+  }
+
+  @Test
+  void initializingTwiceAsksForTheWriteFailureCounterOnce() throws Exception {
+    CapturingMetrics metrics = new CapturingMetrics();
+    try (StubHec hec = new StubHec()) {
+      SplunkHecSinkCommand command = command(hec, jobContext(false), true, null, metrics);
+      try {
+        command.initialize(metrics);
+      } finally {
+        command.terminate();
+      }
+
+      assertEquals(1, metrics.requests.get("sink_write_failure_count").get());
+    }
+  }
+
+  @Test
   void storeOn_forbidden_storesBatchAndDeliversItOnceHecAccepts() throws Exception {
     CapturingMetrics metrics = new CapturingMetrics();
     try (StubHec hec = new StubHec()) {
@@ -600,8 +653,17 @@ class SplunkHecSinkCommandTest {
       boolean storeAndForward,
       ExecutionHooks hooks,
       MetricClientProvider metrics) {
+    return command(hec.url(), jobContext, storeAndForward, hooks, metrics);
+  }
+
+  private SplunkHecSinkCommand command(
+      String hecUrl,
+      JobContext jobContext,
+      boolean storeAndForward,
+      ExecutionHooks hooks,
+      MetricClientProvider metrics) {
     Map<String, Object> nodeConfig = new HashMap<>();
-    nodeConfig.put("hecUrl", hec.url());
+    nodeConfig.put("hecUrl", hecUrl);
     nodeConfig.put("credentialId", "hec_token");
     nodeConfig.put("encoding", Map.of("format", Map.of("type", "json", "mode", "object")));
     nodeConfig.put("batchSize", 2);
@@ -680,7 +742,11 @@ class SplunkHecSinkCommandTest {
     }
 
     String url() {
-      return "http://127.0.0.1:" + server.getAddress().getPort() + "/services/collector/event";
+      return url("127.0.0.1");
+    }
+
+    String url(String host) {
+      return "http://" + host + ":" + server.getAddress().getPort() + "/services/collector/event";
     }
 
     List<String> accepted() {
@@ -698,6 +764,8 @@ class SplunkHecSinkCommandTest {
   private static final class CapturingMetrics
       extends MetricClientProvider.NoopMetricClientProvider {
     private final Map<String, AtomicLong> totals = new ConcurrentHashMap<>();
+    private final Map<String, Map<String, String>> tags = new ConcurrentHashMap<>();
+    private final Map<String, AtomicLong> requests = new ConcurrentHashMap<>();
 
     Map<String, Long> totals(List<String> names) {
       Map<String, Long> result = new LinkedHashMap<>();
@@ -709,6 +777,8 @@ class SplunkHecSinkCommandTest {
 
     @Override
     public FleakCounter counter(String name, Map<String, String> tags) {
+      this.tags.put(name, tags);
+      requests.computeIfAbsent(name, k -> new AtomicLong()).incrementAndGet();
       AtomicLong total = totals.computeIfAbsent(name, k -> new AtomicLong());
       return new FleakCounter() {
         @Override

@@ -25,6 +25,7 @@ import com.fasterxml.jackson.databind.util.EnumResolver;
 import com.google.common.primitives.Primitives;
 import io.fleak.zephflow.api.ConfigurationPath;
 import io.fleak.zephflow.api.ConfigurationValidationException;
+import java.net.URI;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -138,9 +139,8 @@ public final class JsonConfigurationDiagnostics {
           "Unsupported value. Accepted values: "
               + enumNames(mapper, instantiation.getType().getRawClass()));
     }
-    if (instantiation.getType() != null
-        && instantiation.getType().getRawClass() == java.net.URI.class) {
-      return ConfigurationValidationException.at(path, failure, "Expected a valid URI string.");
+    if (instantiation.getType() != null && instantiation.getType().getRawClass() == URI.class) {
+      return invalidUri(path);
     }
     return failure;
   }
@@ -152,6 +152,7 @@ public final class JsonConfigurationDiagnostics {
       MismatchedInputException mismatch) {
     Class<?> targetType = mismatch.getTargetType();
     if (targetType == null) return failure;
+    if (targetType == URI.class) return invalidUri(path);
     if (targetType.isEnum()) {
       return ConfigurationValidationException.at(
           path, failure, "Unsupported value. Accepted values: " + enumNames(mapper, targetType));
@@ -161,6 +162,26 @@ public final class JsonConfigurationDiagnostics {
             ? dateRequirement(mapper, mismatch)
             : expectedType(targetType);
     return ConfigurationValidationException.at(path, failure, message);
+  }
+
+  /** Jackson quotes the rejected text, which may carry credentials, so its failure is replaced. */
+  private static ConfigurationValidationException invalidUri(ConfigurationPath path) {
+    return ConfigurationValidationException.at(
+        path,
+        new IllegalArgumentException(displayName(path) + " is not a valid URI"),
+        "Expected a valid URI string.");
+  }
+
+  private static String displayName(ConfigurationPath path) {
+    StringBuilder name = new StringBuilder();
+    for (ConfigurationPath.Segment segment : path.segments()) {
+      switch (segment) {
+        case ConfigurationPath.Field field ->
+            name.append(name.isEmpty() ? "" : ".").append(field.name());
+        case ConfigurationPath.Index index -> name.append('[').append(index.value()).append(']');
+      }
+    }
+    return name.toString();
   }
 
   private static RuntimeException describeRejectedNull(
@@ -261,7 +282,6 @@ public final class JsonConfigurationDiagnostics {
     Class<?> boxedType = Primitives.wrap(type);
     String scalarType = SCALAR_TYPES.get(boxedType);
     if (scalarType != null) return scalarType;
-    if (type == java.net.URI.class) return "Expected a valid URI string.";
     if (Number.class.isAssignableFrom(boxedType)) return "Expected a number";
     if (type.isArray() || Collection.class.isAssignableFrom(type)) return "Expected an array";
     if (Map.class.isAssignableFrom(type) || !type.isPrimitive())

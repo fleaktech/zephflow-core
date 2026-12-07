@@ -304,25 +304,22 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
       List<File> files = prepared.stream().flatMap(group -> group.files().stream()).toList();
       UploadResult upload =
           uploadFilesWithRetry(files, attemptId, () -> accumulator.attempt(records));
+      for (int round = 1;
+          !upload.failedFiles().isEmpty() && keepsRetryingUntilDelivered(upload.lastFailure());
+          round++) {
+        awaitRetry(round, upload.lastFailure());
+        upload =
+            uploadFilesWithRetry(
+                upload.failedFiles(), attemptId, () -> accumulator.attempt(records));
+      }
       if (!upload.failedFiles().isEmpty()) {
-        accumulator.fail(records, "Databricks upload failed: " + upload.lastErrorMessage());
+        accumulator.fail(records, "Databricks upload failed: " + upload.lastFailure().getMessage());
         return false;
       }
       phase = AttemptPhase.VALIDATE;
-      if (boundedHooks != null) boundedHooks.control().checkpoint();
-      sqlExecutor.validateCopyInto(
-          config.getTableName(),
-          buildBatchDirectoryPath(attemptId) + "/*.parquet",
-          config.getCopyOptions(),
-          config.getFormatOptions());
+      validateCopyIntoWithRetry(attemptId);
       phase = AttemptPhase.COPY;
-      if (boundedHooks != null) boundedHooks.control().checkpoint();
-      CopyIntoStats stats =
-          sqlExecutor.executeCopyIntoWithStats(
-              config.getTableName(),
-              buildBatchDirectoryPath(attemptId) + "/*.parquet",
-              config.getCopyOptions(),
-              config.getFormatOptions());
+      CopyIntoStats stats = copyIntoWithRetry(attemptId);
       long bytes = prepared.stream().mapToLong(PreparedFiles::bytes).sum();
       accumulator.commit(records, stats, bytes);
       if (!stats.rowsLoadedKnown()) {
@@ -385,6 +382,73 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
         && writeAndDeliver(records.subList(midpoint, records.size()), batchId, accumulator);
   }
 
+  /** Validation loads nothing, so an operational failure is safe to retry until it succeeds. */
+  private void validateCopyIntoWithRetry(String attemptId) {
+    for (int round = 1; ; round++) {
+      if (boundedHooks != null) boundedHooks.control().checkpoint();
+      try {
+        sqlExecutor.validateCopyInto(
+            config.getTableName(),
+            buildBatchDirectoryPath(attemptId) + "/*.parquet",
+            config.getCopyOptions(),
+            config.getFormatOptions());
+        return;
+      } catch (RuntimeException failure) {
+        countFailedAttempt(failure);
+        if (!keepsRetryingUntilDelivered(failure)) {
+          throw failure;
+        }
+        awaitRetry(round, failure);
+      }
+    }
+  }
+
+  /**
+   * COPY INTO skips files it already loaded, so retrying an outage against the same attempt
+   * directory cannot load twice. A statement whose outcome is unknown may still be running, so it
+   * is awaited rather than submitted again. With {@code force} files are reloaded, and a statement
+   * that ran and failed loaded nothing, so neither is retried.
+   */
+  private CopyIntoStats copyIntoWithRetry(String attemptId) {
+    boolean reloadsLoadedFiles = forcesReload(config.getCopyOptions());
+    String unfinishedStatementId = null;
+    for (int round = 1; ; round++) {
+      if (boundedHooks != null) boundedHooks.control().checkpoint();
+      try {
+        return unfinishedStatementId == null
+            ? sqlExecutor.executeCopyIntoWithStats(
+                config.getTableName(),
+                buildBatchDirectoryPath(attemptId) + "/*.parquet",
+                config.getCopyOptions(),
+                config.getFormatOptions())
+            : sqlExecutor.awaitCopyIntoWithStats(unfinishedStatementId);
+      } catch (RuntimeException failure) {
+        // A statement that ran and failed rejected the records; Databricks itself was reachable.
+        if (!ranAndFailed(failure)) countFailedAttempt(failure);
+        if (reloadsLoadedFiles || ranAndFailed(failure) || !keepsRetryingUntilDelivered(failure)) {
+          throw failure;
+        }
+        if (failure instanceof DatabricksSqlExecutor.StatementExecutionException statement) {
+          unfinishedStatementId = statement.state() == null ? statement.statementId() : null;
+        }
+        awaitRetry(round, failure);
+      }
+    }
+  }
+
+  private static boolean ranAndFailed(RuntimeException failure) {
+    return failure instanceof DatabricksSqlExecutor.StatementExecutionException statement
+        && statement.state() == StatementState.FAILED;
+  }
+
+  private static boolean forcesReload(Map<String, String> copyOptions) {
+    return copyOptions.entrySet().stream()
+        .anyMatch(
+            option ->
+                option.getKey().equalsIgnoreCase("force")
+                    && Boolean.parseBoolean(option.getValue().trim()));
+  }
+
   private enum AttemptPhase {
     UPLOAD,
     VALIDATE,
@@ -428,7 +492,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
       List<File> files, String batchId, Runnable beforeUpload) {
     List<String> uploadedPaths = new ArrayList<>();
     List<File> failedFiles = new ArrayList<>();
-    String lastErrorMessage = null;
+    Exception lastFailure = null;
 
     for (File file : files) {
       boolean uploaded = false;
@@ -452,6 +516,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
 
         } catch (Exception e) {
           lastException = e;
+          countFailedAttempt(e);
           if (boundedHooks != null) break;
           long delay = INITIAL_RETRY_DELAY_MS * (long) Math.pow(2, attempt);
 
@@ -481,11 +546,11 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
               attemptsMade,
               lastException.getMessage());
         failedFiles.add(file);
-        lastErrorMessage = lastException.getMessage();
+        lastFailure = lastException;
       }
     }
 
-    return new UploadResult(uploadedPaths, failedFiles, lastErrorMessage);
+    return new UploadResult(uploadedPaths, failedFiles, lastFailure);
   }
 
   private String buildRemotePath(File file, String batchId) {
@@ -660,5 +725,5 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
   }
 
   private record UploadResult(
-      List<String> uploadedPaths, List<File> failedFiles, String lastErrorMessage) {}
+      List<String> uploadedPaths, List<File> failedFiles, Exception lastFailure) {}
 }

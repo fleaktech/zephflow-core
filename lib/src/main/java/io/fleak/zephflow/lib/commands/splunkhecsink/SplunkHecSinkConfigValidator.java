@@ -56,7 +56,7 @@ public class SplunkHecSinkConfigValidator implements ConfigValidator {
     } catch (URISyntaxException e) {
       throw ConfigurationValidationException.at(
           of("hecUrl"),
-          new IllegalArgumentException("hecUrl is not a valid URI: " + config.getHecUrl(), e),
+          new IllegalArgumentException("hecUrl is not a valid URI"),
           "Invalid URI: " + e.getReason() + " at index " + e.getIndex() + ".");
     }
     String scheme = uri.getScheme();

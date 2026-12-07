@@ -19,13 +19,26 @@ import com.azure.storage.blob.BlobContainerClient;
 import com.azure.storage.blob.BlobServiceClient;
 import io.fleak.zephflow.api.*;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
+import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.azure.AzureClientFactory;
+import io.fleak.zephflow.lib.commands.sink.BlobFileWriter;
+import io.fleak.zephflow.lib.commands.sink.PassThroughMessagePreProcessor;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
+import io.fleak.zephflow.lib.dlq.DlqWriter;
+import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
+import io.fleak.zephflow.lib.serdes.encode.EncodingCompiler;
 import org.apache.commons.lang3.StringUtils;
 
-public class AzureBlobSinkCommand extends SimpleSinkCommand<AzureBlobOutboundMessage> {
+/**
+ * Writes records to an Azure Blob container, one file per batch in the configured format. Batches
+ * are cut by {@code batchSize} or {@code flushIntervalMillis}, whichever comes first.
+ */
+public class AzureBlobSinkCommand extends SimpleSinkCommand<RecordFleakData> {
+
+  // The flusher buffers and cuts batches itself; the command hands every record straight through.
+  private static final int PASS_THROUGH_BATCH_SIZE = 1_000_000_000;
 
   private final AzureClientFactory azureClientFactory;
 
@@ -54,13 +67,13 @@ public class AzureBlobSinkCommand extends SimpleSinkCommand<AzureBlobOutboundMes
         createSinkCounters(metricClientProvider, jobContext, commandName(), nodeId);
 
     AzureBlobSinkDto.Config config = (AzureBlobSinkDto.Config) commandConfig;
-    SimpleSinkCommand.Flusher<AzureBlobOutboundMessage> flusher = createFlusher(config, jobContext);
-    SimpleSinkCommand.SinkMessagePreProcessor<AzureBlobOutboundMessage> messagePreProcessor =
-        new AzureBlobSinkMessageProcessor();
+    BatchAzureBlobFlusher flusher =
+        createFlusher(config, jobContext, counters, metricClientProvider);
+    flusher.initialize();
 
     return new SinkExecutionContext<>(
         flusher,
-        messagePreProcessor,
+        new PassThroughMessagePreProcessor(),
         counters.inputMessageCounter(),
         counters.errorCounter(),
         counters.sinkOutputCounter(),
@@ -68,36 +81,66 @@ public class AzureBlobSinkCommand extends SimpleSinkCommand<AzureBlobOutboundMes
         counters.sinkErrorCounter());
   }
 
-  private SimpleSinkCommand.Flusher<AzureBlobOutboundMessage> createFlusher(
-      AzureBlobSinkDto.Config config, JobContext jobContext) {
-    BlobServiceClient serviceClient;
-
-    if (StringUtils.isNotBlank(config.getConnectionString())) {
-      serviceClient =
-          azureClientFactory.createBlobServiceClientFromConnectionString(
-              config.getConnectionString());
-    } else {
-      UsernamePasswordCredential credential =
-          lookupUsernamePasswordCredential(jobContext, config.getCredentialId());
-      serviceClient =
-          azureClientFactory.createBlobServiceClientFromAccountKey(
-              credential.getUsername(), credential.getPassword());
-    }
-
+  private BatchAzureBlobFlusher createFlusher(
+      AzureBlobSinkDto.Config config,
+      JobContext jobContext,
+      SinkCounters counters,
+      MetricClientProvider metricClientProvider) {
     BlobContainerClient containerClient =
-        serviceClient.getBlobContainerClient(config.getContainerName());
-    String prefix =
-        StringUtils.isNotBlank(config.getBlobNamePrefix())
-            ? config.getBlobNamePrefix()
-            : AzureBlobSinkDto.DEFAULT_BLOB_NAME_PREFIX;
-    return new AzureBlobSinkFlusher(containerClient, prefix);
+        serviceClient(config, jobContext).getBlobContainerClient(config.getContainerName());
+    BlobFileWriter<RecordFleakData> fileWriter =
+        EncodingCompiler.fileWriter(config.getEncoding(), AzureBlobSinkConfigValidator.CAPABILITY);
+
+    DlqWriter dlqWriter = null;
+    if (jobContext.getDlqConfig() != null) {
+      String keyPrefix = (String) jobContext.getOtherProperties().get(JobContext.DATA_KEY_PREFIX);
+      dlqWriter =
+          DlqWriterFactory.createDlqWriter(
+              jobContext.getDlqConfig(),
+              keyPrefix,
+              metricClientProvider,
+              basicCommandMetricTags(jobContext.getMetricTags(), commandName(), nodeId));
+    }
+    return new BatchAzureBlobFlusher(
+        new BatchAzureBlobFlusher.Target(
+            containerClient,
+            blobNamePrefix(config.getBlobNamePrefix()),
+            fileWriter,
+            config.getBatchSize() != null
+                ? config.getBatchSize()
+                : AzureBlobSinkDto.DEFAULT_BATCH_SIZE,
+            config.getFlushIntervalMillis() != null
+                ? config.getFlushIntervalMillis()
+                : AzureBlobSinkDto.DEFAULT_FLUSH_INTERVAL_MILLIS),
+        dlqWriter,
+        jobContext,
+        nodeId,
+        counters.sinkOutputCounter(),
+        counters.outputSizeCounter(),
+        counters.sinkErrorCounter());
+  }
+
+  private BlobServiceClient serviceClient(AzureBlobSinkDto.Config config, JobContext jobContext) {
+    if (StringUtils.isNotBlank(config.getConnectionString())) {
+      return azureClientFactory.createBlobServiceClientFromConnectionString(
+          config.getConnectionString());
+    }
+    UsernamePasswordCredential credential =
+        lookupUsernamePasswordCredential(jobContext, config.getCredentialId());
+    return azureClientFactory.createBlobServiceClientFromAccountKey(
+        credential.getUsername(), credential.getPassword());
+  }
+
+  /** Trims slashes; a missing prefix becomes {@link AzureBlobSinkDto#DEFAULT_BLOB_NAME_PREFIX}. */
+  static String blobNamePrefix(String configured) {
+    if (configured == null) {
+      return AzureBlobSinkDto.DEFAULT_BLOB_NAME_PREFIX;
+    }
+    return StringUtils.strip(configured.trim(), "/");
   }
 
   @Override
   protected int batchSize() {
-    AzureBlobSinkDto.Config config = (AzureBlobSinkDto.Config) commandConfig;
-    return config.getBatchSize() != null
-        ? config.getBatchSize()
-        : AzureBlobSinkDto.DEFAULT_BATCH_SIZE;
+    return PASS_THROUGH_BATCH_SIZE;
   }
 }

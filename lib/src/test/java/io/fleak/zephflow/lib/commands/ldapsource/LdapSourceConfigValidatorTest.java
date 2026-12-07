@@ -13,9 +13,11 @@
  */
 package io.fleak.zephflow.lib.commands.ldapsource;
 
+import static io.fleak.zephflow.lib.TestUtils.causeChainMessages;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.fleak.zephflow.lib.TestUtils;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class LdapSourceConfigValidatorTest {
@@ -210,5 +212,23 @@ class LdapSourceConfigValidatorTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> validator.validateConfig(config, "test-node", TestUtils.JOB_CONTEXT));
+  }
+
+  @Test
+  void testWrongSchemeKeepsTheLdapUrlOutOfTheMessage() {
+    var config =
+        LdapSourceDto.Config.builder()
+            .ldapUrl("http://admin:s3cr3t-sentinel@ldap.example.com:389")
+            .credentialId("ldap-cred")
+            .baseDn("ou=users,dc=example,dc=com")
+            .searchFilter("(objectClass=person)")
+            .build();
+
+    var failure =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> validator.validateConfig(config, "test-node", TestUtils.JOB_CONTEXT));
+    String expectedMessage = "ldapUrl must start with ldap:// or ldaps://";
+    assertEquals(List.of(expectedMessage, expectedMessage), causeChainMessages(failure));
   }
 }

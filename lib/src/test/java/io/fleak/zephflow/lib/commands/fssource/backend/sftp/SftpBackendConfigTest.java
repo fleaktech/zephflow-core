@@ -13,13 +13,17 @@
  */
 package io.fleak.zephflow.lib.commands.fssource.backend.sftp;
 
+import static io.fleak.zephflow.lib.TestUtils.causeChainMessages;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.lib.credentials.RSAPrivateKeyCredential;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class SftpBackendConfigTest {
 
@@ -126,5 +130,22 @@ class SftpBackendConfigTest {
         () ->
             SftpBackendConfig.from(
                 "/no/scheme/here", Map.of("credentialId", "cred1"), contextWithPasswordCred()));
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "ftp://user:s3cr3t-sentinel@example.com/upload | sftp root must be of the form sftp://host[:port]/path",
+        "sftp://user:s3cr3t-sentinel@example.com/up load | sftp root must be of the form sftp://host[:port]/path"
+      })
+  void invalidRootStaysOutOfTheMessage(String root, String expectedMessage) {
+    IllegalArgumentException failure =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                SftpBackendConfig.from(
+                    root, Map.of("credentialId", "cred1"), contextWithPasswordCred()));
+    assertEquals(List.of(expectedMessage), causeChainMessages(failure));
   }
 }

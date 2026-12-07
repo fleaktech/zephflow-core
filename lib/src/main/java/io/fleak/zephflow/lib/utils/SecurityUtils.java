@@ -15,11 +15,45 @@ package io.fleak.zephflow.lib.utils;
 
 import java.net.InetAddress;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.Arrays;
+import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Created by bolei on 9/19/24 */
 public interface SecurityUtils {
+  Pattern USER_INFO = Pattern.compile("(?<=://)[^/?#,()]*@");
+
+  /**
+   * Removes the user info from a URL. A URL whose authority holds none, such as {@code
+   * failover:(tcp://user:password@host:61616)} or {@code failover://(tcp://...)}, loses the user
+   * info of each nested address, unless that holds a ',', '(' or ')'.
+   */
+  static String withoutUserInfo(String url) {
+    String authority;
+    try {
+      authority = new URI(url).getRawAuthority();
+    } catch (URISyntaxException e) {
+      return USER_INFO.matcher(url).replaceAll("");
+    }
+    int userInfoEnd = authority == null ? -1 : authority.lastIndexOf('@');
+    if (userInfoEnd < 0) {
+      return USER_INFO.matcher(url).replaceAll("");
+    }
+    return url.replaceFirst(
+        Pattern.quote(authority), Matcher.quoteReplacement(authority.substring(userInfoEnd + 1)));
+  }
+
   static boolean isUrlAllowed(String url) {
+    return isUrlAllowed(url, address -> false);
+  }
+
+  /**
+   * Like {@link #isUrlAllowed(String)}, but also admits the addresses {@code trustedAddress}
+   * trusts.
+   */
+  static boolean isUrlAllowed(String url, Predicate<InetAddress> trustedAddress) {
     try {
       URI uri = new URI(url);
       String scheme = uri.getScheme();
@@ -31,7 +65,10 @@ public interface SecurityUtils {
       if (host == null) {
         return false;
       }
-      return areAllPublic(InetAddress.getAllByName(host));
+      InetAddress[] addresses = InetAddress.getAllByName(host);
+      return addresses.length > 0
+          && Arrays.stream(addresses)
+              .allMatch(address -> isPublic(address) || trustedAddress.test(address));
     } catch (Exception e) {
       return false;
     }

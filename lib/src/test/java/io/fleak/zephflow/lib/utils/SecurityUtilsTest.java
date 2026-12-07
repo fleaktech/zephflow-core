@@ -75,6 +75,18 @@ class SecurityUtilsTest {
     assertTrue(SecurityUtils.isUrlAllowed(url));
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"http://127.0.0.1:8080/", "http://[::1]/", "https://8.8.8.8/"})
+  void allowsTrustedAndPublicAddresses(String url) {
+    assertTrue(SecurityUtils.isUrlAllowed(url, InetAddress::isLoopbackAddress));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"http://10.1.2.3/", "http://169.254.169.254/", "file:///tmp/logs"})
+  void refusesNonPublicAddressesItDoesNotTrust(String url) {
+    assertFalse(SecurityUtils.isUrlAllowed(url, InetAddress::isLoopbackAddress));
+  }
+
   @Test
   @DisplayName("Test isUrlAllowed with invalid URLs")
   void testIsUrlAllowed_InvalidUrls() {

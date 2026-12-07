@@ -18,15 +18,33 @@ import io.fleak.zephflow.api.CommandType;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
+import java.net.http.HttpClient;
+import java.time.Duration;
+import java.util.function.Supplier;
 
 public class AzureMonitorSinkCommandFactory extends CommandFactory {
+
+  private final Supplier<HttpClient> httpClientSupplier;
+
+  public AzureMonitorSinkCommandFactory() {
+    this(() -> HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build());
+  }
+
+  /**
+   * For tests only: the token and ingestion requests go through the clients {@code
+   * httpClientSupplier} supplies, so a test can answer them with a local stand-in.
+   */
+  public AzureMonitorSinkCommandFactory(Supplier<HttpClient> httpClientSupplier) {
+    this.httpClientSupplier = httpClientSupplier;
+  }
 
   @Override
   public OperatorCommand createCommand(String nodeId, JobContext jobContext) {
     JsonConfigParser<AzureMonitorSinkDto.Config> configParser =
         new JsonConfigParser<>(AzureMonitorSinkDto.Config.class);
     AzureMonitorSinkConfigValidator validator = new AzureMonitorSinkConfigValidator();
-    return new AzureMonitorSinkCommand(nodeId, jobContext, configParser, validator);
+    return new AzureMonitorSinkCommand(
+        nodeId, jobContext, configParser, validator, httpClientSupplier);
   }
 
   @Override

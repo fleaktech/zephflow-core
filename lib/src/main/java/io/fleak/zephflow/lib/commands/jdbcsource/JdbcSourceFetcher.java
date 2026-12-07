@@ -186,12 +186,7 @@ public class JdbcSourceFetcher implements Fetcher<Map<String, Object>> {
       closeConnection();
     }
     if (connection == null) {
-      JdbcDriverLoader.loadDriverForUrl(jdbcUrl);
-      if (username != null) {
-        connection = DriverManager.getConnection(jdbcUrl, username, password);
-      } else {
-        connection = DriverManager.getConnection(jdbcUrl);
-      }
+      connection = JdbcConnections.open(jdbcUrl, username, password);
     }
   }
 

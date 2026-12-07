@@ -54,7 +54,7 @@ class SimpleHttpClientBoundedExecutionTest {
     try (var security = mockStatic(SecurityUtils.class);
         var logs = new Logs()) {
       security
-          .when(() -> SecurityUtils.isUrlAllowed(endpoint))
+          .when(() -> SecurityUtils.isUrlAllowed(eq(endpoint), any()))
           .thenReturn(!reason.equals("denied"));
       var rejected =
           assertThrows(
@@ -100,7 +100,7 @@ class SimpleHttpClientBoundedExecutionTest {
     Runnable admission = mock();
     try (var security = mockStatic(SecurityUtils.class)) {
       security
-          .when(() -> SecurityUtils.isUrlAllowed(URL))
+          .when(() -> SecurityUtils.isUrlAllowed(eq(URL), any()))
           .thenAnswer(
               invocation -> {
                 if (interrupted) Thread.currentThread().interrupt();
@@ -156,7 +156,7 @@ class SimpleHttpClientBoundedExecutionTest {
     try (var security = mockStatic(SecurityUtils.class);
         var logs = new Logs()) {
       security
-          .when(() -> SecurityUtils.isUrlAllowed(URL))
+          .when(() -> SecurityUtils.isUrlAllowed(eq(URL), any()))
           .thenAnswer(
               invocation -> {
                 order.add("prepare");
@@ -316,7 +316,7 @@ class SimpleHttpClientBoundedExecutionTest {
     String endpoint = "http://127.0.0.1:" + server.getAddress().getPort() + "/ingest";
     try (var security = mockStatic(SecurityUtils.class);
         var http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()) {
-      security.when(() -> SecurityUtils.isUrlAllowed(endpoint)).thenReturn(true);
+      security.when(() -> SecurityUtils.isUrlAllowed(eq(endpoint), any())).thenReturn(true);
       var client = new SimpleHttpClient(3, 0, http, new LimitedSizeBodyHandler(1024));
       assertThrows(
           RuntimeException.class,

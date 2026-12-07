@@ -48,11 +48,17 @@ import org.apache.commons.lang3.StringUtils;
 @Slf4j
 public class AzureEventHubClientFactory implements Serializable {
 
+  private static final String INVALID_EVENT_HUB_CONNECTION_STRING =
+      "connectionString is not a valid Event Hubs connection string";
+
   /** Builds a producer client (sink) for the given Event Hub connection. */
   public EventHubProducerClient createProducerClient(AzureEventHubConnectionConfig connection) {
     EventHubClientBuilder builder = new EventHubClientBuilder();
     if (connection.usesConnectionString()) {
-      builder.connectionString(connection.connectionString(), connection.eventHubName());
+      requireMatchingEntityPath(connection);
+      parsingConnectionString(
+          () -> builder.connectionString(connection.connectionString(), connection.eventHubName()),
+          INVALID_EVENT_HUB_CONNECTION_STRING);
     } else {
       builder.credential(
           connection.fullyQualifiedNamespace(),
@@ -83,7 +89,10 @@ public class AzureEventHubClientFactory implements Serializable {
             .processError(processError)
             .trackLastEnqueuedEventProperties(true);
     if (connection.usesConnectionString()) {
-      builder.connectionString(connection.connectionString(), connection.eventHubName());
+      requireMatchingEntityPath(connection);
+      parsingConnectionString(
+          () -> builder.connectionString(connection.connectionString(), connection.eventHubName()),
+          INVALID_EVENT_HUB_CONNECTION_STRING);
     } else {
       builder.credential(
           connection.fullyQualifiedNamespace(),
@@ -92,6 +101,39 @@ public class AzureEventHubClientFactory implements Serializable {
     }
     return builder.buildEventProcessorClient();
   }
+
+  /**
+   * The SDK rejects a mismatch as a parse failure, which would otherwise be reported as a malformed
+   * connection string, and logs both names. Reads EntityPath as the SDK's parser does: keys trimmed
+   * and case-insensitive, values trimmed, the last one wins, and empty means absent.
+   */
+  private static void requireMatchingEntityPath(AzureEventHubConnectionConfig connection) {
+    String entityPath = null;
+    for (String keyValuePair : connection.connectionString().split(";")) {
+      String[] pair = keyValuePair.split("=", 2);
+      if (pair.length == 2 && pair[0].trim().equalsIgnoreCase("EntityPath")) {
+        entityPath = pair[1].trim();
+      }
+    }
+    if (StringUtils.isEmpty(entityPath) || entityPath.equals(connection.eventHubName())) {
+      return;
+    }
+    throw new IllegalArgumentException("connectionString's EntityPath does not match eventHubName");
+  }
+
+  /** The SDK's parse failures quote the connection string, so they are replaced. */
+  private static void parsingConnectionString(Runnable parse, String failureMessage) {
+    try {
+      parse.run();
+    } catch (RuntimeException e) {
+      throw new IllegalArgumentException(failureMessage);
+    }
+  }
+
+  private static final String INVALID_STORAGE_CONNECTION_STRING =
+      "checkpointStorageConnectionString is not a valid storage connection string";
+  private static final String INVALID_STORAGE_ENDPOINT =
+      "checkpointStorageEndpoint is not a valid URL";
 
   /**
    * Builds the blob-backed {@link CheckpointStore} used by the source to persist partition offsets.
@@ -110,9 +152,19 @@ public class AzureEventHubClientFactory implements Serializable {
       String containerName) {
     BlobContainerClientBuilder builder = new BlobContainerClientBuilder();
     if (StringUtils.isNotBlank(storageConnectionString)) {
-      builder.connectionString(storageConnectionString);
+      // The SDK logs its parse failures, address and key included, before throwing.
+      if (!CheckpointStorageAddress.isValidConnectionString(storageConnectionString)) {
+        throw new IllegalArgumentException(INVALID_STORAGE_CONNECTION_STRING);
+      }
+      parsingConnectionString(
+          () -> builder.connectionString(storageConnectionString),
+          INVALID_STORAGE_CONNECTION_STRING);
     } else {
-      builder.endpoint(storageEndpoint).credential(resolveTokenCredential(eventHubConnection));
+      if (!CheckpointStorageAddress.isValidEndpoint(storageEndpoint)) {
+        throw new IllegalArgumentException(INVALID_STORAGE_ENDPOINT);
+      }
+      parsingConnectionString(() -> builder.endpoint(storageEndpoint), INVALID_STORAGE_ENDPOINT);
+      builder.credential(resolveTokenCredential(eventHubConnection));
     }
     // containerName MUST be set AFTER connectionString()/endpoint(): both re-parse the address and
     // reset the container to the default "$root", so setting it earlier is silently discarded

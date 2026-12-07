@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.splunkhecsink;
 
+import static io.fleak.zephflow.lib.TestUtils.causeChainMessages;
 import static io.fleak.zephflow.lib.serdes.encode.EncodeTestSupport.format;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -227,5 +228,18 @@ class SplunkHecSinkConfigValidatorTest {
             IllegalArgumentException.class,
             () -> validator.validateConfig(c, "node", TEST_JOB_CONTEXT))
         .getMessage();
+  }
+
+  @Test
+  void validateConfig_malformedHecUrlKeepsTheUrlOutOfTheMessage() {
+    SplunkHecSinkDto.Config c = validConfig();
+    c.setHecUrl("https://user:s3cr3t-sentinel@splunk:8088/services/collector event");
+    IllegalArgumentException failure =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> validator.validateConfig(c, "node", TEST_JOB_CONTEXT));
+    assertEquals(
+        List.of("hecUrl is not a valid URI", "hecUrl is not a valid URI"),
+        causeChainMessages(failure));
   }
 }
