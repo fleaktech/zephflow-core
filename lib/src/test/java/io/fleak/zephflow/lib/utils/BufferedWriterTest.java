@@ -17,7 +17,9 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -32,8 +34,9 @@ class BufferedWriterTest {
   void aWriteThatPassedTheOpenCheckBeforeCloseFailsInsteadOfBufferingIntoAClosedWriter()
       throws Exception {
     List<List<String>> flushed = new ArrayList<>();
+    // Sync mode runs no scheduler, so close() never waits on a tick blocked on the held lock
     BufferedWriter<String> writer =
-        new BufferedWriter<>(100, 60_000, flushed::add, "late-write", false);
+        new BufferedWriter<>(100, 60_000, flushed::add, "late-write", true);
     writer.start();
     Field bufferLockField = BufferedWriter.class.getDeclaredField("bufferLock");
     bufferLockField.setAccessible(true);
@@ -62,6 +65,48 @@ class BufferedWriterTest {
     assertEquals(
         new LateWrite(List.of(), "IllegalStateException", 0),
         new LateWrite(flushed, writeFailure.get(), writer.getBufferSize()));
+  }
+
+  @Test
+  void closeWaitsForAFlushThatAWriteStartedBeforeIt() throws Exception {
+    List<String> events = new CopyOnWriteArrayList<>();
+    CountDownLatch flushing = new CountDownLatch(1);
+    CountDownLatch releaseFlush = new CountDownLatch(1);
+    BufferedWriter<String> writer =
+        new BufferedWriter<>(
+            1,
+            60_000,
+            batch -> {
+              flushing.countDown();
+              releaseFlush.await();
+              events.add("flushed " + batch);
+            },
+            "in-flight-flush",
+            true);
+    writer.start();
+    Thread flushingWriter = Thread.ofPlatform().daemon().start(() -> writer.write("record"));
+    Thread closer = null;
+    try {
+      flushing.await();
+      closer =
+          Thread.ofPlatform()
+              .daemon()
+              .start(
+                  () -> {
+                    writer.close();
+                    events.add("close returned");
+                  });
+      while (!EnumSet.of(Thread.State.TERMINATED, Thread.State.WAITING, Thread.State.TIMED_WAITING)
+          .contains(closer.getState())) {
+        Thread.onSpinWait();
+      }
+    } finally {
+      releaseFlush.countDown();
+      flushingWriter.join(10_000);
+      if (closer != null) closer.join(10_000);
+    }
+
+    assertEquals(List.of("flushed [record]", "close returned"), events);
   }
 
   @Test

@@ -31,6 +31,8 @@ import lombok.extern.slf4j.Slf4j;
  */
 @Slf4j
 public class BufferedWriter<T> implements Closeable {
+  private static final long FLUSHES_IN_FLIGHT_WAIT_NANOS = TimeUnit.SECONDS.toNanos(30);
+
   private final int batchSize;
   private final long flushIntervalMs;
   private final FlushHandler<T> flushHandler;
@@ -43,6 +45,8 @@ public class BufferedWriter<T> implements Closeable {
   private ScheduledFuture<?> flushTask;
   private volatile boolean started = false;
   private volatile boolean closed = false;
+  // Batches taken from the buffer whose flush handler has not returned yet; guarded by bufferLock
+  private int flushesInFlight;
 
   @FunctionalInterface
   public interface FlushHandler<T> {
@@ -141,12 +145,12 @@ public class BufferedWriter<T> implements Closeable {
             syncMode,
             buffer.size(),
             batchSize);
-        toFlush = swapBuffer();
+        toFlush = takeBatchToFlush();
       }
     }
 
-    if (toFlush != null && !toFlush.isEmpty()) {
-      doFlush(toFlush);
+    if (toFlush != null) {
+      flushTakenBatch(toFlush);
     }
   }
 
@@ -167,11 +171,9 @@ public class BufferedWriter<T> implements Closeable {
       if (buffer.isEmpty()) {
         return;
       }
-      toFlush = swapBuffer();
+      toFlush = takeBatchToFlush();
     }
-    if (!toFlush.isEmpty()) {
-      doFlush(toFlush);
-    }
+    flushTakenBatch(toFlush);
   }
 
   public List<T> flushAndGet() {
@@ -192,9 +194,9 @@ public class BufferedWriter<T> implements Closeable {
           return;
         }
         log.info("Scheduled flush triggered: {} items buffered", buffer.size());
-        toFlush = swapBuffer();
+        toFlush = takeBatchToFlush();
       }
-      doFlush(toFlush);
+      flushTakenBatch(toFlush);
     } catch (Exception e) {
       log.error("Error during scheduled flush", e);
     } catch (Error e) {
@@ -212,6 +214,49 @@ public class BufferedWriter<T> implements Closeable {
       flushHandler.flush(batch);
     } catch (Exception e) {
       log.error("Error during flush", e);
+    }
+  }
+
+  /** Takes the buffer for the flush handler; call under bufferLock. */
+  private List<T> takeBatchToFlush() {
+    List<T> batch = swapBuffer();
+    if (!batch.isEmpty()) {
+      flushesInFlight++;
+    }
+    return batch;
+  }
+
+  private void flushTakenBatch(List<T> batch) {
+    if (batch.isEmpty()) {
+      return;
+    }
+    try {
+      doFlush(batch);
+    } finally {
+      synchronized (bufferLock) {
+        flushesInFlight--;
+        bufferLock.notifyAll();
+      }
+    }
+  }
+
+  /** Waits, bounded, for flushes a write started before close, so close returns after them. */
+  private void awaitFlushesInFlight() {
+    long deadline = System.nanoTime() + FLUSHES_IN_FLIGHT_WAIT_NANOS;
+    synchronized (bufferLock) {
+      while (flushesInFlight > 0) {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) {
+          log.warn("Closing with {} flushes still running", flushesInFlight);
+          return;
+        }
+        try {
+          TimeUnit.NANOSECONDS.timedWait(bufferLock, remaining);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return;
+        }
+      }
     }
   }
 
@@ -260,6 +305,7 @@ public class BufferedWriter<T> implements Closeable {
 
     // Final flush
     flush();
+    awaitFlushesInFlight();
   }
 
   /** Stops scheduled work and discards buffered records without invoking the flush handler. */
