@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
@@ -527,5 +528,57 @@ class KafkaSinkFlusherTest {
     assertEquals("Serializer produced no record", result.errorOutputList().get(0).errorMessage());
     verify(mockProducer, never()).send(any(ProducerRecord.class), any(Callback.class));
     emptyFlusher.close();
+  }
+
+  @Test
+  void deferredConfirmationReportsUnencodableRecordsWithoutHoldingTheCommit() throws Exception {
+    when(mockSerializer.encode(any()))
+        .thenThrow(new IllegalArgumentException("invalid event"))
+        .thenReturn(new byte[0])
+        .thenReturn(TEST_DATA);
+    KafkaSinkFlusher deferredFlusher = deferredFlusher();
+
+    SimpleSinkCommand.FlushResult result =
+        deferredFlusher.flush(createPreparedEvents(testEvents.subList(0, 3)), TEST_METRIC_TAGS);
+
+    assertEquals(1, result.successCount());
+    assertEquals(
+        List.of("invalid event", "Serializer produced no record"),
+        result.errorOutputList().stream().map(ErrorOutput::errorMessage).toList());
+    deferredFlusher.awaitDeliveryConfirmation();
+    deferredFlusher.close();
+  }
+
+  @Test
+  void deferredConfirmationHoldsTheCommitWhenSendThrows() throws Exception {
+    doThrow(new IllegalStateException("Cannot perform operation after producer has been closed"))
+        .when(mockProducer)
+        .send(any(ProducerRecord.class), any(Callback.class));
+    KafkaSinkFlusher deferredFlusher = deferredFlusher();
+
+    SimpleSinkCommand.FlushResult result =
+        deferredFlusher.flush(createPreparedEvents(testEvents.subList(0, 2)), TEST_METRIC_TAGS);
+
+    assertEquals(0, result.successCount());
+    assertEquals(2, result.errorOutputList().size());
+    IllegalStateException failure =
+        assertThrows(IllegalStateException.class, deferredFlusher::awaitDeliveryConfirmation);
+    assertInstanceOf(IllegalStateException.class, failure.getCause());
+    deferredFlusher.close();
+  }
+
+  private KafkaSinkFlusher deferredFlusher() {
+    return new KafkaSinkFlusher(
+        mockProducer,
+        topic,
+        mockSerializer,
+        null,
+        mockDeliveredCountCounter,
+        mockDeliveredSizeCounter,
+        mockAsyncErrorCounter,
+        false,
+        true,
+        null,
+        false);
   }
 }
