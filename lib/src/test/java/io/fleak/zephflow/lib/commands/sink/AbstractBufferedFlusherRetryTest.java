@@ -236,28 +236,40 @@ class AbstractBufferedFlusherRetryTest {
   }
 
   @Test
-  void givingUpAfterThreeAttemptsCountsTheTwoThatWereRetried() throws Exception {
+  void givingUpAfterThreeAttemptsCountsAllThreeFailedAttempts() throws Exception {
     FakeFlusher flusher = new FakeFlusher(100);
-    flusher.enableStoreForward(SinkStoreForward.noop(), IO_IS_DESTINATION);
     flusher.failure = new IOException("connection refused");
 
     assertThrows(IOException.class, () -> flusher.flushNow(events(1), Map.of()));
 
     assertEquals(3, flusher.sendAttempts.get());
-    assertEquals(2, writeFailures.total());
+    assertEquals(3, writeFailures.total());
     flusher.close();
   }
 
   @Test
-  void aBoundedRunCountsNoWriteFailure() {
+  void aFailureTheClassifierBlamesOnTheRecordsCountsNoWriteFailure() throws Exception {
+    FakeFlusher flusher = new FakeFlusher(100);
+    flusher.enableStoreForward(SinkStoreForward.noop(), IO_IS_DESTINATION);
+    flusher.failure = new IllegalArgumentException("bad record");
+
+    flusher.flushNow(events(1), Map.of());
+
+    assertEquals(3, flusher.sendAttempts.get());
+    assertEquals(0, writeFailures.total());
+    flusher.close();
+  }
+
+  @Test
+  void aFailedFlushInABoundedRunCountsNoWriteFailure() {
     ExecutionHooks hooks =
         new ExecutionHooks(() -> {}, mock(ExecutionHooks.Effects.class), Runnable::run);
     FakeFlusher flusher = new FakeFlusher(100, JobContext.builder().executionHooks(hooks).build());
-    flusher.enableStoreForward(SinkStoreForward.noop(), IO_IS_DESTINATION);
-    IOException failure = new IOException("connection refused");
+    flusher.failure = new IOException("connection refused");
 
-    assertFalse(flusher.shouldRetry(3, failure));
+    assertThrows(IOException.class, () -> flusher.flushNow(events(1), Map.of()));
 
+    assertEquals(1, flusher.sendAttempts.get());
     assertEquals(0, writeFailures.total());
     flusher.close();
   }
@@ -266,7 +278,6 @@ class AbstractBufferedFlusherRetryTest {
   void aFlusherWithoutAWriteFailureCounterStillRetries() throws Exception {
     FakeFlusher flusher = new FakeFlusher(100);
     flusher.countWriteFailuresOn(null);
-    flusher.enableStoreForward(SinkStoreForward.noop(), IO_IS_DESTINATION);
     flusher.failure = new IOException("connection refused");
 
     assertThrows(IOException.class, () -> flusher.flushNow(events(1), Map.of()));

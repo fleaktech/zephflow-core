@@ -139,11 +139,13 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
       try {
         return doFlush(slice);
       } catch (HecResponseException e) {
+        countFailedAttempt(e);
         if (!e.isRetryable() || !shouldRetry(attempt, e)) {
           throw e;
         }
         awaitRetry(attempt, e);
       } catch (IOException e) {
+        countFailedAttempt(e);
         if (!shouldRetry(attempt, e)) {
           throw e;
         }

@@ -736,6 +736,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
       try {
         return doFlush(batch);
       } catch (Exception e) {
+        countFailedAttempt(e);
         if (!shouldRetry(attempt, e)) {
           throw e;
         }
@@ -776,16 +777,23 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     this.writeFailureCounter = counter;
   }
 
+  protected final void countFailedAttempt(Throwable failure) {
+    FleakCounter writeFailures = writeFailureCounter;
+    if (writeFailures == null
+        || boundedHooks != null
+        || isInterrupt(failure)
+        || !isDestinationFailure(failure)) {
+      return;
+    }
+    writeFailures.increase(1, Map.of());
+  }
+
   /**
    * Logs the failed attempt and sleeps the backoff. Rethrows {@code failure} with the interrupt
    * flag set when the sleep is interrupted.
    */
   protected final <E extends Exception> void awaitRetry(int attempt, E failure) throws E {
     long delayMs = retryDelayMillis(attempt);
-    FleakCounter writeFailures = writeFailureCounter;
-    if (writeFailures != null) {
-      writeFailures.increase(1, Map.of());
-    }
     log.warn(
         "Sink {} send failed (attempt {}), retrying in {} ms: {}",
         nodeId,
