@@ -15,14 +15,54 @@ package io.fleak.zephflow.lib.utils;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 class BufferedWriterTest {
+
+  record LateWrite(List<List<String>> flushed, String writeFailure, int bufferedAfterClose) {}
+
+  @Test
+  void aWriteThatPassedTheOpenCheckBeforeCloseFailsInsteadOfBufferingIntoAClosedWriter()
+      throws Exception {
+    List<List<String>> flushed = new ArrayList<>();
+    BufferedWriter<String> writer =
+        new BufferedWriter<>(100, 60_000, flushed::add, "late-write", false);
+    writer.start();
+    Field bufferLockField = BufferedWriter.class.getDeclaredField("bufferLock");
+    bufferLockField.setAccessible(true);
+    Object bufferLock = bufferLockField.get(writer);
+    AtomicReference<String> writeFailure = new AtomicReference<>();
+    Thread lateWriter;
+    synchronized (bufferLock) {
+      lateWriter =
+          Thread.ofPlatform()
+              .daemon()
+              .start(
+                  () -> {
+                    try {
+                      writer.write(List.of("late"), false);
+                    } catch (RuntimeException e) {
+                      writeFailure.set(e.getClass().getSimpleName());
+                    }
+                  });
+      while (lateWriter.getState() != Thread.State.BLOCKED) {
+        Thread.onSpinWait();
+      }
+      writer.close();
+    }
+    lateWriter.join(10_000);
+
+    assertEquals(
+        new LateWrite(List.of(), "IllegalStateException", 0),
+        new LateWrite(flushed, writeFailure.get(), writer.getBufferSize()));
+  }
 
   @Test
   void abortDiscardsUnsentRecordsAndLaterCloseDoesNotFlushThem() {

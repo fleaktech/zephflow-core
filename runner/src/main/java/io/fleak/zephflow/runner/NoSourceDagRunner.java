@@ -102,7 +102,9 @@ public class NoSourceDagRunner {
   private final ReentrantLock pipelineLock = new ReentrantLock();
   private final AtomicBoolean terminated = new AtomicBoolean(false);
   private final Object commandLifecycleLock = new Object();
-  private boolean commandsClosed;
+  // Written under commandLifecycleLock, before any command is closed; volatile so that a run can
+  // read it without waiting for the closes.
+  private volatile boolean commandsClosed;
   private final Set<String> nodesClosedByTerminate = new HashSet<>();
 
   private volatile ScheduledExecutorService flushScheduler;
@@ -428,7 +430,7 @@ public class NoSourceDagRunner {
     }
     // A stateless run takes no lock, so terminate() may close the commands mid-run and fail the
     // records in flight. Those records were not processed: the source must read them again.
-    if (dagResult.hasFailure() && commandsClosed()) {
+    if (dagResult.hasFailure() && commandsClosed) {
       throw new PipelineTerminatedException(
           "Pipeline terminated while node "
               + dagResult.getFirstFailure().nodeId()
@@ -507,10 +509,9 @@ public class NoSourceDagRunner {
     OperatorCommand command = compiledNode.getNodeContent();
     List<Edge> downstreamEdges = compiledDagWithoutSource.downstreamEdges(currentNodeId);
 
-    // Get the already-initialized execution context
-    ExecutionContext executionContext = command.getExecutionContext();
-
     try {
+      // Inside the try: terminate() may have closed the command since the run initialized it
+      ExecutionContext executionContext = command.getExecutionContext();
       if (command instanceof ScalarCommand scalarCommand) {
         // Process the event through a scalar command
         ScalarCommand.ProcessResult result =
@@ -1049,12 +1050,6 @@ public class NoSourceDagRunner {
         if (node.getNodeContent().isInitialized()) nodesClosedByTerminate.add(node.getId());
         terminateCommand(node.getNodeContent());
       }
-    }
-  }
-
-  private boolean commandsClosed() {
-    synchronized (commandLifecycleLock) {
-      return commandsClosed;
     }
   }
 

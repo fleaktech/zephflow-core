@@ -20,6 +20,7 @@ import io.fleak.zephflow.api.CommandConfig;
 import io.fleak.zephflow.api.ExecutionContext;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
+import io.fleak.zephflow.api.ScalarCommand;
 import io.fleak.zephflow.api.ScalarSinkCommand;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
@@ -39,79 +40,155 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 /**
- * A stateless pipeline runs without the pipeline lock, so terminate() closes a sink while a record
- * is still being written. The record must reach the source as a terminated pipeline, never as a
- * node failure the source would dead-letter, or drop and commit.
+ * A stateless pipeline runs without the pipeline lock, so terminate() closes the commands while a
+ * record is still in flight. The record must reach the source as a terminated pipeline, never as a
+ * node failure the source would dead-letter, or drop and commit. terminate() must not wait for it.
  */
-@Timeout(value = 30, unit = TimeUnit.SECONDS)
+@Timeout(value = 60, unit = TimeUnit.SECONDS)
 class TerminateDuringRunTest {
 
-  private static final String SINK_ID = "sink";
   private static final Duration WAIT = Duration.ofSeconds(10);
 
-  record Outcome(boolean terminateReturnedWhileWriting, String runFailure) {}
+  record Outcome(boolean terminateReturnedWhileHeld, boolean runFinished, String runFailure) {}
 
   @Test
-  void aRecordInFlightWithDlqReachesTheSourceAsPipelineTerminated() throws Exception {
-    assertEquals(new Outcome(true, "PipelineTerminatedException"), terminateWhileWriting(true));
+  void aRecordInFlightAtAClosedSinkWithDlqReachesTheSourceAsPipelineTerminated() throws Exception {
+    HeldSink sink = new HeldSink();
+    assertEquals(
+        new Outcome(true, true, "PipelineTerminatedException"),
+        terminateWhileHeld(
+            sink.held, runnerOf(List.of(node("sink", sink)), List.of("sink"), true)));
   }
 
   @Test
-  void aRecordInFlightWithoutDlqReachesTheSourceAsPipelineTerminated() throws Exception {
-    assertEquals(new Outcome(true, "PipelineTerminatedException"), terminateWhileWriting(false));
+  void aRecordInFlightAtAClosedSinkWithoutDlqReachesTheSourceAsPipelineTerminated()
+      throws Exception {
+    HeldSink sink = new HeldSink();
+    assertEquals(
+        new Outcome(true, true, "PipelineTerminatedException"),
+        terminateWhileHeld(
+            sink.held, runnerOf(List.of(node("sink", sink)), List.of("sink"), false)));
   }
 
-  private static Outcome terminateWhileWriting(boolean useDlq) throws InterruptedException {
-    ClosingSink sink = new ClosingSink();
-    NoSourceDagRunner runner = runnerOf(sink, useDlq);
+  @Test
+  void aRecordReachingASourceBranchClosedMeanwhileReachesTheSourceAsPipelineTerminated()
+      throws Exception {
+    HeldPassThrough passThrough = new HeldPassThrough();
+    HeldSink sink = new HeldSink();
+    sink.held.release.countDown();
+    NoSourceDagRunner runner =
+        runnerOf(
+            List.of(node("pass", passThrough), node("sink", sink)), List.of("pass", "sink"), true);
+    assertEquals(
+        new Outcome(true, true, "PipelineTerminatedException"),
+        terminateWhileHeld(passThrough.held, runner));
+  }
+
+  @Test
+  void aRecordFailedByTerminateDoesNotWaitForTheOtherCommandsToClose() throws Exception {
+    HeldSink sink = new HeldSink();
+    SlowClosingSink slowSink = new SlowClosingSink();
+    NoSourceDagRunner runner =
+        runnerOf(List.of(node("sink", sink), node("slow", slowSink)), List.of("sink"), true);
     AtomicReference<String> runFailure = new AtomicReference<>();
-    Thread writer =
-        Thread.ofPlatform()
-            .daemon()
-            .start(
-                () -> {
-                  try {
-                    runner.run(
-                        List.of((RecordFleakData) FleakData.wrap(Map.of("id", "in-flight"))),
-                        "user",
-                        new NoSourceDagRunner.DagRunConfig(true, false));
-                  } catch (RuntimeException e) {
-                    runFailure.set(e.getClass().getSimpleName());
-                  }
-                });
-    sink.writing.await();
-    Thread terminator = Thread.ofPlatform().daemon().start(runner::terminate);
-    boolean terminateReturned = terminator.join(WAIT);
-    writer.join(WAIT);
-    return new Outcome(terminateReturned, runFailure.get());
+    Thread writer = startRun(runner, runFailure);
+    Thread terminator = null;
+    try {
+      sink.held.entered.await();
+      terminator = Thread.ofPlatform().daemon().start(runner::terminate);
+      slowSink.closing.await();
+      sink.held.release.countDown();
+      boolean runFinished = writer.join(WAIT);
+      assertEquals(
+          new Outcome(false, true, "PipelineTerminatedException"),
+          new Outcome(!terminator.isAlive(), runFinished, runFailure.get()));
+    } finally {
+      sink.held.release.countDown();
+      slowSink.closeRelease.countDown();
+      writer.join(WAIT);
+      if (terminator != null) terminator.join(WAIT);
+    }
   }
 
-  private static NoSourceDagRunner runnerOf(OperatorCommand sink, boolean useDlq) {
-    Dag<OperatorCommand> dag =
-        new Dag<>(
-            List.of(Node.<OperatorCommand>builder().id(SINK_ID).nodeContent(sink).build()),
-            List.of());
+  /**
+   * Holds a record in a command and terminates the runner; only once terminate() has returned is
+   * the record let go on.
+   */
+  private static Outcome terminateWhileHeld(Hold held, NoSourceDagRunner runner)
+      throws InterruptedException {
+    AtomicReference<String> runFailure = new AtomicReference<>();
+    Thread writer = startRun(runner, runFailure);
+    try {
+      held.entered.await();
+      Thread terminator = Thread.ofPlatform().daemon().start(runner::terminate);
+      boolean terminateReturned = terminator.join(WAIT);
+      held.release.countDown();
+      boolean runFinished = writer.join(WAIT);
+      return new Outcome(terminateReturned, runFinished, runFailure.get());
+    } finally {
+      held.release.countDown();
+      writer.join(WAIT);
+    }
+  }
+
+  private static Thread startRun(NoSourceDagRunner runner, AtomicReference<String> runFailure) {
+    return Thread.ofPlatform()
+        .daemon()
+        .start(
+            () -> {
+              try {
+                runner.run(
+                    List.of((RecordFleakData) FleakData.wrap(Map.of("id", "in-flight"))),
+                    "user",
+                    new NoSourceDagRunner.DagRunConfig(true, false));
+              } catch (RuntimeException e) {
+                runFailure.set(e.getClass().getSimpleName());
+              }
+            });
+  }
+
+  private static Node<OperatorCommand> node(String id, OperatorCommand command) {
+    return Node.<OperatorCommand>builder().id(id).nodeContent(command).build();
+  }
+
+  private static NoSourceDagRunner runnerOf(
+      List<Node<OperatorCommand>> nodes, List<String> fedBySource, boolean useDlq) {
     return new NoSourceDagRunner(
-        List.of(Edge.builder().from("source").to(SINK_ID).build()),
-        dag,
+        fedBySource.stream().map(id -> Edge.builder().from("source").to(id).build()).toList(),
+        new Dag<>(nodes, List.of()),
         mock(MetricClientProvider.class),
         mock(DagRunCounters.class),
         useDlq);
   }
 
-  /** Blocks a write until terminate closes the sink, then fails it as a closed client would. */
-  private static class ClosingSink extends ScalarSinkCommand {
-    final CountDownLatch writing = new CountDownLatch(1);
-    final CountDownLatch closed = new CountDownLatch(1);
+  /** Where a command holds a record until the test lets it go on. */
+  private static class Hold {
+    final CountDownLatch entered = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
 
-    ClosingSink() {
+    void await() {
+      entered.countDown();
+      try {
+        release.await();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }
+  }
+
+  /** Holds a write, then fails it if the sink was closed meanwhile, as a closed client would. */
+  private static class HeldSink extends ScalarSinkCommand {
+    final Hold held = new Hold();
+    volatile boolean closed;
+
+    HeldSink() {
       super(
-          SINK_ID, JobContext.builder().build(), new NoopConfigParser(), new NoopConfigValidator());
+          "sink", JobContext.builder().build(), new NoopConfigParser(), new NoopConfigValidator());
     }
 
     @Override
     public String commandName() {
-      return "closingSink";
+      return "heldSink";
     }
 
     @Override
@@ -120,19 +197,67 @@ class TerminateDuringRunTest {
         JobContext jobContext,
         CommandConfig commandConfig,
         String nodeId) {
-      return closed::countDown;
+      return () -> closed = true;
     }
 
     @Override
     public SinkResult writeToSink(
         List<RecordFleakData> events, String callingUser, ExecutionContext context) {
-      writing.countDown();
-      try {
-        closed.await();
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
-      throw new IllegalStateException("sink is closed");
+      held.await();
+      if (closed) throw new IllegalStateException("sink is closed");
+      return new SinkResult(events.size(), events.size(), List.of());
+    }
+  }
+
+  /** A sink whose close blocks until the test lets it go on. */
+  private static class SlowClosingSink extends HeldSink {
+    final CountDownLatch closing = new CountDownLatch(1);
+    final CountDownLatch closeRelease = new CountDownLatch(1);
+
+    @Override
+    protected ExecutionContext createExecutionContext(
+        MetricClientProvider metricClientProvider,
+        JobContext jobContext,
+        CommandConfig commandConfig,
+        String nodeId) {
+      return () -> {
+        closing.countDown();
+        try {
+          closeRelease.await();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      };
+    }
+  }
+
+  private static class HeldPassThrough extends ScalarCommand {
+    final Hold held = new Hold();
+
+    HeldPassThrough() {
+      super(
+          "pass", JobContext.builder().build(), new NoopConfigParser(), new NoopConfigValidator());
+    }
+
+    @Override
+    public String commandName() {
+      return "heldPassThrough";
+    }
+
+    @Override
+    protected ExecutionContext createExecutionContext(
+        MetricClientProvider metricClientProvider,
+        JobContext jobContext,
+        CommandConfig commandConfig,
+        String nodeId) {
+      return () -> {};
+    }
+
+    @Override
+    protected List<RecordFleakData> processOneEvent(
+        RecordFleakData event, String callingUser, ExecutionContext context) {
+      held.await();
+      return List.of(event);
     }
   }
 }

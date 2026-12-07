@@ -124,13 +124,13 @@ public class BufferedWriter<T> implements Closeable {
    * @param autoFlush If true, triggers flush when batch size reached or in sync mode
    */
   public void write(List<T> items, boolean autoFlush) {
-    if (closed) {
-      throw new IllegalStateException("BufferedWriter is closed");
-    }
-
     List<T> toFlush = null;
 
     synchronized (bufferLock) {
+      // Checked under the lock close() sets it with, so no write lands after the final flush
+      if (closed) {
+        throw new IllegalStateException("BufferedWriter is closed");
+      }
       buffer.addAll(items);
       log.debug(
           "Added {} items to buffer. Buffer size: {} / {}", items.size(), buffer.size(), batchSize);
@@ -232,7 +232,9 @@ public class BufferedWriter<T> implements Closeable {
     if (closed) {
       return;
     }
-    closed = true;
+    synchronized (bufferLock) {
+      closed = true;
+    }
 
     if (flushTask != null) {
       log.debug("Cancelling flush task");
@@ -263,7 +265,9 @@ public class BufferedWriter<T> implements Closeable {
   /** Stops scheduled work and discards buffered records without invoking the flush handler. */
   public synchronized void abort() {
     if (closed) return;
-    closed = true;
+    synchronized (bufferLock) {
+      closed = true;
+    }
     if (flushTask != null) {
       flushTask.cancel(true);
       flushTask = null;
