@@ -99,7 +99,7 @@ public class NoSourceDagRunner {
   private final List<Node<OperatorCommand>> endOfInputNodes;
   private final Map<String, String> endOfInputUpstreams;
   private final boolean hasKeyedStatefulNodes;
-  private final ReentrantLock pipelineLock = new ReentrantLock();
+  private final ReentrantLock pipelineLock;
   private final AtomicBoolean terminated = new AtomicBoolean(false);
   private final Object commandLifecycleLock = new Object();
   // Written under commandLifecycleLock, before any command is closed; volatile so that a run can
@@ -127,12 +127,32 @@ public class NoSourceDagRunner {
       DagRunCounters counters,
       boolean useDlq,
       BoundedDefinition boundedDefinition) {
+    this(
+        edgesFromSource,
+        compiledDagWithoutSource,
+        metricClientProvider,
+        counters,
+        useDlq,
+        boundedDefinition,
+        new ReentrantLock());
+  }
+
+  /** Takes the pipeline lock, so a test can observe when it is taken and released. */
+  NoSourceDagRunner(
+      List<Edge> edgesFromSource,
+      Dag<OperatorCommand> compiledDagWithoutSource,
+      MetricClientProvider metricClientProvider,
+      DagRunCounters counters,
+      boolean useDlq,
+      BoundedDefinition boundedDefinition,
+      ReentrantLock pipelineLock) {
     this.edgesFromSource = edgesFromSource;
     this.compiledDagWithoutSource = compiledDagWithoutSource;
     this.metricClientProvider = metricClientProvider;
     this.counters = counters;
     this.useDlq = useDlq;
     this.boundedDefinition = boundedDefinition;
+    this.pipelineLock = pipelineLock;
     this.windowedNodes =
         compiledDagWithoutSource.getNodes().stream()
             .filter(n -> n.getNodeContent() instanceof WindowFlushable)
@@ -997,29 +1017,25 @@ public class NoSourceDagRunner {
     // Stop the timer first (no concurrent flush), then emit all pending output (remaining windows,
     // incomplete sample groups) while sinks are still open, and only then close the commands.
     stopFlushScheduler();
-    if (!endOfInputNodes.isEmpty()) {
-      try {
-        flushAtTermination();
-      } catch (Exception e) {
-        log.error("final end-of-input flush failed", e);
-      }
-    }
-    if (hasKeyedStatefulNodes) {
-      // Closing nulls out execution contexts / keyed state; hold the lock so it can't race a
-      // concurrent run() (same contract as the run() lock, for a future multi-threaded source).
-      pipelineLock.lock();
-      try {
-        closeAllCommands();
-      } finally {
-        pipelineLock.unlock();
-      }
-    } else {
+    // Every end-of-input node is keyed-stateful, so a DAG without keyed state has nothing to flush
+    if (!hasKeyedStatefulNodes) {
       closeAllCommands();
+      return;
+    }
+    // One hold of the lock for both, so no run() can add state after the flush that the close would
+    // then discard; a later run() finds the commands closed and reports the pipeline terminated.
+    pipelineLock.lock();
+    try {
+      if (!endOfInputNodes.isEmpty()) {
+        flushAtTermination();
+      }
+      closeAllCommands();
+    } finally {
+      pipelineLock.unlock();
     }
   }
 
   private void flushAtTermination() {
-    pipelineLock.lock();
     try {
       String callingUser = Objects.requireNonNullElse(flushCallingUser, "");
       DagResult dagResult = new DagResult();
@@ -1038,8 +1054,8 @@ public class NoSourceDagRunner {
             failure.nodeId(),
             failure.errorMessage());
       }
-    } finally {
-      pipelineLock.unlock();
+    } catch (Exception e) {
+      log.error("final end-of-input flush failed", e);
     }
   }
 
