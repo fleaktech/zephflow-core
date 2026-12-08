@@ -257,6 +257,13 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   }
 
   @Override
+  public void boundWritesForTermination() {
+    if (executionContext instanceof SinkExecutionContext<?> sinkContext) {
+      sinkContext.flusher().boundWritesForTermination();
+    }
+  }
+
+  @Override
   public SinkResult writeToSink(
       List<RecordFleakData> events, @NonNull String callingUser, ExecutionContext context) {
     Map<String, String> tags =
@@ -624,6 +631,12 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
         throws Exception {
       return flush(events, metricTags);
     }
+
+    /**
+     * From now on, a write that waits indefinitely for the destination must fail instead; see
+     * {@link ScalarSinkCommand#boundWritesForTermination}.
+     */
+    default void boundWritesForTermination() {}
 
     /** Moves records held in memory into the store so they stay ahead of newer stored input. */
     default void moveBufferedToStore() {}

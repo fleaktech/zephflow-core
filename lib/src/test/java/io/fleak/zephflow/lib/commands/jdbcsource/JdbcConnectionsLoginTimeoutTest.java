@@ -24,10 +24,14 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Stream;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * A server that accepts the connection but never answers the login fails it at the login timeout,
@@ -40,6 +44,36 @@ class JdbcConnectionsLoginTimeoutTest {
   private static final Duration SLACK = Duration.ofSeconds(3);
 
   record Login(String failure, boolean failedAtTheTimeout) {}
+
+  static Stream<Arguments> urlsAndTheLoginTimeoutsToAdd() {
+    Map<String, String> mysql = Map.of("connectTimeout", "2000", "socketTimeout", "2000");
+    return Stream.of(
+        Arguments.of("jdbc:postgresql://host/db", Map.of("loginTimeout", "2")),
+        Arguments.of("jdbc:postgresql://host/logintimeout_archive", Map.of("loginTimeout", "2")),
+        Arguments.of("jdbc:postgresql://host/db?LoginTimeout=5", Map.of("loginTimeout", "2")),
+        Arguments.of("jdbc:postgresql://host/db?ssl=true&loginTimeout=5", Map.of()),
+        Arguments.of("jdbc:mysql://host/db", mysql),
+        Arguments.of("jdbc:mysql+srv://cluster.example.com/db", mysql),
+        Arguments.of("jdbc:mysql:loadbalance://host1,host2/db", mysql),
+        Arguments.of("jdbc:mysql://host/sockettimeout_db?sockettimeout=5000", mysql),
+        Arguments.of("jdbc:mysql://host/db?socketTimeout=5000", Map.of("connectTimeout", "2000")),
+        Arguments.of("jdbc:mariadb:sequential://host1,host2/db", mysql),
+        Arguments.of("jdbc:mariadb://host/db?SocketTimeout=5000&CONNECTTIMEOUT=5000", Map.of()),
+        Arguments.of(
+            "jdbc:oracle:thin:@//host:1521/readtimeout", Map.of("oracle.jdbc.ReadTimeout", "2000")),
+        Arguments.of(
+            "jdbc:oracle:thin:@//host:1521/db?oracle.jdbc.readtimeout=5000",
+            Map.of("oracle.jdbc.ReadTimeout", "2000")),
+        Arguments.of("jdbc:oracle:thin:@//host:1521/db?oracle.jdbc.ReadTimeout=5000", Map.of()),
+        Arguments.of("jdbc:sqlserver://host;databaseName=db", Map.of()));
+  }
+
+  @ParameterizedTest
+  @MethodSource("urlsAndTheLoginTimeoutsToAdd")
+  void addsEachLoginTimeoutTheUrlDoesNotSetAsItsDriverReadsIt(
+      String jdbcUrl, Map<String, String> expectedTimeouts) {
+    assertEquals(expectedTimeouts, JdbcConnections.loginTimeouts(jdbcUrl, LOGIN_TIMEOUT));
+  }
 
   @ParameterizedTest
   @CsvSource(

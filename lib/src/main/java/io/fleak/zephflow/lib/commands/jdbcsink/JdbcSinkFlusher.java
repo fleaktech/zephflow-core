@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.jdbcsink;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.fleak.zephflow.lib.commands.jdbcsource.JdbcConnections;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkDataSizeEstimator;
@@ -21,11 +22,9 @@ import java.io.IOException;
 import java.sql.*;
 import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 
@@ -33,17 +32,15 @@ import lombok.extern.slf4j.Slf4j;
 public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Object>> {
 
   /**
-   * How long a login, or a write with its commit, may take before it fails, unless the connection
-   * has a network timeout of its own, such as a {@code socketTimeout} in the URL. A database that
-   * stops answering or reading would otherwise block the write, and the pipeline with it,
-   * indefinitely: PgJDBC sets no socket or login timeout by default, and no socket timeout bounds a
-   * send the server does not read.
+   * How long a login may take, and, once the pipeline terminates, a write with its commit, unless
+   * the connection has a network timeout of its own, such as a {@code socketTimeout} in the URL.
+   * The terminating thread holds the pipeline lock, and a database that stops answering or reading
+   * would otherwise block it indefinitely: PgJDBC sets no socket or login timeout by default, and
+   * no socket timeout bounds a send the server does not read.
    */
   static final Duration DESTINATION_TIMEOUT = Duration.ofMinutes(2);
 
-  private static final ScheduledExecutorService WRITE_DEADLINES =
-      Executors.newSingleThreadScheduledExecutor(
-          Thread.ofPlatform().daemon().name("jdbc-sink-write-deadline").factory());
+  private static final ScheduledThreadPoolExecutor WRITE_DEADLINES = newWriteDeadlines();
 
   private final String jdbcUrl;
   private final String username;
@@ -56,6 +53,7 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
 
   private Connection connection;
   private Duration writeDeadline;
+  private volatile boolean writesBounded;
 
   public JdbcSinkFlusher(
       String jdbcUrl,
@@ -123,20 +121,33 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
     }
 
     ensureConnection();
-    Connection writing = connection;
-    AtomicBoolean aborted = new AtomicBoolean();
+    if (!writesBounded) {
+      return write(data, bounded);
+    }
+    WriteUnderDeadline write = new WriteUnderDeadline(connection);
     ScheduledFuture<?> deadline =
         WRITE_DEADLINES.schedule(
-            () -> abort(writing, aborted), writeDeadline.toMillis(), TimeUnit.MILLISECONDS);
+            write::abortIfUnfinished, writeDeadline.toMillis(), TimeUnit.MILLISECONDS);
+    SimpleSinkCommand.FlushResult result;
     try {
-      return write(data, bounded);
+      result = write(data, bounded);
     } catch (Exception e) {
-      if (!aborted.get()) throw e;
+      if (!finish(write, deadline)) throw e;
       throw new SQLTimeoutException(
           "JDBC write did not finish within " + writeDeadline + "; the connection was aborted", e);
-    } finally {
-      deadline.cancel(false);
     }
+    finish(write, deadline);
+    return result;
+  }
+
+  /** Ends the write; its connection, if aborted, is dropped, so the next write opens another. */
+  private boolean finish(WriteUnderDeadline write, ScheduledFuture<?> deadline) {
+    deadline.cancel(false);
+    boolean aborted = write.finish();
+    if (aborted) {
+      connection = null;
+    }
+    return aborted;
   }
 
   private SimpleSinkCommand.FlushResult write(List<Map<String, Object>> data, boolean bounded)
@@ -182,6 +193,16 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
   }
 
   @Override
+  public void boundWritesForTermination() {
+    writesBounded = true;
+  }
+
+  @VisibleForTesting
+  static int queuedDeadlines() {
+    return WRITE_DEADLINES.getQueue().size();
+  }
+
+  @Override
   public void close() throws IOException {
     if (connection != null) {
       try {
@@ -222,13 +243,50 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
     }
   }
 
-  /** Closes the connection under a write that is past its deadline, so the write fails. */
-  private static void abort(Connection writing, AtomicBoolean aborted) {
-    aborted.set(true);
-    try {
-      writing.abort(Runnable::run);
-    } catch (SQLException | RuntimeException e) {
-      log.warn("Failed to abort a JDBC write past its deadline", e);
+  private static ScheduledThreadPoolExecutor newWriteDeadlines() {
+    ScheduledThreadPoolExecutor deadlines =
+        new ScheduledThreadPoolExecutor(
+            1, Thread.ofPlatform().daemon().name("jdbc-sink-write-deadline").factory());
+    deadlines.setRemoveOnCancelPolicy(true);
+    return deadlines;
+  }
+
+  /**
+   * A write whose connection is aborted once its deadline passes, unless it has finished. The abort
+   * runs on its own thread: a driver's abort may itself block, as MariaDB's opens a connection to
+   * send KILL, and must not hold up other writes' deadlines.
+   */
+  private static final class WriteUnderDeadline {
+    private final Connection connection;
+    private boolean finished;
+    private boolean aborted;
+
+    WriteUnderDeadline(Connection connection) {
+      this.connection = connection;
+    }
+
+    /** Returns whether the deadline aborted the connection first. */
+    synchronized boolean finish() {
+      finished = true;
+      return aborted;
+    }
+
+    void abortIfUnfinished() {
+      synchronized (this) {
+        if (finished) {
+          return;
+        }
+        aborted = true;
+      }
+      Thread.ofPlatform().daemon().name("jdbc-sink-abort").start(this::abort);
+    }
+
+    private void abort() {
+      try {
+        connection.abort(Runnable::run);
+      } catch (SQLException | RuntimeException e) {
+        log.warn("Failed to abort a JDBC write past its deadline", e);
+      }
     }
   }
 
