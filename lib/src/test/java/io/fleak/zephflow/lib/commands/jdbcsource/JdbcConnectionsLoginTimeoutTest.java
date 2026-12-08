@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.stream.Stream;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -57,6 +58,12 @@ class JdbcConnectionsLoginTimeoutTest {
         Arguments.of("jdbc:mysql:loadbalance://host1,host2/db", mysql),
         Arguments.of("jdbc:mysql://host/sockettimeout_db?sockettimeout=5000", mysql),
         Arguments.of("jdbc:mysql://host/db?socketTimeout=5000", Map.of("connectTimeout", "2000")),
+        Arguments.of("jdbc:mysql://host/db?socket%54imeout=5000", Map.of("connectTimeout", "2000")),
+        Arguments.of("jdbc:mariadb://host/db?socket%54imeout=5000", mysql),
+        Arguments.of("jdbc:postgresql://host/db?login%54imeout=5", Map.of("loginTimeout", "2")),
+        Arguments.of(
+            "jdbc:oracle:thin:@//host:1521/db?oracle.jdbc.Read%54imeout=5000",
+            Map.of("oracle.jdbc.ReadTimeout", "2000")),
         Arguments.of("jdbc:mariadb:sequential://host1,host2/db", mysql),
         Arguments.of("jdbc:mariadb://host/db?SocketTimeout=5000&CONNECTTIMEOUT=5000", Map.of()),
         Arguments.of(
@@ -73,6 +80,16 @@ class JdbcConnectionsLoginTimeoutTest {
   void addsEachLoginTimeoutTheUrlDoesNotSetAsItsDriverReadsIt(
       String jdbcUrl, Map<String, String> expectedTimeouts) {
     assertEquals(expectedTimeouts, JdbcConnections.loginTimeouts(jdbcUrl, LOGIN_TIMEOUT));
+  }
+
+  @Test
+  void aSubSecondTimeoutIsRoundedUpToTheDriversUnit() {
+    assertEquals(
+        List.of(Map.of("loginTimeout", "1"), Map.of("oracle.jdbc.ReadTimeout", "300")),
+        List.of(
+            JdbcConnections.loginTimeouts("jdbc:postgresql://host/db", Duration.ofMillis(300)),
+            JdbcConnections.loginTimeouts(
+                "jdbc:oracle:thin:@//host:1521/db", Duration.ofMillis(300))));
   }
 
   @ParameterizedTest
