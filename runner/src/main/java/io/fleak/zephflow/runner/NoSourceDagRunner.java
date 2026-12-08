@@ -915,45 +915,52 @@ public class NoSourceDagRunner {
         flushBoundedNode(node, runContext);
         continue;
       }
-      OperatorCommand command = node.getNodeContent();
-      if (!command.isInitialized()) {
-        continue;
-      }
-      String nodeId = node.getId();
-      List<RecordFleakData> output;
-      try {
-        output =
-            ((EndOfInputFlushable) command)
-                .flushAtEndOfInput(runContext.callingUser, command.getExecutionContext());
-      } catch (Exception e) {
-        log.error("end-of-input flush failed at node {}", nodeId, e);
-        runContext.dagResult.recordFailure(nodeId, command.commandName(), e.getMessage());
-        Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
-        tags.put(METRIC_TAG_NODE_ID, nodeId);
-        tags.put(METRIC_TAG_COMMAND_NAME, command.commandName());
-        counters.increaseErrorEventCounter(1, tags);
-        recordProcessingErrorSample(command, e.getMessage());
-        continue;
-      }
-      if (CollectionUtils.isEmpty(output)) {
-        continue;
-      }
-      runContext.dagResult.handleNodeResult(
-          runContext.callingUserTag,
-          nodeId,
-          endOfInputUpstreams.get(nodeId),
-          command.commandName(),
-          runContext.runConfig,
-          output,
-          List.of(),
-          counters);
-      routeToDownstream(
-          nodeId,
-          command.commandName(),
-          output,
-          compiledDagWithoutSource.downstreamEdges(nodeId),
-          runContext);
+      flushEndOfInputNode(node, runContext);
     }
+  }
+
+  /** Returns the records the node flushed, already routed downstream. */
+  private List<RecordFleakData> flushEndOfInputNode(
+      Node<OperatorCommand> node, RunContext runContext) {
+    OperatorCommand command = node.getNodeContent();
+    if (!command.isInitialized()) {
+      return List.of();
+    }
+    String nodeId = node.getId();
+    List<RecordFleakData> output;
+    try {
+      output =
+          ((EndOfInputFlushable) command)
+              .flushAtEndOfInput(runContext.callingUser, command.getExecutionContext());
+    } catch (Exception e) {
+      log.error("end-of-input flush failed at node {}", nodeId, e);
+      runContext.dagResult.recordFailure(nodeId, command.commandName(), e.getMessage());
+      Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
+      tags.put(METRIC_TAG_NODE_ID, nodeId);
+      tags.put(METRIC_TAG_COMMAND_NAME, command.commandName());
+      counters.increaseErrorEventCounter(1, tags);
+      recordProcessingErrorSample(command, e.getMessage());
+      return List.of();
+    }
+    if (CollectionUtils.isEmpty(output)) {
+      return List.of();
+    }
+    runContext.dagResult.handleNodeResult(
+        runContext.callingUserTag,
+        nodeId,
+        endOfInputUpstreams.get(nodeId),
+        command.commandName(),
+        runContext.runConfig,
+        output,
+        List.of(),
+        counters);
+    routeToDownstream(
+        nodeId,
+        command.commandName(),
+        output,
+        compiledDagWithoutSource.downstreamEdges(nodeId),
+        runContext);
+    return output;
   }
 
   private String firstUpstream(String nodeId) {
@@ -1075,27 +1082,39 @@ public class NoSourceDagRunner {
     }
   }
 
+  /**
+   * Flushes each end-of-input node on its own, so one node's failure does not lose the others'
+   * output. The source has committed the inputs behind this output, so output that does not reach
+   * its sinks is lost: the traversal counts it as errors, and it is logged here.
+   */
   private void flushAtTermination() {
-    try {
-      String callingUser = Objects.requireNonNullElse(flushCallingUser, "");
-      DagResult dagResult = new DagResult();
-      flushEndOfInputNodes(
+    String callingUser = Objects.requireNonNullElse(flushCallingUser, "");
+    Map<String, String> tags = getCallingUserTagAndEventTags(callingUser, null);
+    for (Node<OperatorCommand> node : endOfInputNodes) {
+      RunContext runContext =
           RunContext.builder()
               .callingUser(callingUser)
-              .callingUserTag(getCallingUserTagAndEventTags(callingUser, null))
-              .dagResult(dagResult)
+              .callingUserTag(tags)
+              .dagResult(new DagResult())
               .metricClientProvider(metricClientProvider)
               .runConfig(FLUSH_RUN_CONFIG)
-              .build());
-      if (dagResult.hasFailure()) {
-        DagResult.NodeFailure failure = dagResult.getFirstFailure();
+              .build();
+      try {
+        List<RecordFleakData> output = flushEndOfInputNode(node, runContext);
+        if (!runContext.dagResult.hasFailure()) {
+          continue;
+        }
+        DagResult.NodeFailure failure = runContext.dagResult.getFirstFailure();
         log.error(
-            "final end-of-input flush lost output at node {}: {}",
+            "Final flush at termination lost output of node {}: delivery failed at node {}"
+                + " (records flushed: {}): {}",
+            node.getId(),
             failure.nodeId(),
+            output.size(),
             failure.errorMessage());
+      } catch (Exception e) {
+        log.error("Final flush at termination lost output of node {}", node.getId(), e);
       }
-    } catch (Exception e) {
-      log.error("final end-of-input flush failed", e);
     }
   }
 

@@ -1,0 +1,195 @@
+/**
+ * Copyright 2025 Fleak Tech Inc.
+ *
+ * <p>Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file
+ * except in compliance with the License. You may obtain a copy of the License at
+ *
+ * <p>http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * <p>Unless required by applicable law or agreed to in writing, software distributed under the
+ * License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+ * express or implied. See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.fleak.zephflow.runner;
+
+import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_ENV;
+import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_SERVICE;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+
+import io.fleak.zephflow.api.CommandConfig;
+import io.fleak.zephflow.api.ErrorOutput;
+import io.fleak.zephflow.api.ExecutionContext;
+import io.fleak.zephflow.api.JobContext;
+import io.fleak.zephflow.api.OperatorCommand;
+import io.fleak.zephflow.api.ScalarCommand;
+import io.fleak.zephflow.api.ScalarSinkCommand;
+import io.fleak.zephflow.api.metric.MetricClientProvider;
+import io.fleak.zephflow.api.structure.FleakData;
+import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.sample.SampleCommandFactory;
+import io.fleak.zephflow.runner.dag.Dag;
+import io.fleak.zephflow.runner.dag.Edge;
+import io.fleak.zephflow.runner.dag.Node;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.layout.PatternLayout;
+import org.junit.jupiter.api.Test;
+
+/**
+ * The output a stateful node emits at termination belongs to inputs the source has committed, so
+ * output that does not reach its sink is lost. It is counted as errors and logged with the node and
+ * the record count, and the other nodes' final output is still delivered.
+ */
+class TerminateFlushLossTest {
+
+  private static final NoSourceDagRunner.DagRunConfig RUN_CONFIG =
+      new NoSourceDagRunner.DagRunConfig(true, false);
+
+  record Outcome(
+      List<Long> errorCounts, List<String> errorLogs, List<RecordFleakData> deliveredElsewhere) {}
+
+  @Test
+  void outputAFinalFlushCannotDeliverIsCountedAndLoggedAndOtherNodesStillFlush() {
+    List<Long> errorCounts = new CopyOnWriteArrayList<>();
+    DagRunCounters counters = mock(DagRunCounters.class);
+    doAnswer(
+            invocation -> {
+              errorCounts.add(invocation.getArgument(0));
+              return null;
+            })
+        .when(counters)
+        .increaseErrorEventCounter(anyLong(), any());
+    CapturingSinkCommand deliveredSink = new CapturingSinkCommand("delivered", null);
+    NoSourceDagRunner runner =
+        new NoSourceDagRunner(
+            List.of(
+                Edge.builder().from("source").to("lostSample").build(),
+                Edge.builder().from("source").to("deliveredSample").build()),
+            new Dag<>(
+                List.of(
+                    node("lostSample", sample("lostSample")),
+                    node("failing", new FailingSinkCommand("failing")),
+                    node("deliveredSample", sample("deliveredSample")),
+                    node("delivered", deliveredSink)),
+                List.of(
+                    Edge.builder().from("lostSample").to("failing").build(),
+                    Edge.builder().from("deliveredSample").to("delivered").build())),
+            new MetricClientProvider.NoopMetricClientProvider(),
+            counters,
+            false);
+    runner.run(List.of(event("a"), event("a"), event("a")), "user", RUN_CONFIG);
+    errorCounts.clear();
+
+    List<String> errorLogs;
+    try (ErrorLogCapture logs = new ErrorLogCapture()) {
+      runner.terminate();
+      errorLogs = logs.messages;
+    }
+
+    assertEquals(
+        new Outcome(
+            List.of(1L),
+            List.of(
+                "Final flush at termination lost output of node lostSample: delivery failed at"
+                    + " node failing (records flushed: 1): database down"),
+            List.of(sampled("a", 3))),
+        new Outcome(errorCounts, errorLogs, deliveredSink.captured));
+  }
+
+  private static RecordFleakData event(String host) {
+    return (RecordFleakData) FleakData.wrap(Map.of("host", host));
+  }
+
+  private static RecordFleakData sampled(String host, int groupSize) {
+    return event(host).copyAndMerge(Map.of("__sampled__", FleakData.wrap(groupSize)));
+  }
+
+  private static OperatorCommand sample(String nodeId) {
+    ScalarCommand sample =
+        (ScalarCommand)
+            new SampleCommandFactory()
+                .createCommand(
+                    nodeId,
+                    JobContext.builder()
+                        .metricTags(Map.of(METRIC_TAG_SERVICE, "test", METRIC_TAG_ENV, "test"))
+                        .build());
+    sample.parseAndValidateArg(Map.of("rules", List.of(Map.of("sampleRate", 10))));
+    return sample;
+  }
+
+  private static Node<OperatorCommand> node(String id, OperatorCommand command) {
+    return Node.<OperatorCommand>builder().id(id).nodeContent(command).build();
+  }
+
+  private static class FailingSinkCommand extends ScalarSinkCommand {
+
+    FailingSinkCommand(String nodeId) {
+      super(nodeId, null, null, null);
+    }
+
+    @Override
+    public String commandName() {
+      return "failingsink";
+    }
+
+    @Override
+    protected ExecutionContext createExecutionContext(
+        MetricClientProvider metricClientProvider,
+        JobContext jobContext,
+        CommandConfig commandConfig,
+        String nodeId) {
+      return () -> {};
+    }
+
+    @Override
+    public SinkResult writeToSink(
+        List<RecordFleakData> events, String callingUser, ExecutionContext context) {
+      return new SinkResult(
+          events.size(),
+          0,
+          events.stream().map(event -> new ErrorOutput(event, "database down")).toList());
+    }
+  }
+
+  private static class ErrorLogCapture implements AutoCloseable {
+    final List<String> messages = new CopyOnWriteArrayList<>();
+    private final Logger logger = (Logger) LogManager.getLogger(NoSourceDagRunner.class);
+    private final AbstractAppender appender =
+        new AbstractAppender(
+            "terminate-flush-loss",
+            null,
+            PatternLayout.createDefaultLayout(),
+            false,
+            Property.EMPTY_ARRAY) {
+          @Override
+          public void append(LogEvent event) {
+            if (event.getLevel() == Level.ERROR) {
+              messages.add(event.getMessage().getFormattedMessage());
+            }
+          }
+        };
+
+    ErrorLogCapture() {
+      appender.start();
+      logger.addAppender(appender);
+    }
+
+    @Override
+    public void close() {
+      logger.removeAppender(appender);
+      appender.stop();
+    }
+  }
+}
