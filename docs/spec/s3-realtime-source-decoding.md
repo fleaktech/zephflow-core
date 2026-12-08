@@ -47,7 +47,11 @@ traces), no zstd or other codecs, no CSV options.
 only to such a converter, so every other source, including those outside this repository, runs
 exactly as before. On this path the fetched messages are sampled to the raw-data sampler as today, then handled
 one at a time: a message's objects are decoded and emitted, and the message is committed (deleted
-from SQS) before the next one starts. `SimpleSourceCommand` decides when a message is done and
+from SQS) before the next one starts; the commit first waits until the message's DLQ entries are
+uploaded, so a crash cannot lose a message that is in neither the output nor the DLQ. A
+notification the fetcher rejects (not an S3 notification, malformed, received more than
+`maxRetries` times) is deleted only after one DLQ upload that covers every rejected message of the
+receive. `SimpleSourceCommand` decides when a message is done and
 acknowledges it to the converter; the converter queues its receipt handle only then, never while
 emitting.
 
@@ -266,12 +270,13 @@ draining the queue.
   16% and 78% of the heap, plus the batch; an avro block at its limit stays under half the heap, a
   protobuf message under a third. Downstream nodes copy records instead of changing them, so a
   document near the limit also needs room for its copy (9).
-- DLQ entries wait in the DLQ writer's buffer until its batch is full or its timer fires; when full,
-  the source's thread uploads the batch, and the timer's thread can upload one batch while the next
-  fills. Each entry holds at most 128 KiB of record value or one notification, plus its error text
+- DLQ entries wait in the DLQ writer's buffer until its batch is full, its timer fires, or the
+  source commits a message that has entries; when full or at a commit, the source's thread uploads
+  the batch, and the timer's thread can upload one batch while the next fills (a full batch or a commit
+  waits for it). Each entry holds at most 128 KiB of record value or one notification, plus its error text
   (one stack trace and the bounded lines above). At the default batch of 100 a batch is at most
-  about 13 MiB; serializing and uploading it makes up to three more copies, and two batches can be
-  in flight, so the writer can hold about 100 MiB, plus a base64 copy of each batch whose upload
+  about 13 MiB; serializing and uploading it makes up to three more copies, and one batch can
+  upload while the next fills, so the writer can hold about 100 MiB, plus a base64 copy of each batch whose upload
   fails (it is logged). This follows the DLQ batch size, not the heap (9).
 - `maxObjectSizeBytes` keeps its meaning (the stored size, checked before downloading) and its
   256 MiB default. It no longer protects memory; it bounds the disk the source needs. It does not

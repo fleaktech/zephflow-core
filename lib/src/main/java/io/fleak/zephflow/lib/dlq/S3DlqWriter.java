@@ -248,6 +248,11 @@ public class S3DlqWriter extends DlqWriter {
   }
 
   @Override
+  public void flush() {
+    bufferedWriter.flush();
+  }
+
+  @Override
   public void close() {
     closeDeadlineNanos = System.nanoTime() + CLOSE_DEADLINE.toNanos();
     closing = true;

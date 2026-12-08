@@ -148,6 +148,18 @@ public class GcsDlqWriterTest {
   }
 
   @Test
+  void flushUploadsBufferedDeadLettersBeforeItReturns() {
+    createAndOpenDlqWriter(100, 600_000);
+    writeDeadLetters(2);
+
+    dlqWriter.flush();
+
+    List<String> objectNames = listGcsObjects();
+    assertEquals(1, objectNames.size());
+    assertTrue(objectNames.get(0).endsWith("_n2.avro"), objectNames.get(0));
+  }
+
+  @Test
   void testDeadLettersFlushedOnFlushInterval() throws InterruptedException {
     int batchSize = 5;
     long flushIntervalMillis = 1000;

@@ -44,6 +44,13 @@ public abstract class DlqWriter implements Closeable {
 
   protected abstract void doWrite(DeadLetter deadLetter);
 
+  /**
+   * Returns once every dead letter written so far has been uploaded, or counted as not written when
+   * its upload failed. A source calls it before it commits past a dead-lettered record, so a crash
+   * cannot lose a record that is neither in the output nor in the DLQ.
+   */
+  public void flush() {}
+
   public void writeNow(List<DeadLetter> deadLetters) throws IOException {
     throw new UnsupportedOperationException(getClass().getSimpleName() + " cannot write now");
   }

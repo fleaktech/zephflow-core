@@ -120,6 +120,18 @@ public class S3DlqWriterTest {
   }
 
   @Test
+  void flushUploadsBufferedDeadLettersBeforeItReturns() {
+    createAndOpenDlqWriter(100, 600_000);
+    writeDeadLetters(2);
+
+    dlqWriter.flush();
+
+    List<String> objectKeys = listS3Objects(dlqWriter.s3Client);
+    assertEquals(1, objectKeys.size());
+    assertTrue(objectKeys.get(0).endsWith("_n2.avro"), objectKeys.get(0));
+  }
+
+  @Test
   void testDeadLettersFlushedOnFlushInterval() throws InterruptedException {
     int batchSize = 5;
     long flushIntervalMillis = 1000;
