@@ -1049,11 +1049,25 @@ public class NoSourceDagRunner {
     pipelineLock.lock();
     try {
       if (!endOfInputNodes.isEmpty()) {
+        boundSinkWritesForTermination();
         flushAtTermination();
       }
       closeAllCommands();
     } finally {
       pipelineLock.unlock();
+    }
+  }
+
+  private void boundSinkWritesForTermination() {
+    for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
+      if (!(node.getNodeContent() instanceof ScalarSinkCommand sink) || !sink.isInitialized()) {
+        continue;
+      }
+      try {
+        sink.boundWritesForTermination();
+      } catch (RuntimeException e) {
+        log.error("failed to bound the writes of sink {} for termination", node.getId(), e);
+      }
     }
   }
 

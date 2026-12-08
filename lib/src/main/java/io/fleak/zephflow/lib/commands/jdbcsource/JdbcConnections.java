@@ -20,8 +20,10 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
@@ -38,31 +40,35 @@ public final class JdbcConnections {
   private static final String POSTGRESQL_PREFIX = "jdbc:postgresql:";
   private static final Set<String> POSTGRESQL_SECRET_PARAMETERS = Set.of("password", "sslpassword");
 
+  private static final List<String> MYSQL_PREFIXES = List.of("jdbc:mysql:", "jdbc:mysql+srv:");
+
   /**
    * Driver properties that bound a login to a server that accepts the connection but never answers
    * it: PgJDBC, MySQL Connector/J, MariaDB Connector/J and Oracle's thin driver wait for the
    * server's answer without a read timeout by default, and Oracle's CONNECT_TIMEOUT does not end
-   * that wait. SQL Server already bounds its login at 15 s.
+   * that wait. SQL Server already bounds its login at 15 s. MariaDB matches URL parameter names in
+   * any case, the others only exactly.
    */
   private static final List<LoginTimeoutProperty> LOGIN_TIMEOUT_PROPERTIES =
       List.of(
-          new LoginTimeoutProperty(POSTGRESQL_PREFIX, "loginTimeout", "logintimeout", true),
-          new LoginTimeoutProperty("jdbc:mysql:", "connectTimeout", "connecttimeout", false),
-          new LoginTimeoutProperty("jdbc:mysql:", "socketTimeout", "sockettimeout", false),
-          new LoginTimeoutProperty("jdbc:mariadb:", "connectTimeout", "connecttimeout", false),
-          new LoginTimeoutProperty("jdbc:mariadb:", "socketTimeout", "sockettimeout", false),
+          new LoginTimeoutProperty(List.of(POSTGRESQL_PREFIX), "loginTimeout", true, true),
+          new LoginTimeoutProperty(MYSQL_PREFIXES, "connectTimeout", true, false),
+          new LoginTimeoutProperty(MYSQL_PREFIXES, "socketTimeout", true, false),
+          new LoginTimeoutProperty(List.of("jdbc:mariadb:"), "connectTimeout", false, false),
+          new LoginTimeoutProperty(List.of("jdbc:mariadb:"), "socketTimeout", false, false),
           new LoginTimeoutProperty(
-              "jdbc:oracle:", "oracle.jdbc.ReadTimeout", "readtimeout", false));
+              List.of("jdbc:oracle:"), "oracle.jdbc.ReadTimeout", true, false));
 
-  /**
-   * A timeout property of the drivers whose URLs start with {@code urlPrefix}; a URL that mentions
-   * {@code urlMarker}, in any case, sets it itself.
-   */
   private record LoginTimeoutProperty(
-      String urlPrefix, String name, String urlMarker, boolean inSeconds) {
+      List<String> urlPrefixes, String name, boolean caseSensitive, boolean inSeconds) {
 
-    boolean appliesTo(String jdbcUrl) {
-      return jdbcUrl.startsWith(urlPrefix) && !jdbcUrl.toLowerCase(Locale.ROOT).contains(urlMarker);
+    boolean appliesTo(String jdbcUrl, List<String> urlParameterNames) {
+      return urlPrefixes.stream().anyMatch(jdbcUrl::startsWith)
+          && urlParameterNames.stream().noneMatch(this::isNamed);
+    }
+
+    private boolean isNamed(String parameterName) {
+      return caseSensitive ? name.equals(parameterName) : name.equalsIgnoreCase(parameterName);
     }
 
     String value(Duration timeout) {
@@ -89,12 +95,31 @@ public final class JdbcConnections {
   public static Connection open(
       String jdbcUrl, String username, String password, Duration loginTimeout) throws SQLException {
     Properties properties = credentials(username, password);
+    properties.putAll(loginTimeouts(jdbcUrl, loginTimeout));
+    return open(jdbcUrl, properties);
+  }
+
+  /** The driver properties that bound the login, leaving out those the URL sets itself. */
+  static Map<String, String> loginTimeouts(String jdbcUrl, Duration loginTimeout) {
+    List<String> urlParameterNames = urlParameterNames(jdbcUrl);
+    Map<String, String> timeouts = new HashMap<>();
     for (LoginTimeoutProperty property : LOGIN_TIMEOUT_PROPERTIES) {
-      if (property.appliesTo(jdbcUrl)) {
-        properties.setProperty(property.name(), property.value(loginTimeout));
+      if (property.appliesTo(jdbcUrl, urlParameterNames)) {
+        timeouts.put(property.name(), property.value(loginTimeout));
       }
     }
-    return open(jdbcUrl, properties);
+    return timeouts;
+  }
+
+  /** The names of the query parameters: after the first '?', split at every '&'. */
+  private static List<String> urlParameterNames(String jdbcUrl) {
+    int queryStart = jdbcUrl.indexOf('?');
+    if (queryStart < 0) {
+      return List.of();
+    }
+    return Arrays.stream(jdbcUrl.substring(queryStart + 1).split("&"))
+        .map(parameter -> parameter.split("=", 2)[0])
+        .toList();
   }
 
   private static Properties credentials(String username, String password) {

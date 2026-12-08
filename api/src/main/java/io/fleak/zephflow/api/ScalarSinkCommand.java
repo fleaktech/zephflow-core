@@ -53,6 +53,13 @@ public abstract class ScalarSinkCommand extends OperatorCommand {
    */
   public void stopRetryingUntilDelivered() {}
 
+  /**
+   * Called when the pipeline terminates, before its final flush. From then on a write must fail
+   * rather than wait indefinitely for a destination that stops answering: the terminating thread
+   * holds the pipeline lock while it writes.
+   */
+  public void boundWritesForTermination() {}
+
   @Data
   @NoArgsConstructor
   @AllArgsConstructor

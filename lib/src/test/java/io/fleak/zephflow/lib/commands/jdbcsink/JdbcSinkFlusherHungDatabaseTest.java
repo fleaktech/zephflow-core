@@ -17,6 +17,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockingDetails;
@@ -36,6 +38,7 @@ import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.DriverManager;
 import java.sql.DriverPropertyInfo;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
@@ -43,6 +46,9 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
@@ -53,17 +59,21 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
- * A write to a database that stops answering, or stops reading, fails at the flusher's deadline
- * instead of blocking its caller, such as a terminate that holds the pipeline lock, indefinitely.
+ * Once the pipeline terminates, a write to a database that stops answering, or stops reading, fails
+ * at the flusher's deadline instead of blocking the terminate, which holds the pipeline lock,
+ * indefinitely. Before that, writes keep waiting as long as the database takes.
  */
 @Testcontainers
 class JdbcSinkFlusherHungDatabaseTest {
 
   private static final Duration TIMEOUT = Duration.ofSeconds(2);
+  private static final Duration SHORT_TIMEOUT = Duration.ofMillis(300);
   private static final Duration LIMIT = Duration.ofSeconds(30);
   private static final Duration SLACK = Duration.ofSeconds(3);
   private static final String DEADLINE_FAILURE =
       "SQLTimeoutException: JDBC write did not finish within PT2S; the connection was aborted";
+  private static final String SHORT_DEADLINE_FAILURE =
+      "SQLTimeoutException: JDBC write did not finish within PT0.3S; the connection was aborted";
 
   @Container
   static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
@@ -73,7 +83,7 @@ class JdbcSinkFlusherHungDatabaseTest {
   @Test
   void aWriteBlockedByALockHeldElsewhereFailsAtTheDeadline() throws Exception {
     try (Connection lockHolder = lockEventsTable()) {
-      JdbcSinkFlusher flusher = flusher(POSTGRES.getJdbcUrl());
+      JdbcSinkFlusher flusher = terminatingFlusher(POSTGRES.getJdbcUrl(), TIMEOUT);
 
       assertEquals(
           new Failure(DEADLINE_FAILURE, true),
@@ -85,10 +95,11 @@ class JdbcSinkFlusherHungDatabaseTest {
   void aWriteToAServerThatStopsReadingFailsAtTheDeadline() throws Exception {
     try (NonReadingPostgresServer server = new NonReadingPostgresServer()) {
       JdbcSinkFlusher flusher =
-          flusher(
+          terminatingFlusher(
               "jdbc:postgresql://127.0.0.1:"
                   + server.port()
-                  + "/db?sslmode=disable&gssEncMode=disable");
+                  + "/db?sslmode=disable&gssEncMode=disable",
+              TIMEOUT);
 
       assertEquals(
           new Failure(DEADLINE_FAILURE, true),
@@ -102,7 +113,8 @@ class JdbcSinkFlusherHungDatabaseTest {
     Duration userTimeout = Duration.ofSeconds(6);
     try (Connection lockHolder = lockEventsTable()) {
       JdbcSinkFlusher flusher =
-          flusher(POSTGRES.getJdbcUrl() + "&socketTimeout=" + userTimeout.toSeconds());
+          terminatingFlusher(
+              POSTGRES.getJdbcUrl() + "&socketTimeout=" + userTimeout.toSeconds(), TIMEOUT);
 
       assertEquals(
           true,
@@ -111,15 +123,148 @@ class JdbcSinkFlusherHungDatabaseTest {
     }
   }
 
+  record Written(String outcome, boolean outlastedTheDeadline) {}
+
+  @Test
+  void aWriteBeforeTerminationThatOutlastsTheDeadlineStillSucceeds() throws Exception {
+    Duration lockHeldFor = TIMEOUT.plusSeconds(2);
+    Connection lockHolder = lockEventsTable();
+    Thread releaser =
+        Thread.ofPlatform()
+            .daemon()
+            .start(
+                () -> {
+                  try (lockHolder) {
+                    Thread.sleep(lockHeldFor);
+                    lockHolder.rollback();
+                  } catch (InterruptedException | SQLException e) {
+                    throw new IllegalStateException(e);
+                  }
+                });
+    JdbcSinkFlusher flusher = flusher(POSTGRES.getJdbcUrl(), TIMEOUT);
+    long started = System.nanoTime();
+
+    String outcome;
+    try (flusher) {
+      outcome = assertTimeoutPreemptively(LIMIT, () -> write(flusher, row("1")));
+    } finally {
+      releaser.join(LIMIT);
+    }
+
+    assertEquals(
+        new Written("written", true),
+        new Written(
+            outcome, Duration.ofNanos(System.nanoTime() - started).compareTo(lockHeldFor) >= 0));
+  }
+
+  @Test
+  void anAbortThatBlocksDoesNotHoldUpAnotherWritesDeadline() throws Exception {
+    CountDownLatch firstAbortStarted = new CountDownLatch(1);
+    CountDownLatch releaseFirstAbort = new CountDownLatch(1);
+    CountDownLatch secondAborted = new CountDownLatch(1);
+    ScriptedDriver firstDriver =
+        new ScriptedDriver(
+            "jdbc:fleak-scripted:blocking-abort",
+            scriptedConnection(
+                () -> {
+                  firstAbortStarted.await();
+                  throw new SQLException("connection aborted");
+                },
+                () -> {
+                  firstAbortStarted.countDown();
+                  awaitUninterruptibly(releaseFirstAbort);
+                }));
+    ScriptedDriver secondDriver =
+        new ScriptedDriver(
+            "jdbc:fleak-scripted:other-pipeline",
+            scriptedConnection(
+                () -> {
+                  secondAborted.await();
+                  throw new SQLException("connection aborted");
+                },
+                secondAborted::countDown));
+    DriverManager.registerDriver(firstDriver);
+    DriverManager.registerDriver(secondDriver);
+    try {
+      String first =
+          assertTimeoutPreemptively(
+              LIMIT, () -> write(terminatingFlusher(firstDriver.url, SHORT_TIMEOUT), row("1")));
+      String second =
+          assertTimeoutPreemptively(
+              Duration.ofSeconds(10),
+              () -> write(terminatingFlusher(secondDriver.url, SHORT_TIMEOUT), row("1")));
+
+      assertEquals(List.of(SHORT_DEADLINE_FAILURE, SHORT_DEADLINE_FAILURE), List.of(first, second));
+    } finally {
+      releaseFirstAbort.countDown();
+      DriverManager.deregisterDriver(firstDriver);
+      DriverManager.deregisterDriver(secondDriver);
+    }
+  }
+
+  record Writes(String first, String second, int connectionsOpened, int abortsOfTheSecond) {}
+
+  @Test
+  void aDeadlineThatFiresAsItsWriteFinishesAbortsNoLaterWrite() throws Exception {
+    AtomicBoolean firstAborted = new AtomicBoolean();
+    CountDownLatch firstAbortStarted = new CountDownLatch(1);
+    CountDownLatch releaseFirstAbort = new CountDownLatch(1);
+    AtomicInteger abortsOfTheSecond = new AtomicInteger();
+    ScriptedDriver driver =
+        new ScriptedDriver(
+            "jdbc:fleak-scripted:late-deadline",
+            scriptedConnection(
+                () -> {
+                  if (firstAborted.get()) throw new SQLException("connection aborted");
+                  firstAbortStarted.await();
+                  return new int[] {1};
+                },
+                () -> {
+                  firstAborted.set(true);
+                  firstAbortStarted.countDown();
+                  awaitUninterruptibly(releaseFirstAbort);
+                }),
+            scriptedConnection(() -> new int[] {1}, abortsOfTheSecond::incrementAndGet));
+    DriverManager.registerDriver(driver);
+    try {
+      JdbcSinkFlusher flusher = terminatingFlusher(driver.url, SHORT_TIMEOUT);
+      String first = assertTimeoutPreemptively(LIMIT, () -> write(flusher, row("1")));
+      String second = assertTimeoutPreemptively(LIMIT, () -> write(flusher, row("2")));
+
+      assertEquals(
+          new Writes("written", "written", 2, 0),
+          new Writes(first, second, driver.opened.get(), abortsOfTheSecond.get()));
+    } finally {
+      releaseFirstAbort.countDown();
+      DriverManager.deregisterDriver(driver);
+    }
+  }
+
+  @Test
+  void aFinishedWriteLeavesNoDeadlineQueued() throws Exception {
+    ScriptedDriver driver =
+        new ScriptedDriver(
+            "jdbc:fleak-scripted:quick", scriptedConnection(() -> new int[] {1}, () -> {}));
+    DriverManager.registerDriver(driver);
+    try {
+      String written = write(terminatingFlusher(driver.url, TIMEOUT), row("1"));
+
+      assertEquals(List.of("written", 0), List.of(written, JdbcSinkFlusher.queuedDeadlines()));
+    } finally {
+      DriverManager.deregisterDriver(driver);
+    }
+  }
+
   record Reconnection(int connectionsOpened, boolean firstConnectionClosed) {}
 
   @Test
   void aConnectionThatCannotBeConfiguredIsClosedAndNotReused() throws Exception {
     Connection broken = brokenConnection();
-    BrokenConnectionsDriver driver = new BrokenConnectionsDriver(broken, brokenConnection());
+    ScriptedDriver driver =
+        new ScriptedDriver("jdbc:fleak-scripted:unconfigurable", broken, brokenConnection());
     DriverManager.registerDriver(driver);
     try {
-      JdbcSinkFlusher flusher = flusher(BrokenConnectionsDriver.URL);
+      JdbcSinkFlusher flusher = flusher(driver.url, TIMEOUT);
       write(flusher, row("1"));
       write(flusher, row("1"));
 
@@ -131,12 +276,41 @@ class JdbcSinkFlusherHungDatabaseTest {
     }
   }
 
+  private static void awaitUninterruptibly(CountDownLatch latch) {
+    boolean interrupted = false;
+    while (true) {
+      try {
+        latch.await();
+        break;
+      } catch (InterruptedException e) {
+        interrupted = true;
+      }
+    }
+    if (interrupted) Thread.currentThread().interrupt();
+  }
+
   private static int calls(Object mock, String method) {
     return (int)
         mockingDetails(mock).getInvocations().stream()
             .map(Invocation::getMethod)
             .filter(invoked -> invoked.getName().equals(method))
             .count();
+  }
+
+  private static Connection scriptedConnection(Callable<int[]> executeBatch, Runnable abort)
+      throws SQLException {
+    Connection connection = mock(Connection.class);
+    PreparedStatement statement = mock(PreparedStatement.class);
+    when(connection.prepareStatement(anyString())).thenReturn(statement);
+    when(statement.executeBatch()).thenAnswer(invocation -> executeBatch.call());
+    doAnswer(
+            invocation -> {
+              abort.run();
+              return null;
+            })
+        .when(connection)
+        .abort(any());
+    return connection;
   }
 
   private static Connection brokenConnection() throws SQLException {
@@ -164,7 +338,7 @@ class JdbcSinkFlusherHungDatabaseTest {
     return Map.of("id", id);
   }
 
-  private static JdbcSinkFlusher flusher(String jdbcUrl) {
+  private static JdbcSinkFlusher flusher(String jdbcUrl, Duration timeout) {
     return new JdbcSinkFlusher(
         jdbcUrl,
         POSTGRES.getUsername(),
@@ -173,7 +347,13 @@ class JdbcSinkFlusherHungDatabaseTest {
         null,
         JdbcSinkDto.WriteMode.INSERT,
         List.of(),
-        TIMEOUT);
+        timeout);
+  }
+
+  private static JdbcSinkFlusher terminatingFlusher(String jdbcUrl, Duration timeout) {
+    JdbcSinkFlusher flusher = flusher(jdbcUrl, timeout);
+    flusher.boundWritesForTermination();
+    return flusher;
   }
 
   private static Failure timedWrite(
@@ -199,13 +379,14 @@ class JdbcSinkFlusherHungDatabaseTest {
     }
   }
 
-  /** Hands out the given connections, one per connect. */
-  private static class BrokenConnectionsDriver implements Driver {
-    static final String URL = "jdbc:fleak-unconfigurable:db";
+  /** Hands out the given connections for its URL, one per connect. */
+  private static class ScriptedDriver implements Driver {
+    final String url;
     final AtomicInteger opened = new AtomicInteger();
     private final List<Connection> connections;
 
-    BrokenConnectionsDriver(Connection... connections) {
+    ScriptedDriver(String url, Connection... connections) {
+      this.url = url;
       this.connections = List.of(connections);
     }
 
@@ -216,7 +397,7 @@ class JdbcSinkFlusherHungDatabaseTest {
 
     @Override
     public boolean acceptsURL(String url) {
-      return URL.equals(url);
+      return this.url.equals(url);
     }
 
     @Override
