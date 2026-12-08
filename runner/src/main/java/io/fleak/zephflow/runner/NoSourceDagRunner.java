@@ -40,13 +40,18 @@ import io.fleak.zephflow.lib.commands.NodeExecutionException;
 import io.fleak.zephflow.runner.dag.Dag;
 import io.fleak.zephflow.runner.dag.Edge;
 import io.fleak.zephflow.runner.dag.Node;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.stream.Collectors;
 import lombok.Builder;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
@@ -85,7 +90,18 @@ import org.slf4j.MDC;
 public class NoSourceDagRunner {
 
   private static final long DEFAULT_FLUSH_TICK_MS = 1000L;
+
+  /** How long sink writes may take once a termination that names no deadline starts. */
+  static final Duration DEFAULT_TERMINATION_TIMEOUT = Duration.ofMinutes(2);
+
   private static final DagRunConfig FLUSH_RUN_CONFIG = new DagRunConfig(false, false);
+  private static final NodeFlush END_OF_INPUT_FLUSH =
+      (command, callingUser) ->
+          ((EndOfInputFlushable) command)
+              .flushAtEndOfInput(callingUser, command.getExecutionContext());
+  private static final NodeFlush WINDOW_TIMER_FLUSH =
+      (command, callingUser) ->
+          ((WindowFlushable) command).flush(callingUser, command.getExecutionContext(), false);
 
   @NonNull private final List<Edge> edgesFromSource;
   private final Dag<OperatorCommand> compiledDagWithoutSource;
@@ -107,6 +123,9 @@ public class NoSourceDagRunner {
   // read it without waiting for the closes.
   private volatile boolean commandsClosed;
   private final Set<String> nodesClosedByTerminate = new HashSet<>();
+  // Set once, when termination starts; a sink initialized from then on is prepared at once.
+  private final AtomicReference<Instant> terminationDeadline = new AtomicReference<>();
+  private final CountDownLatch terminationFinished = new CountDownLatch(1);
 
   private volatile ScheduledExecutorService flushScheduler;
   private volatile ScheduledFuture<?> flushTask;
@@ -449,9 +468,10 @@ public class NoSourceDagRunner {
     if (log.isDebugEnabled() && MapUtils.isNotEmpty(dagResult.getErrorByStep())) {
       log.debug("failed to process events: {}", toJsonString(dagResult.errorByStep));
     }
-    // A stateless run takes no lock, so terminate() may close the commands mid-run and fail the
-    // records in flight. Those records were not processed: the source must read them again.
-    if (dagResult.hasFailure() && commandsClosed) {
+    // Once termination starts, sinks give up on writes they would otherwise retry, and a stateless
+    // run, which takes no lock, may find its commands closed mid-run. Records that failed then
+    // were not processed: the source must read them again rather than commit or dead-letter them.
+    if (dagResult.hasFailure() && terminationDeadline.get() != null) {
       throw new PipelineTerminatedException(
           "Pipeline terminated while node "
               + dagResult.getFirstFailure().nodeId()
@@ -498,7 +518,8 @@ public class NoSourceDagRunner {
         processEvent(e.getTo(), currentNodeId, events, runContext);
       } catch (NodeExecutionException nee) {
         if (runContext.bounded != null) throw nee;
-        runContext.dagResult.recordFailure(nee.getNodeId(), nee.getCommandName(), nee.getMessage());
+        runContext.dagResult.recordFailure(
+            nee.getNodeId(), nee.getCommandName(), nee.getMessage(), events.size());
         Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
         tags.put(METRIC_TAG_NODE_ID, nee.getNodeId());
         tags.put(METRIC_TAG_COMMAND_NAME, nee.getCommandName());
@@ -800,10 +821,22 @@ public class NoSourceDagRunner {
           throw terminated;
         }
       }
+      if (failure != null && terminationDeadline.get() != null) {
+        PipelineTerminatedException terminated =
+            new PipelineTerminatedException(
+                "Pipeline terminated while initializing node " + node.getId());
+        terminated.addSuppressed(failure);
+        throw terminated;
+      }
       if (failure instanceof NodeExecutionException nodeFailure) throw nodeFailure;
       if (failure != null)
         throw new NodeExecutionException(
             node.getId(), command.commandName(), failure.getMessage(), failure);
+      // Read after publishing the command, so termination either sees it or is seen here
+      Instant deadline = terminationDeadline.get();
+      if (deadline != null) {
+        prepareSinkForTermination(node, deadline);
+      }
     }
   }
 
@@ -865,39 +898,7 @@ public class NoSourceDagRunner {
   private void flushDueWindows() {
     pipelineLock.lock();
     try {
-      String callingUser = Objects.requireNonNullElse(flushCallingUser, "");
-      Map<String, String> tags = getCallingUserTagAndEventTags(callingUser, null);
-      for (Node<OperatorCommand> node : windowedNodes) {
-        OperatorCommand command = node.getNodeContent();
-        if (!command.isInitialized()) {
-          continue; // never processed an event, so it holds no window state to flush
-        }
-        List<RecordFleakData> output;
-        try {
-          output =
-              ((WindowFlushable) command).flush(callingUser, command.getExecutionContext(), false);
-        } catch (Exception e) {
-          log.error("window flush failed at node {}", node.getId(), e);
-          continue;
-        }
-        if (CollectionUtils.isEmpty(output)) {
-          continue;
-        }
-        RunContext runContext =
-            RunContext.builder()
-                .callingUser(callingUser)
-                .callingUserTag(tags)
-                .dagResult(new DagResult())
-                .metricClientProvider(metricClientProvider)
-                .runConfig(FLUSH_RUN_CONFIG)
-                .build();
-        routeToDownstream(
-            node.getId(),
-            command.commandName(),
-            output,
-            compiledDagWithoutSource.downstreamEdges(node.getId()),
-            runContext);
-      }
+      flushEachReportingLoss(windowedNodes, WINDOW_TIMER_FLUSH, "Window flush");
     } finally {
       pipelineLock.unlock();
     }
@@ -915,45 +916,50 @@ public class NoSourceDagRunner {
         flushBoundedNode(node, runContext);
         continue;
       }
-      OperatorCommand command = node.getNodeContent();
-      if (!command.isInitialized()) {
-        continue;
-      }
-      String nodeId = node.getId();
-      List<RecordFleakData> output;
-      try {
-        output =
-            ((EndOfInputFlushable) command)
-                .flushAtEndOfInput(runContext.callingUser, command.getExecutionContext());
-      } catch (Exception e) {
-        log.error("end-of-input flush failed at node {}", nodeId, e);
-        runContext.dagResult.recordFailure(nodeId, command.commandName(), e.getMessage());
-        Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
-        tags.put(METRIC_TAG_NODE_ID, nodeId);
-        tags.put(METRIC_TAG_COMMAND_NAME, command.commandName());
-        counters.increaseErrorEventCounter(1, tags);
-        recordProcessingErrorSample(command, e.getMessage());
-        continue;
-      }
-      if (CollectionUtils.isEmpty(output)) {
-        continue;
-      }
-      runContext.dagResult.handleNodeResult(
-          runContext.callingUserTag,
-          nodeId,
-          endOfInputUpstreams.get(nodeId),
-          command.commandName(),
-          runContext.runConfig,
-          output,
-          List.of(),
-          counters);
-      routeToDownstream(
-          nodeId,
-          command.commandName(),
-          output,
-          compiledDagWithoutSource.downstreamEdges(nodeId),
-          runContext);
+      flushNode(node, runContext, END_OF_INPUT_FLUSH);
     }
+  }
+
+  /** Returns the records the node flushed, already routed downstream. */
+  private List<RecordFleakData> flushNode(
+      Node<OperatorCommand> node, RunContext runContext, NodeFlush flush) {
+    OperatorCommand command = node.getNodeContent();
+    if (!command.isInitialized()) {
+      return List.of();
+    }
+    String nodeId = node.getId();
+    List<RecordFleakData> output;
+    try {
+      output = flush.flush(command, runContext.callingUser);
+    } catch (Exception e) {
+      log.error("flush failed at node {}", nodeId, e);
+      runContext.dagResult.recordFailure(nodeId, command.commandName(), e.getMessage(), 1);
+      Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
+      tags.put(METRIC_TAG_NODE_ID, nodeId);
+      tags.put(METRIC_TAG_COMMAND_NAME, command.commandName());
+      counters.increaseErrorEventCounter(1, tags);
+      recordProcessingErrorSample(command, e.getMessage());
+      return List.of();
+    }
+    if (CollectionUtils.isEmpty(output)) {
+      return List.of();
+    }
+    runContext.dagResult.handleNodeResult(
+        runContext.callingUserTag,
+        nodeId,
+        endOfInputUpstreams.get(nodeId),
+        command.commandName(),
+        runContext.runConfig,
+        output,
+        List.of(),
+        counters);
+    routeToDownstream(
+        nodeId,
+        command.commandName(),
+        output,
+        compiledDagWithoutSource.downstreamEdges(nodeId),
+        runContext);
+    return output;
   }
 
   private String firstUpstream(String nodeId) {
@@ -1054,49 +1060,121 @@ public class NoSourceDagRunner {
     if (!terminated.compareAndSet(false, true)) {
       return;
     }
-    // Stop the timer first (no concurrent flush), then emit all pending output (remaining windows,
-    // incomplete sample groups) while sinks are still open, and only then close the commands.
-    stopFlushScheduler();
-    // Every end-of-input node is keyed-stateful, so a DAG without keyed state has nothing to flush
-    if (!hasKeyedStatefulNodes) {
-      closeAllCommands();
+    try {
+      // Before waiting for the running batch or tick, so a write retrying a down destination gives
+      // up
+      prepareForTermination(Instant.now().plus(DEFAULT_TERMINATION_TIMEOUT));
+      // Stop the timer first (no concurrent flush), then emit all pending output (remaining
+      // windows,
+      // incomplete sample groups) while sinks are still open, and only then close the commands.
+      stopFlushScheduler();
+      // Every end-of-input node is keyed-stateful, so a DAG without keyed state has nothing to
+      // flush
+      if (!hasKeyedStatefulNodes) {
+        closeAllCommands();
+        return;
+      }
+      // One hold of the lock for both, so no run() can add state after the flush that the close
+      // would
+      // then discard; a later run() finds the commands closed and reports the pipeline terminated.
+      pipelineLock.lock();
+      try {
+        if (!endOfInputNodes.isEmpty()) {
+          flushAtTermination();
+        }
+        closeAllCommands();
+      } finally {
+        pipelineLock.unlock();
+      }
+    } finally {
+      terminationFinished.countDown();
+    }
+  }
+
+  /** Waits for a {@link #terminate} under way, on any thread, to finish. */
+  public boolean awaitTermination(Duration timeout) throws InterruptedException {
+    return terminationFinished.await(timeout.toMillis(), TimeUnit.MILLISECONDS);
+  }
+
+  /**
+   * Starts termination: from now on sink writes give up on a destination that is down or does not
+   * answer, by {@code deadline} at the latest, and records that fail are read again by the source.
+   * Only the first call counts, so a deadline set when the process is asked to exit is kept by the
+   * {@link #terminate} that follows.
+   */
+  public void prepareForTermination(Instant deadline) {
+    if (!terminationDeadline.compareAndSet(null, deadline)) {
       return;
     }
-    // One hold of the lock for both, so no run() can add state after the flush that the close would
-    // then discard; a later run() finds the commands closed and reports the pipeline terminated.
-    pipelineLock.lock();
+    for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
+      prepareSinkForTermination(node, deadline);
+    }
+  }
+
+  private static void prepareSinkForTermination(Node<OperatorCommand> node, Instant deadline) {
+    if (!(node.getNodeContent() instanceof ScalarSinkCommand sink) || !sink.isInitialized()) {
+      return;
+    }
     try {
-      if (!endOfInputNodes.isEmpty()) {
-        flushAtTermination();
-      }
-      closeAllCommands();
-    } finally {
-      pipelineLock.unlock();
+      sink.prepareForTermination(deadline);
+    } catch (RuntimeException e) {
+      log.error("failed to prepare sink {} for termination", node.getId(), e);
     }
   }
 
   private void flushAtTermination() {
-    try {
-      String callingUser = Objects.requireNonNullElse(flushCallingUser, "");
-      DagResult dagResult = new DagResult();
-      flushEndOfInputNodes(
+    flushEachReportingLoss(endOfInputNodes, END_OF_INPUT_FLUSH, "Final flush at termination");
+  }
+
+  /**
+   * Flushes each node on its own, so one node's failure does not lose the others' output. The
+   * source has committed the inputs behind this output, and it is not a source record the DLQ could
+   * replay, so output that does not reach its sinks is lost: the traversal counts it as errors, and
+   * it is logged here.
+   */
+  private void flushEachReportingLoss(
+      List<Node<OperatorCommand>> nodes, NodeFlush flush, String occasion) {
+    String callingUser = Objects.requireNonNullElse(flushCallingUser, "");
+    Map<String, String> tags = getCallingUserTagAndEventTags(callingUser, null);
+    for (Node<OperatorCommand> node : nodes) {
+      RunContext runContext =
           RunContext.builder()
               .callingUser(callingUser)
-              .callingUserTag(getCallingUserTagAndEventTags(callingUser, null))
-              .dagResult(dagResult)
+              .callingUserTag(tags)
+              .dagResult(new DagResult())
               .metricClientProvider(metricClientProvider)
               .runConfig(FLUSH_RUN_CONFIG)
-              .build());
-      if (dagResult.hasFailure()) {
-        DagResult.NodeFailure failure = dagResult.getFirstFailure();
-        log.error(
-            "final end-of-input flush lost output at node {}: {}",
-            failure.nodeId(),
-            failure.errorMessage());
+              .build();
+      try {
+        List<RecordFleakData> output = flushNode(node, runContext, flush);
+        logLostOutput(occasion, node.getId(), output.size(), runContext.dagResult);
+      } catch (Exception e) {
+        log.error("{} lost output of node {}", occasion, node.getId(), e);
       }
-    } catch (Exception e) {
-      log.error("final end-of-input flush failed", e);
     }
+  }
+
+  private static void logLostOutput(
+      String occasion, String nodeId, int emittedRecords, DagResult dagResult) {
+    if (!dagResult.hasFailure()) {
+      return;
+    }
+    Map<String, Long> failedRecordsByNode = dagResult.getFailedRecordsByNode();
+    log.error(
+        "{} lost output of node {} (records emitted: {}, failed: {}) at nodes {}: {}",
+        occasion,
+        nodeId,
+        emittedRecords,
+        failedRecordsByNode.values().stream().mapToLong(Long::longValue).sum(),
+        failedRecordsByNode.entrySet().stream()
+            .map(entry -> entry.getKey() + " (" + entry.getValue() + ")")
+            .collect(Collectors.joining(", ")),
+        dagResult.getFirstFailure().errorMessage());
+  }
+
+  @FunctionalInterface
+  private interface NodeFlush {
+    List<RecordFleakData> flush(OperatorCommand command, String callingUser) throws Exception;
   }
 
   private void closeAllCommands() {
