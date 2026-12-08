@@ -43,6 +43,7 @@ import io.fleak.zephflow.runner.dag.Node;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -124,6 +125,7 @@ public class NoSourceDagRunner {
   private final Set<String> nodesClosedByTerminate = new HashSet<>();
   // Set once, when termination starts; a sink initialized from then on is prepared at once.
   private final AtomicReference<Instant> terminationDeadline = new AtomicReference<>();
+  private final CountDownLatch terminationFinished = new CountDownLatch(1);
 
   private volatile ScheduledExecutorService flushScheduler;
   private volatile ScheduledFuture<?> flushTask;
@@ -819,6 +821,13 @@ public class NoSourceDagRunner {
           throw terminated;
         }
       }
+      if (failure != null && terminationDeadline.get() != null) {
+        PipelineTerminatedException terminated =
+            new PipelineTerminatedException(
+                "Pipeline terminated while initializing node " + node.getId());
+        terminated.addSuppressed(failure);
+        throw terminated;
+      }
       if (failure instanceof NodeExecutionException nodeFailure) throw nodeFailure;
       if (failure != null)
         throw new NodeExecutionException(
@@ -1051,27 +1060,40 @@ public class NoSourceDagRunner {
     if (!terminated.compareAndSet(false, true)) {
       return;
     }
-    // Before waiting for the running batch or tick, so a write retrying a down destination gives up
-    prepareForTermination(Instant.now().plus(DEFAULT_TERMINATION_TIMEOUT));
-    // Stop the timer first (no concurrent flush), then emit all pending output (remaining windows,
-    // incomplete sample groups) while sinks are still open, and only then close the commands.
-    stopFlushScheduler();
-    // Every end-of-input node is keyed-stateful, so a DAG without keyed state has nothing to flush
-    if (!hasKeyedStatefulNodes) {
-      closeAllCommands();
-      return;
-    }
-    // One hold of the lock for both, so no run() can add state after the flush that the close would
-    // then discard; a later run() finds the commands closed and reports the pipeline terminated.
-    pipelineLock.lock();
     try {
-      if (!endOfInputNodes.isEmpty()) {
-        flushAtTermination();
+      // Before waiting for the running batch or tick, so a write retrying a down destination gives
+      // up
+      prepareForTermination(Instant.now().plus(DEFAULT_TERMINATION_TIMEOUT));
+      // Stop the timer first (no concurrent flush), then emit all pending output (remaining
+      // windows,
+      // incomplete sample groups) while sinks are still open, and only then close the commands.
+      stopFlushScheduler();
+      // Every end-of-input node is keyed-stateful, so a DAG without keyed state has nothing to
+      // flush
+      if (!hasKeyedStatefulNodes) {
+        closeAllCommands();
+        return;
       }
-      closeAllCommands();
+      // One hold of the lock for both, so no run() can add state after the flush that the close
+      // would
+      // then discard; a later run() finds the commands closed and reports the pipeline terminated.
+      pipelineLock.lock();
+      try {
+        if (!endOfInputNodes.isEmpty()) {
+          flushAtTermination();
+        }
+        closeAllCommands();
+      } finally {
+        pipelineLock.unlock();
+      }
     } finally {
-      pipelineLock.unlock();
+      terminationFinished.countDown();
     }
+  }
+
+  /** Waits for a {@link #terminate} under way, on any thread, to finish. */
+  public boolean awaitTermination(Duration timeout) throws InterruptedException {
+    return terminationFinished.await(timeout.toMillis(), TimeUnit.MILLISECONDS);
   }
 
   /**

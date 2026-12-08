@@ -243,6 +243,46 @@ class TerminateFlushLossTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aSinkFailingToInitializeAfterTerminationStartsFailsTheBatchAsTerminated(boolean useDlq)
+      throws Exception {
+    CountDownLatch initializing = new CountDownLatch(1);
+    CountDownLatch releaseInitialization = new CountDownLatch(1);
+    NoSourceDagRunner runner =
+        new NoSourceDagRunner(
+            List.of(
+                Edge.builder().from("source").to("sample").build(),
+                Edge.builder().from("source").to("sink").build()),
+            new Dag<>(
+                List.of(
+                    node("sample", sample("sample")),
+                    node(
+                        "sink",
+                        new FailingInitializationSink(
+                            new InitializationPause(initializing, releaseInitialization)))),
+                List.of()),
+            new MetricClientProvider.NoopMetricClientProvider(),
+            mock(DagRunCounters.class),
+            useDlq);
+    ExecutorService batchThread = Executors.newSingleThreadExecutor();
+    try {
+      Future<?> batch =
+          batchThread.submit(() -> runner.run(List.of(event("a")), "user", RUN_CONFIG));
+      assertTrue(initializing.await(10, TimeUnit.SECONDS), "the sink never initialized");
+      Thread terminator = Thread.ofPlatform().daemon().start(runner::terminate);
+      awaitWaiting(terminator);
+      releaseInitialization.countDown();
+
+      assertEquals(
+          new AbandonedBatch(true, "PipelineTerminatedException"),
+          new AbandonedBatch(terminator.join(Duration.ofSeconds(10)), failureOf(batch)));
+    } finally {
+      releaseInitialization.countDown();
+      batchThread.shutdownNow();
+    }
+  }
+
   @Test
   void aDeadlineSetBeforeTerminateIsKeptAndTerminateAloneUsesTheDefault() {
     Instant sigtermDeadline = Instant.now().plusSeconds(9);
@@ -416,6 +456,30 @@ class TerminateFlushLossTest {
         List<RecordFleakData> events, String callingUser, ExecutionContext context) {
       boundedAtEachWrite.add(bounded);
       return super.writeToSink(events, callingUser, context);
+    }
+  }
+
+  private static class FailingInitializationSink extends CapturingSinkCommand {
+    private final InitializationPause pause;
+
+    FailingInitializationSink(InitializationPause pause) {
+      super("sink", null);
+      this.pause = pause;
+    }
+
+    @Override
+    protected ExecutionContext createExecutionContext(
+        MetricClientProvider metricClientProvider,
+        JobContext jobContext,
+        CommandConfig commandConfig,
+        String nodeId) {
+      pause.initializing().countDown();
+      try {
+        pause.release().await();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      throw new IllegalStateException("cannot reach the destination");
     }
   }
 
