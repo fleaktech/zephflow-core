@@ -47,6 +47,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.stream.Collectors;
 import lombok.Builder;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
@@ -86,6 +87,13 @@ public class NoSourceDagRunner {
 
   private static final long DEFAULT_FLUSH_TICK_MS = 1000L;
   private static final DagRunConfig FLUSH_RUN_CONFIG = new DagRunConfig(false, false);
+  private static final NodeFlush END_OF_INPUT_FLUSH =
+      (command, callingUser) ->
+          ((EndOfInputFlushable) command)
+              .flushAtEndOfInput(callingUser, command.getExecutionContext());
+  private static final NodeFlush WINDOW_TIMER_FLUSH =
+      (command, callingUser) ->
+          ((WindowFlushable) command).flush(callingUser, command.getExecutionContext(), false);
 
   @NonNull private final List<Edge> edgesFromSource;
   private final Dag<OperatorCommand> compiledDagWithoutSource;
@@ -498,7 +506,8 @@ public class NoSourceDagRunner {
         processEvent(e.getTo(), currentNodeId, events, runContext);
       } catch (NodeExecutionException nee) {
         if (runContext.bounded != null) throw nee;
-        runContext.dagResult.recordFailure(nee.getNodeId(), nee.getCommandName(), nee.getMessage());
+        runContext.dagResult.recordFailure(
+            nee.getNodeId(), nee.getCommandName(), nee.getMessage(), events.size());
         Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
         tags.put(METRIC_TAG_NODE_ID, nee.getNodeId());
         tags.put(METRIC_TAG_COMMAND_NAME, nee.getCommandName());
@@ -865,39 +874,7 @@ public class NoSourceDagRunner {
   private void flushDueWindows() {
     pipelineLock.lock();
     try {
-      String callingUser = Objects.requireNonNullElse(flushCallingUser, "");
-      Map<String, String> tags = getCallingUserTagAndEventTags(callingUser, null);
-      for (Node<OperatorCommand> node : windowedNodes) {
-        OperatorCommand command = node.getNodeContent();
-        if (!command.isInitialized()) {
-          continue; // never processed an event, so it holds no window state to flush
-        }
-        List<RecordFleakData> output;
-        try {
-          output =
-              ((WindowFlushable) command).flush(callingUser, command.getExecutionContext(), false);
-        } catch (Exception e) {
-          log.error("window flush failed at node {}", node.getId(), e);
-          continue;
-        }
-        if (CollectionUtils.isEmpty(output)) {
-          continue;
-        }
-        RunContext runContext =
-            RunContext.builder()
-                .callingUser(callingUser)
-                .callingUserTag(tags)
-                .dagResult(new DagResult())
-                .metricClientProvider(metricClientProvider)
-                .runConfig(FLUSH_RUN_CONFIG)
-                .build();
-        routeToDownstream(
-            node.getId(),
-            command.commandName(),
-            output,
-            compiledDagWithoutSource.downstreamEdges(node.getId()),
-            runContext);
-      }
+      flushEachReportingLoss(windowedNodes, WINDOW_TIMER_FLUSH, "Window flush");
     } finally {
       pipelineLock.unlock();
     }
@@ -915,13 +892,13 @@ public class NoSourceDagRunner {
         flushBoundedNode(node, runContext);
         continue;
       }
-      flushEndOfInputNode(node, runContext);
+      flushNode(node, runContext, END_OF_INPUT_FLUSH);
     }
   }
 
   /** Returns the records the node flushed, already routed downstream. */
-  private List<RecordFleakData> flushEndOfInputNode(
-      Node<OperatorCommand> node, RunContext runContext) {
+  private List<RecordFleakData> flushNode(
+      Node<OperatorCommand> node, RunContext runContext, NodeFlush flush) {
     OperatorCommand command = node.getNodeContent();
     if (!command.isInitialized()) {
       return List.of();
@@ -929,12 +906,10 @@ public class NoSourceDagRunner {
     String nodeId = node.getId();
     List<RecordFleakData> output;
     try {
-      output =
-          ((EndOfInputFlushable) command)
-              .flushAtEndOfInput(runContext.callingUser, command.getExecutionContext());
+      output = flush.flush(command, runContext.callingUser);
     } catch (Exception e) {
-      log.error("end-of-input flush failed at node {}", nodeId, e);
-      runContext.dagResult.recordFailure(nodeId, command.commandName(), e.getMessage());
+      log.error("flush failed at node {}", nodeId, e);
+      runContext.dagResult.recordFailure(nodeId, command.commandName(), e.getMessage(), 1);
       Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
       tags.put(METRIC_TAG_NODE_ID, nodeId);
       tags.put(METRIC_TAG_COMMAND_NAME, command.commandName());
@@ -1082,20 +1057,26 @@ public class NoSourceDagRunner {
     }
   }
 
-  /**
-   * Flushes each end-of-input node on its own, so one node's failure does not lose the others'
-   * output. The source has committed the inputs behind this output, so output that does not reach
-   * its sinks is lost: the traversal counts it as errors, and it is logged here.
-   */
   private void flushAtTermination() {
     for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
       if (node.getNodeContent() instanceof ScalarSinkCommand sink) {
         sink.stopRetryingUntilDelivered();
       }
     }
+    flushEachReportingLoss(endOfInputNodes, END_OF_INPUT_FLUSH, "Final flush at termination");
+  }
+
+  /**
+   * Flushes each node on its own, so one node's failure does not lose the others' output. The
+   * source has committed the inputs behind this output, and it is not a source record the DLQ could
+   * replay, so output that does not reach its sinks is lost: the traversal counts it as errors, and
+   * it is logged here.
+   */
+  private void flushEachReportingLoss(
+      List<Node<OperatorCommand>> nodes, NodeFlush flush, String occasion) {
     String callingUser = Objects.requireNonNullElse(flushCallingUser, "");
     Map<String, String> tags = getCallingUserTagAndEventTags(callingUser, null);
-    for (Node<OperatorCommand> node : endOfInputNodes) {
+    for (Node<OperatorCommand> node : nodes) {
       RunContext runContext =
           RunContext.builder()
               .callingUser(callingUser)
@@ -1105,22 +1086,35 @@ public class NoSourceDagRunner {
               .runConfig(FLUSH_RUN_CONFIG)
               .build();
       try {
-        List<RecordFleakData> output = flushEndOfInputNode(node, runContext);
-        if (!runContext.dagResult.hasFailure()) {
-          continue;
-        }
-        DagResult.NodeFailure failure = runContext.dagResult.getFirstFailure();
-        log.error(
-            "Final flush at termination lost output of node {}: delivery failed at node {}"
-                + " (records flushed: {}): {}",
-            node.getId(),
-            failure.nodeId(),
-            output.size(),
-            failure.errorMessage());
+        List<RecordFleakData> output = flushNode(node, runContext, flush);
+        logLostOutput(occasion, node.getId(), output.size(), runContext.dagResult);
       } catch (Exception e) {
-        log.error("Final flush at termination lost output of node {}", node.getId(), e);
+        log.error("{} lost output of node {}", occasion, node.getId(), e);
       }
     }
+  }
+
+  private static void logLostOutput(
+      String occasion, String nodeId, int emittedRecords, DagResult dagResult) {
+    if (!dagResult.hasFailure()) {
+      return;
+    }
+    Map<String, Long> failedRecordsByNode = dagResult.getFailedRecordsByNode();
+    log.error(
+        "{} lost output of node {} (records emitted: {}, failed: {}) at nodes {}: {}",
+        occasion,
+        nodeId,
+        emittedRecords,
+        failedRecordsByNode.values().stream().mapToLong(Long::longValue).sum(),
+        failedRecordsByNode.entrySet().stream()
+            .map(entry -> entry.getKey() + " (" + entry.getValue() + ")")
+            .collect(Collectors.joining(", ")),
+        dagResult.getFirstFailure().errorMessage());
+  }
+
+  @FunctionalInterface
+  private interface NodeFlush {
+    List<RecordFleakData> flush(OperatorCommand command, String callingUser) throws Exception;
   }
 
   private void closeAllCommands() {

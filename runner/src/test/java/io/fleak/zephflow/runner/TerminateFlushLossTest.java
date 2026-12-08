@@ -112,8 +112,8 @@ class TerminateFlushLossTest {
         new Outcome(
             List.of(1L),
             List.of(
-                "Final flush at termination lost output of node lostSample: delivery failed at"
-                    + " node failing (records flushed: 1): database down"),
+                "Final flush at termination lost output of node lostSample (records emitted: 1,"
+                    + " failed: 1) at nodes failing (1): database down"),
             List.of(sampled("a", 3))),
         new Outcome(errorCounts, errorLogs, deliveredSink.captured));
   }
@@ -154,8 +154,8 @@ class TerminateFlushLossTest {
         new DownDestinationOutcome(
             List.of(1L),
             List.of(
-                "Final flush at termination lost output of node sample: delivery failed at node"
-                    + " down (records flushed: 1): Write failed: destination down"),
+                "Final flush at termination lost output of node sample (records emitted: 1, failed:"
+                    + " 1) at nodes down (1): Write failed: destination down"),
             2),
         new DownDestinationOutcome(errorCounts, errorLogs, flusher.sendAttempts.get()));
   }
@@ -185,7 +185,7 @@ class TerminateFlushLossTest {
     return Node.<OperatorCommand>builder().id(id).nodeContent(command).build();
   }
 
-  private static class FailingSinkCommand extends ScalarSinkCommand {
+  static class FailingSinkCommand extends ScalarSinkCommand {
 
     FailingSinkCommand(String nodeId) {
       super(nodeId, null, null, null);
@@ -298,7 +298,7 @@ class TerminateFlushLossTest {
     }
   }
 
-  private static class ErrorLogCapture implements AutoCloseable {
+  static class ErrorLogCapture implements AutoCloseable {
     final List<String> messages = new CopyOnWriteArrayList<>();
     private final Logger logger = (Logger) LogManager.getLogger(NoSourceDagRunner.class);
     private final AbstractAppender appender =
