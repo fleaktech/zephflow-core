@@ -14,11 +14,18 @@
 package io.fleak.zephflow.lib.commands.sink;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -34,8 +41,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
+import net.openhft.chronicle.core.io.SingleThreadedChecked;
+import net.openhft.chronicle.queue.ExcerptAppender;
+import net.openhft.chronicle.queue.ExcerptTailer;
+import net.openhft.chronicle.queue.impl.single.SingleChronicleQueue;
+import net.openhft.chronicle.queue.impl.single.SingleChronicleQueueBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.MockedStatic;
 
 class ChronicleStoreForwardTest {
 
@@ -736,6 +749,64 @@ class ChronicleStoreForwardTest {
     ChronicleStoreForward second =
         new ChronicleStoreForward(config(dir, 1_000_000, 10), IO_IS_CONNECTION, null, null, null);
     second.close();
+  }
+
+  @Test
+  void startAfterCloseLeavesTheBacklogForTheNextInstance(@TempDir Path dir) throws Exception {
+    ChronicleStoreForward first =
+        new ChronicleStoreForward(config(dir, 1_000_000, 10), IO_IS_CONNECTION, null, null, null);
+    first.offer(List.of(record("a")));
+    first.close();
+    List<RecordFleakData> replayedAfterClose = new CopyOnWriteArrayList<>();
+    ChronicleStoreForward closed =
+        new ChronicleStoreForward(config(dir, 1_000_000, 10), IO_IS_CONNECTION, null, null, null);
+    closed.close();
+    closed.start(replayedAfterClose::addAll);
+
+    List<RecordFleakData> delivered = new CopyOnWriteArrayList<>();
+    CountDownLatch deliveredOnce = new CountDownLatch(1);
+    ChronicleStoreForward next =
+        new ChronicleStoreForward(config(dir, 1_000_000, 10), IO_IS_CONNECTION, null, null, null);
+    next.start(
+        records -> {
+          delivered.addAll(records);
+          deliveredOnce.countDown();
+        });
+    deliveredOnce.await(10, TimeUnit.SECONDS);
+    next.close();
+
+    assertEquals(
+        List.of(List.of(), List.of("a")), List.of(values(replayedAfterClose), values(delivered)));
+  }
+
+  @Test
+  void closeReleasesTheDirWhenClosingTheQueueFails(@TempDir Path dir) {
+    RuntimeException queueCloseFailure = new IllegalStateException("queue close failed");
+    ChronicleStoreForward store;
+    try (MockedStatic<SingleChronicleQueueBuilder> builders =
+        mockStatic(SingleChronicleQueueBuilder.class)) {
+      SingleChronicleQueueBuilder builder = mock(SingleChronicleQueueBuilder.class);
+      SingleChronicleQueue queue = mock(SingleChronicleQueue.class);
+      builders.when(() -> SingleChronicleQueueBuilder.single(any(File.class))).thenReturn(builder);
+      when(builder.build()).thenReturn(queue);
+      when(queue.createAppender())
+          .thenReturn(
+              mock(
+                  ExcerptAppender.class,
+                  withSettings().extraInterfaces(SingleThreadedChecked.class)));
+      when(queue.createTailer())
+          .thenReturn(
+              mock(
+                  ExcerptTailer.class,
+                  withSettings().extraInterfaces(SingleThreadedChecked.class)));
+      doThrow(queueCloseFailure).when(queue).close();
+      store =
+          new ChronicleStoreForward(config(dir, 1_000_000, 10), IO_IS_CONNECTION, null, null, null);
+    }
+
+    assertSame(queueCloseFailure, assertThrows(IllegalStateException.class, store::close));
+    new ChronicleStoreForward(config(dir, 1_000_000, 10), IO_IS_CONNECTION, null, null, null)
+        .close();
   }
 
   /**

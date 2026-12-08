@@ -28,6 +28,7 @@ import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import java.io.IOException;
 import java.io.Serializable;
+import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -41,7 +42,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 class SimpleSinkSpillTest {
@@ -74,6 +82,91 @@ class SimpleSinkSpillTest {
 
     assertInstanceOf(ChronicleStoreForward.class, storeForward(sink));
     sink.terminate();
+  }
+
+  @Test
+  @Timeout(30)
+  void terminateWhileAddingTheDiskBufferClosesTheSinkOnce(@TempDir Path dir) throws Exception {
+    JobContext jobContext = jobContext(dir, "20");
+    RecordingFlusher flusher = new RecordingFlusher(0);
+    SpillSink sink = new SpillSink(jobContext, flusher, null, null);
+
+    boolean terminateFailed = terminateWhileAddingTheDiskBuffer(sink);
+    sink.terminate();
+
+    assertEquals(
+        new Termination(false, 1, false, true),
+        new Termination(
+            terminateFailed,
+            flusher.closes.get(),
+            sink.isInitialized(),
+            spillDirReleased(jobContext)));
+  }
+
+  @Test
+  @Timeout(30)
+  void terminateWhileAddingTheDiskBufferLeavesTheBacklogUnreplayed(@TempDir Path dir)
+      throws Exception {
+    JobContext jobContext = jobContext(dir, "20");
+    leaveBacklog(jobContext, record(0));
+    SpillSink sink = new SpillSink(jobContext, new RecordingFlusher(0), null, null);
+    List<RecordFleakData> replayed = new CopyOnWriteArrayList<>();
+    CountDownLatch replayStarted = new CountDownLatch(1);
+    sink.preProcessor =
+        (event, ts) -> {
+          replayed.add(event);
+          replayStarted.countDown();
+          return event;
+        };
+    // Holds a disk buffer that announces itself before it is published until its replay begins.
+    AbstractAppender holdUntilReplay =
+        new AbstractAppender(
+            "hold-until-replay",
+            null,
+            PatternLayout.createDefaultLayout(),
+            false,
+            Property.EMPTY_ARRAY) {
+          @Override
+          public void append(LogEvent event) {
+            if (event.getMessage().getFormattedMessage().contains("spills to disk")) {
+              awaitLatch(replayStarted, 10);
+            }
+          }
+        };
+    holdUntilReplay.start();
+    Logger logger = (Logger) LogManager.getLogger(SimpleSinkCommand.class);
+    logger.addAppender(holdUntilReplay);
+    try {
+      terminateWhileAddingTheDiskBuffer(sink);
+    } finally {
+      logger.removeAppender(holdUntilReplay);
+    }
+
+    assertEquals(new Backlog(List.of(), true), new Backlog(replayed, spillDirReleased(jobContext)));
+  }
+
+  @Test
+  @Timeout(30)
+  void aFailedTerminateWhileAddingTheDiskBufferKeepsTheSinkUnwrappedForTheRetry(@TempDir Path dir)
+      throws Exception {
+    JobContext jobContext = jobContext(dir, "20");
+    RecordingFlusher flusher = new RecordingFlusher(0);
+    flusher.failNextClose = true;
+    SpillSink sink = new SpillSink(jobContext, flusher, null, null);
+
+    boolean terminateFailed = terminateWhileAddingTheDiskBuffer(sink);
+    boolean diskBufferAdded = storeForward(sink) != SinkStoreForward.noop();
+    boolean releasedBeforeRetry = spillDirReleased(jobContext);
+    sink.terminate();
+
+    assertEquals(
+        new FailedTermination(true, false, true, new Termination(false, 2, false, true)),
+        new FailedTermination(
+            terminateFailed,
+            diskBufferAdded,
+            releasedBeforeRetry,
+            new Termination(
+                false, flusher.closes.get(), sink.isInitialized(), spillDirReleased(jobContext))));
   }
 
   @Test
@@ -287,6 +380,92 @@ class SimpleSinkSpillTest {
     fail("condition not met within timeout");
   }
 
+  /**
+   * Terminates the sink on another thread while its initialization is adding the disk buffer.
+   *
+   * @return whether that terminate failed
+   */
+  private static boolean terminateWhileAddingTheDiskBuffer(SpillSink sink) throws Exception {
+    CountDownLatch addingDiskBuffer = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    sink.beforeBatchSize =
+        () -> {
+          addingDiskBuffer.countDown();
+          awaitLatch(release, 20);
+        };
+    CompletableFuture<Void> initialization =
+        CompletableFuture.runAsync(
+            () -> sink.initialize(new MetricClientProvider.NoopMetricClientProvider()));
+    CompletableFuture<Void> termination;
+    try {
+      assertTrue(addingDiskBuffer.await(10, TimeUnit.SECONDS));
+      termination =
+          CompletableFuture.runAsync(
+              () -> {
+                try {
+                  sink.terminate();
+                } catch (IOException e) {
+                  throw new UncheckedIOException(e);
+                }
+              });
+      termination.handle((result, failure) -> null).get(10, TimeUnit.SECONDS);
+    } finally {
+      release.countDown();
+    }
+    initialization.get(10, TimeUnit.SECONDS);
+    return termination.isCompletedExceptionally();
+  }
+
+  private static Path spillDir(JobContext jobContext) {
+    return StoreForwardPaths.resolve(null, jobContext, "node");
+  }
+
+  private static ChronicleStoreForward openSpillDir(JobContext jobContext) {
+    return new ChronicleStoreForward(
+        new ChronicleStoreForward.Config(spillDir(jobContext), 1_000_000, 50, 10, "node"),
+        failure -> false,
+        null,
+        null,
+        null);
+  }
+
+  private static void leaveBacklog(JobContext jobContext, RecordFleakData record) {
+    ChronicleStoreForward store = openSpillDir(jobContext);
+    store.offer(List.of(record));
+    store.close();
+  }
+
+  private static boolean spillDirReleased(JobContext jobContext) {
+    try {
+      openSpillDir(jobContext).close();
+      return true;
+    } catch (IllegalStateException alreadyLocked) {
+      return false;
+    }
+  }
+
+  private static void awaitLatch(CountDownLatch latch, int timeoutSeconds) {
+    try {
+      if (!latch.await(timeoutSeconds, TimeUnit.SECONDS)) {
+        throw new IllegalStateException("latch not released within " + timeoutSeconds + " s");
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(e);
+    }
+  }
+
+  private record Termination(
+      boolean terminateFailed, int flusherCloses, boolean initialized, boolean spillDirReleased) {}
+
+  private record FailedTermination(
+      boolean terminateFailed,
+      boolean diskBufferAdded,
+      boolean spillDirReleasedBeforeRetry,
+      Termination afterRetry) {}
+
+  private record Backlog(List<RecordFleakData> replayedAfterTerminate, boolean spillDirReleased) {}
+
   private record Replayed(List<RecordFleakData> delivered, int failedSends, long sinkOutput) {}
 
   private static final class SpillSink extends SimpleSinkCommand<RecordFleakData> {
@@ -295,6 +474,7 @@ class SimpleSinkSpillTest {
     private final FleakCounter sinkOutputCounter;
     final CountingCounter errorCounter = new CountingCounter();
     SinkMessagePreProcessor<RecordFleakData> preProcessor = (event, ts) -> event;
+    Runnable beforeBatchSize = () -> {};
 
     SpillSink(
         JobContext jobContext,
@@ -309,6 +489,7 @@ class SimpleSinkSpillTest {
 
     @Override
     protected int batchSize() {
+      beforeBatchSize.run();
       return 100;
     }
 
@@ -347,7 +528,9 @@ class SimpleSinkSpillTest {
     final List<RecordFleakData> delivered = new CopyOnWriteArrayList<>();
     final CountDownLatch laterFlushes = new CountDownLatch(1);
     final AtomicInteger failedFlushes = new AtomicInteger();
+    final AtomicInteger closes = new AtomicInteger();
     volatile boolean failLaterFlushes = false;
+    volatile boolean failNextClose = false;
 
     RecordingFlusher(long firstFlushDelayMillis) {
       this.firstFlushDelayMillis = firstFlushDelayMillis;
@@ -373,7 +556,13 @@ class SimpleSinkSpillTest {
     }
 
     @Override
-    public void close() {}
+    public void close() throws IOException {
+      closes.incrementAndGet();
+      if (failNextClose) {
+        failNextClose = false;
+        throw new IOException("close failed");
+      }
+    }
   }
 
   private static final class BufferedRecordingFlusher
