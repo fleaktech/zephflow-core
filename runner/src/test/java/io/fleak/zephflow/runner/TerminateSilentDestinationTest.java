@@ -130,6 +130,31 @@ class TerminateSilentDestinationTest {
         new StuckFinalFlush(flusher.writing.getCount() == 0, terminateReturned));
   }
 
+  @Test
+  void aFinalFlushStuckWhenShutdownIsRequestedEndsAtTheShutdownDeadline() throws Exception {
+    SilentBufferedFlusher flusher = new SilentBufferedFlusher(silentDestination);
+    NoSourceDagRunner runner =
+        new NoSourceDagRunner(
+            List.of(Edge.builder().from("source").to("sample").build()),
+            new Dag<>(
+                List.of(node("sample", sample()), node("silent", new SilentSink(flusher))),
+                List.of(Edge.builder().from("sample").to("silent").build())),
+            new MetricClientProvider.NoopMetricClientProvider(),
+            mock(DagRunCounters.class),
+            false);
+    runner.run(List.of(event(), event()), "user", RUN_CONFIG);
+    flusher.silent = true;
+    Thread terminator = Thread.ofPlatform().daemon().start(runner::terminate);
+    boolean writeStarted = flusher.writing.await(10, TimeUnit.SECONDS);
+    awaitWaiting(terminator);
+
+    runner.prepareForTermination(Instant.now().plus(DEADLINE));
+    boolean terminateReturned = terminator.join(DEADLINE.plus(SLACK));
+
+    assertEquals(
+        new StuckFinalFlush(true, true), new StuckFinalFlush(writeStarted, terminateReturned));
+  }
+
   private StuckWrite terminateWhileWriting(
       SimpleSinkCommand<RecordFleakData> sink, CountDownLatch writing, boolean useDlq)
       throws Exception {
@@ -152,6 +177,14 @@ class TerminateSilentDestinationTest {
       return new StuckWrite(terminator.join(DEADLINE.plus(SLACK)), failureOf(batch));
     } finally {
       batchThread.shutdownNow();
+    }
+  }
+
+  /** Waits until the thread blocks on the write's deadline, so a later change must wake it. */
+  private static void awaitWaiting(Thread thread) throws InterruptedException {
+    Instant giveUp = Instant.now().plusSeconds(10);
+    while (thread.getState() != Thread.State.TIMED_WAITING && Instant.now().isBefore(giveUp)) {
+      Thread.sleep(10);
     }
   }
 

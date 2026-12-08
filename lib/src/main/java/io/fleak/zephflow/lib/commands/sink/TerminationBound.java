@@ -38,20 +38,25 @@ public final class TerminationBound {
   private static final ThreadFactory WORKERS =
       Thread.ofPlatform().daemon().name("sink-destination-call-", 0).factory();
 
-  private final CompletableFuture<Instant> deadline = new CompletableFuture<>();
+  private volatile Deadline deadline = new Deadline(null, new CompletableFuture<>());
 
-  /** Only the first call counts. */
-  public void startTermination(Instant terminationDeadline) {
-    deadline.complete(terminationDeadline);
+  /** A later call can only bring the deadline earlier. */
+  public synchronized void startTermination(Instant terminationDeadline) {
+    Deadline current = deadline;
+    if (current.at() != null && !terminationDeadline.isBefore(current.at())) {
+      return;
+    }
+    deadline = new Deadline(terminationDeadline, new CompletableFuture<>());
+    current.replaced().complete(null);
   }
 
   public boolean terminationStarted() {
-    return deadline.isDone();
+    return deadline.at() != null;
   }
 
   /** Runs a write; once the deadline has passed, a new write fails without starting. */
   public <R> R write(Callable<R> write) throws Exception {
-    Instant terminationDeadline = deadline.getNow(null);
+    Instant terminationDeadline = deadline.at();
     if (terminationDeadline != null && !Instant.now().isBefore(terminationDeadline)) {
       throw new TerminationDeadlineException("The termination deadline has passed");
     }
@@ -63,7 +68,7 @@ public final class TerminationBound {
    * only until the deadline and left to finish on its own.
    */
   public void close(Closer closer) throws IOException {
-    if (!deadline.isDone()) {
+    if (!terminationStarted()) {
       closer.close();
       return;
     }
@@ -118,18 +123,25 @@ public final class TerminationBound {
     }
   }
 
-  /** Waits for the call; once termination starts, only until the deadline. */
+  /**
+   * Waits for the call; once termination starts, only until the deadline. Returns early when the
+   * deadline is set or brought earlier, so the caller waits again against the new one.
+   */
   private void awaitResultOrDeadline(CompletableFuture<?> result)
       throws InterruptedException, TimeoutException {
+    Deadline current = deadline;
+    CompletableFuture<Object> resultOrReplaced =
+        CompletableFuture.anyOf(result, current.replaced());
     try {
-      CompletableFuture.anyOf(result, deadline).get();
-      if (!result.isDone()) {
-        long remainingNanos = Duration.between(Instant.now(), deadline.join()).toNanos();
-        if (remainingNanos <= 0) {
-          throw new TimeoutException();
-        }
-        result.get(remainingNanos, TimeUnit.NANOSECONDS);
+      if (current.at() == null) {
+        resultOrReplaced.get();
+        return;
       }
+      long remainingNanos = Duration.between(Instant.now(), current.at()).toNanos();
+      if (remainingNanos <= 0) {
+        throw new TimeoutException();
+      }
+      resultOrReplaced.get(remainingNanos, TimeUnit.NANOSECONDS);
     } catch (ExecutionException failedCall) {
       // The call failed; resultOf reports it.
     }
@@ -146,6 +158,9 @@ public final class TerminationBound {
       }
     }
   }
+
+  /** The termination deadline, null before termination; {@code replaced} completes on a change. */
+  private record Deadline(Instant at, CompletableFuture<Void> replaced) {}
 
   @FunctionalInterface
   public interface Closer {
