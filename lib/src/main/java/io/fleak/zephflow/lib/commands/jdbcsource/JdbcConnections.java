@@ -27,6 +27,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Opens JDBC connections without handing a driver a URL that holds a password.
@@ -47,8 +49,12 @@ public final class JdbcConnections {
    * it: PgJDBC, MySQL Connector/J, MariaDB Connector/J and Oracle's thin driver wait for the
    * server's answer without a read timeout by default, and Oracle's CONNECT_TIMEOUT does not end
    * that wait. SQL Server already bounds its login at 15 s. MariaDB matches URL parameter names in
-   * any case, the others only exactly; Connector/J percent-decodes them first. The read timeouts
-   * also bound every later read, so they are cleared once the login is done.
+   * any case, the others only exactly; Connector/J percent-decodes them first, and also reads them
+   * from its host specs. The read timeouts also bound every later read, so they are cleared once
+   * the login is done.
+   *
+   * <p>Known limit: a MySQL load-balanced or failover connection that later switches host logs in
+   * there with the login read timeout still set.
    */
   private static final List<LoginTimeoutProperty> LOGIN_TIMEOUT_PROPERTIES =
       List.of(
@@ -154,8 +160,49 @@ public final class JdbcConnections {
         .toList();
   }
 
-  /** The names of the query parameters: after the first '?', split at every '&'. */
+  private static final Pattern HOST_PROPERTY_NAME = Pattern.compile("[(,]\\s*([^=(),\\s]+)\\s*=");
+
+  /** The names of the query parameters and, for MySQL, of the properties in its host specs. */
   private static List<String> urlParameterNames(String jdbcUrl) {
+    List<String> names = new ArrayList<>(queryParameterNames(jdbcUrl));
+    if (MYSQL_PREFIXES.stream().anyMatch(jdbcUrl::startsWith)) {
+      names.addAll(hostPropertyNames(jdbcUrl));
+    }
+    return names;
+  }
+
+  /**
+   * The property names in Connector/J host specs, as in {@code address=(host=h)(socketTimeout=5)}
+   * or {@code (host=h,socketTimeout=5)}: between the '//' and the first '/' or '?' outside
+   * parentheses.
+   */
+  private static List<String> hostPropertyNames(String jdbcUrl) {
+    int hostsStart = jdbcUrl.indexOf("//");
+    if (hostsStart < 0) {
+      return List.of();
+    }
+    int depth = 0;
+    int hostsEnd = hostsStart + 2;
+    for (; hostsEnd < jdbcUrl.length(); hostsEnd++) {
+      char character = jdbcUrl.charAt(hostsEnd);
+      if (character == '(') {
+        depth++;
+      } else if (character == ')') {
+        depth--;
+      } else if (depth == 0 && (character == '/' || character == '?')) {
+        break;
+      }
+    }
+    Matcher names = HOST_PROPERTY_NAME.matcher(jdbcUrl.substring(hostsStart + 2, hostsEnd));
+    List<String> found = new ArrayList<>();
+    while (names.find()) {
+      found.add(names.group(1));
+    }
+    return found;
+  }
+
+  /** The names of the query parameters: after the first '?', split at every '&'. */
+  private static List<String> queryParameterNames(String jdbcUrl) {
     int queryStart = jdbcUrl.indexOf('?');
     if (queryStart < 0) {
       return List.of();

@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.commands.jdbcsink;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -49,10 +50,16 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
+import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.Test;
 import org.mockito.invocation.Invocation;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -273,7 +280,7 @@ class JdbcSinkFlusherHungDatabaseTest {
       String failure = assertTimeoutPreemptively(LIMIT, () -> write(flusher, row("1")));
 
       assertEquals(
-          new TerminationLogin("PSQLException: Connection attempt timed out.", true),
+          new TerminationLogin(LOGIN_DEADLINE_FAILURE, true),
           new TerminationLogin(
               failure,
               Duration.ofNanos(System.nanoTime() - started).compareTo(TIMEOUT.plus(SLACK)) < 0));
@@ -296,6 +303,142 @@ class JdbcSinkFlusherHungDatabaseTest {
     } finally {
       DriverManager.deregisterDriver(driver);
     }
+  }
+
+  record InFlight(String failure, boolean endedSoonAfterTheDeadline) {}
+
+  private static final String LOGIN_DEADLINE_FAILURE =
+      "SQLTimeoutException: JDBC login did not finish by the termination deadline";
+
+  @Test
+  void aLoginInProgressWhenTerminationStartsEndsAtTheDeadline() throws Exception {
+    try (ServerSocket silentServer = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+      silentServer.setSoTimeout((int) LIMIT.toMillis());
+      JdbcSinkFlusher flusher =
+          flusher(silentPostgresUrl(silentServer, ""), JdbcSinkFlusher.DESTINATION_TIMEOUT);
+      ExecutorService writer = Executors.newSingleThreadExecutor();
+      Future<String> write = writer.submit(() -> write(flusher, row("1")));
+      try (Socket login = silentServer.accept()) {
+        assertEquals(
+            new InFlight(LOGIN_DEADLINE_FAILURE, true), terminateWhileInFlight(flusher, write));
+      } finally {
+        writer.shutdownNow();
+      }
+    }
+  }
+
+  @Test
+  void aLoginTheUrlLeavesUnboundedEndsAtTheTerminationDeadline() throws Exception {
+    try (ServerSocket silentServer = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+      JdbcSinkFlusher flusher =
+          flusher(silentPostgresUrl(silentServer, "&loginTimeout=0"), TIMEOUT);
+      flusher.prepareForTermination(Instant.now().plus(TIMEOUT));
+      long started = System.nanoTime();
+
+      String failure = assertTimeoutPreemptively(LIMIT, () -> write(flusher, row("1")));
+
+      assertEquals(
+          new InFlight(LOGIN_DEADLINE_FAILURE, true),
+          new InFlight(
+              failure,
+              Duration.ofNanos(System.nanoTime() - started).compareTo(TIMEOUT.plus(SLACK)) < 0));
+    }
+  }
+
+  @Test
+  void aWriteBlockedWhenTerminationStartsEndsAtTheDeadline() throws Exception {
+    try (Connection lockHolder = lockEventsTable()) {
+      JdbcSinkFlusher flusher = flusher(POSTGRES.getJdbcUrl(), JdbcSinkFlusher.DESTINATION_TIMEOUT);
+      ExecutorService writer = Executors.newSingleThreadExecutor();
+      try {
+        Future<String> write = writer.submit(() -> write(flusher, row("1")));
+        awaitWriteWaitingOnALock();
+        InFlight inFlight = terminateWhileInFlight(flusher, write);
+
+        assertEquals(
+            new InFlight("SQLTimeoutException: JDBC write did not finish", true),
+            new InFlight(
+                StringUtils.substringBefore(inFlight.failure(), " within"),
+                inFlight.endedSoonAfterTheDeadline()));
+      } finally {
+        writer.shutdownNow();
+      }
+    }
+  }
+
+  @Test
+  void aWriteAfterALoginThatBeganBeforeTerminationEndsAtTheDeadline() throws Exception {
+    CountDownLatch aborted = new CountDownLatch(1);
+    ScriptedDriver driver =
+        new ScriptedDriver(
+            "jdbc:fleak-scripted:login-before-termination",
+            scriptedConnection(
+                () -> {
+                  aborted.await();
+                  throw new SQLException("connection aborted");
+                },
+                aborted::countDown));
+    driver.holdConnects();
+    DriverManager.registerDriver(driver);
+    ExecutorService writer = Executors.newSingleThreadExecutor();
+    try {
+      JdbcSinkFlusher flusher = flusher(driver.url, JdbcSinkFlusher.DESTINATION_TIMEOUT);
+      Future<String> write = writer.submit(() -> write(flusher, row("1")));
+      assertTrue(driver.connecting.await(10, TimeUnit.SECONDS), "the login never started");
+      flusher.prepareForTermination(Instant.now().plus(TIMEOUT));
+      driver.releaseConnects.countDown();
+
+      assertEquals(
+          "SQLTimeoutException: JDBC write did not finish",
+          StringUtils.substringBefore(write.get(LIMIT.toSeconds(), TimeUnit.SECONDS), " within"));
+    } finally {
+      driver.releaseConnects.countDown();
+      writer.shutdownNow();
+      DriverManager.deregisterDriver(driver);
+    }
+  }
+
+  /** Starts termination with a deadline {@link #TIMEOUT} away and waits for the write to end. */
+  private static InFlight terminateWhileInFlight(JdbcSinkFlusher flusher, Future<String> write)
+      throws Exception {
+    long started = System.nanoTime();
+    flusher.prepareForTermination(Instant.now().plus(TIMEOUT));
+    String failure;
+    try {
+      failure = write.get(LIMIT.toSeconds(), TimeUnit.SECONDS);
+    } catch (TimeoutException e) {
+      failure = "still running";
+    }
+    return new InFlight(
+        failure, Duration.ofNanos(System.nanoTime() - started).compareTo(TIMEOUT.plus(SLACK)) < 0);
+  }
+
+  private static void awaitWriteWaitingOnALock() throws Exception {
+    try (Connection observer =
+            DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        Statement statement = observer.createStatement()) {
+      long deadline = System.nanoTime() + LIMIT.toNanos();
+      while (System.nanoTime() < deadline) {
+        try (var result =
+            statement.executeQuery(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'")) {
+          result.next();
+          if (result.getInt(1) > 0) {
+            return;
+          }
+        }
+        Thread.sleep(50);
+      }
+      throw new IllegalStateException("the write never waited on the lock");
+    }
+  }
+
+  private static String silentPostgresUrl(ServerSocket silentServer, String extraParameters) {
+    return "jdbc:postgresql://127.0.0.1:"
+        + silentServer.getLocalPort()
+        + "/db?sslmode=disable&gssEncMode=disable"
+        + extraParameters;
   }
 
   record ErrorUnwound(String failure, int deadlinesQueued) {}
@@ -457,7 +600,10 @@ class JdbcSinkFlusherHungDatabaseTest {
   private static class ScriptedDriver implements Driver {
     final String url;
     final AtomicInteger opened = new AtomicInteger();
+    final CountDownLatch connecting = new CountDownLatch(1);
+    final CountDownLatch releaseConnects = new CountDownLatch(1);
     private final List<Connection> connections;
+    private volatile boolean holdsConnects;
 
     ScriptedDriver(String url, Connection... connections) {
       this.url = url;
@@ -466,7 +612,19 @@ class JdbcSinkFlusherHungDatabaseTest {
 
     @Override
     public Connection connect(String url, Properties info) {
-      return acceptsURL(url) ? connections.get(opened.getAndIncrement()) : null;
+      if (!acceptsURL(url)) {
+        return null;
+      }
+      if (holdsConnects) {
+        connecting.countDown();
+        awaitUninterruptibly(releaseConnects);
+      }
+      return connections.get(opened.getAndIncrement());
+    }
+
+    /** Makes each connect wait until {@link #releaseConnects} opens. */
+    void holdConnects() {
+      holdsConnects = true;
     }
 
     @Override

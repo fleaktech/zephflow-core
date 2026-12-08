@@ -60,6 +60,15 @@ class JdbcConnectionsLoginTimeoutTest {
         Arguments.of("jdbc:mysql://host/db?socketTimeout=5000", Map.of("connectTimeout", "2000")),
         Arguments.of("jdbc:mysql://host/db?socket%54imeout=5000", Map.of("connectTimeout", "2000")),
         Arguments.of("jdbc:mariadb://host/db?socket%54imeout=5000", mysql),
+        Arguments.of(
+            "jdbc:mysql://address=(host=h)(port=3306)(socketTimeout=5000)/db",
+            Map.of("connectTimeout", "2000")),
+        Arguments.of(
+            "jdbc:mysql://(host=h,port=3306,socketTimeout=5000)/db",
+            Map.of("connectTimeout", "2000")),
+        Arguments.of(
+            "jdbc:mysql://(host=h,port=3306,socket%54imeout=5000)/db",
+            Map.of("connectTimeout", "2000")),
         Arguments.of("jdbc:postgresql://host/db?login%54imeout=5", Map.of("loginTimeout", "2")),
         Arguments.of(
             "jdbc:oracle:thin:@//host:1521/db?oracle.jdbc.Read%54imeout=5000",
