@@ -216,7 +216,7 @@ public class KafkaSinkCommand extends SimpleSinkCommand<RecordFleakData> {
           for (RecordFleakData record : records) {
             prepared.add(record, preprocessor.preprocess(record, ts));
           }
-          flusher.flush(prepared, Map.of());
+          boundedByTermination(flusher, () -> flusher.flush(prepared, Map.of()));
         });
     return storeForward;
   }

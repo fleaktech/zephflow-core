@@ -16,6 +16,7 @@ package io.fleak.zephflow.lib.commands.sink;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import io.fleak.zephflow.api.DeliveryCheck;
+import io.fleak.zephflow.api.DeliveryNotConfirmedException;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.execution.EffectOutcome;
@@ -23,6 +24,7 @@ import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.execution.ExecutionStoppedException;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.sink.TerminationBound.TerminationDeadlineException;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.utils.BufferedWriter;
 import java.io.InterruptedIOException;
@@ -33,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -70,6 +73,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   private volatile DestinationFailureClassifier destinationFailureClassifier;
   private volatile boolean closing;
   private final CountDownLatch closingSignal = new CountDownLatch(1);
+  private final TerminationBound terminationBound = new TerminationBound();
   private volatile FleakCounter writeFailureCounter;
   // flushNow replays records a store already holds, so that store's loop owns the retrying
   private final ThreadLocal<Boolean> replaying = ThreadLocal.withInitial(() -> false);
@@ -260,6 +264,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
 
   @Override
   public final void prepareForTermination(Instant deadline) {
+    terminationBound.startTermination(deadline);
     startClosing();
   }
 
@@ -344,7 +349,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
         SimpleSinkCommand.FlushResult result;
         beforeWrite();
         try {
-          result = doFlushWithRetry(slice);
+          result = sendWithRetry(slice);
         } catch (Exception e) {
           if (keepsForReplay(e)) {
             throw e;
@@ -368,7 +373,10 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
    * destination problem, a shutdown interrupt, or a failure the subclass retries on replay.
    */
   public final boolean keepsForReplay(Throwable failure) {
-    return isDestinationFailure(failure) || isInterrupt(failure) || retryOnReplay(failure);
+    return isDestinationFailure(failure)
+        || isInterrupt(failure)
+        || failure instanceof TerminationDeadlineException
+        || retryOnReplay(failure);
   }
 
   /** Failures that are not destination problems but must not drop replayed records. */
@@ -425,7 +433,10 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
         if (!held.isEmpty()) {
           executeScheduledFlushInternal(held);
         }
-        deliveryTracker.awaitDeliveredThrough(mark);
+        if (!deliveryTracker.awaitDeliveredThrough(mark)) {
+          throw new DeliveryNotConfirmedException(
+              nodeId, new IllegalStateException("A write failed after termination started"));
+        }
       }
     };
   }
@@ -584,21 +595,31 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     if (batch.isEmpty()) {
       return new SimpleSinkCommand.FlushResult(0, 0, List.of());
     }
+    SimpleSinkCommand.FlushResult result = null;
     try {
-      if (storesFailures() && storeForward.isBuffering()) {
-        return storeBatch(batch, List.of());
-      }
-
-      log.info("Flushing {} records", batch.size());
-
-      beforeWrite();
-      try {
-        return doFlushWithRecovery(batch);
-      } finally {
-        afterWrite();
-      }
+      result = writeOrStore(batch);
+      return result;
     } finally {
-      deliveryTracker.finished(batch);
+      // Records that fail once termination starts were not processed: the source reads them again
+      if (terminationBound.terminationStarted()
+          && (result == null || !result.errorOutputList().isEmpty())) {
+        deliveryTracker.undeliverable(batch);
+      } else {
+        deliveryTracker.finished(batch);
+      }
+    }
+  }
+
+  private SimpleSinkCommand.FlushResult writeOrStore(List<Pair<RecordFleakData, T>> batch) {
+    if (storesFailures() && storeForward.isBuffering()) {
+      return storeBatch(batch, List.of());
+    }
+    log.info("Flushing {} records", batch.size());
+    beforeWrite();
+    try {
+      return doFlushWithRecovery(batch);
+    } finally {
+      afterWrite();
     }
   }
 
@@ -675,7 +696,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   protected SimpleSinkCommand.FlushResult doFlushWithRecovery(
       List<Pair<RecordFleakData, T>> batch) {
     try {
-      return doFlushWithRetry(batch);
+      return sendWithRetry(batch);
     } catch (Exception e) {
       return storeOnDestinationFailure(batch, e)
           .orElseGet(
@@ -688,7 +709,9 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
 
   protected final Optional<SimpleSinkCommand.FlushResult> storeOnDestinationFailure(
       List<Pair<RecordFleakData, T>> batch, Exception failure) {
-    if (!storesFailures() || !isDestinationFailure(failure)) {
+    if (!storesFailures()
+        || failure instanceof TerminationDeadlineException
+        || !isDestinationFailure(failure)) {
       return Optional.empty();
     }
     log.warn(
@@ -730,6 +753,34 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
       errors.add(new ErrorOutput(raws.get(i), SimpleSinkCommand.STORE_FORWARD_FULL_MSG));
     }
     return new SimpleSinkCommand.FlushResult(0, 0, errors);
+  }
+
+  /**
+   * Sends a batch with {@link #doFlushWithRetry}, ended at the termination deadline once
+   * termination starts. A batch cut short is not stored locally: it fails, so the source reads it
+   * again.
+   */
+  protected final SimpleSinkCommand.FlushResult sendWithRetry(List<Pair<RecordFleakData, T>> batch)
+      throws Exception {
+    return boundedByTermination(() -> doFlushWithRetry(batch));
+  }
+
+  /**
+   * Runs a write to the destination, ended at the termination deadline once termination starts, for
+   * subclasses that send without {@link #sendWithRetry}. A write cut short fails with {@link
+   * TerminationDeadlineException}.
+   */
+  protected final <R> R boundedByTermination(Callable<R> write) throws Exception {
+    boolean replay = replaying.get();
+    return terminationBound.write(
+        () -> {
+          replaying.set(replay);
+          try {
+            return write.call();
+          } finally {
+            replaying.remove();
+          }
+        });
   }
 
   /**
@@ -861,7 +912,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     }
 
     try {
-      SimpleSinkCommand.FlushResult result = doFlushWithRetry(goodRecords);
+      SimpleSinkCommand.FlushResult result = sendWithRetry(goodRecords);
       List<ErrorOutput> allErrors = new ArrayList<>(result.errorOutputList());
       allErrors.addAll(errors);
       return new SimpleSinkCommand.FlushResult(

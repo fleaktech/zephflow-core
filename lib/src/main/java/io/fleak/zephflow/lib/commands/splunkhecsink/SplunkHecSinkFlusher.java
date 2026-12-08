@@ -107,7 +107,7 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
         continue;
       }
       try {
-        results.add(doFlushWithRetry(slice));
+        results.add(sendWithRetry(slice));
       } catch (Exception e) {
         Optional<SimpleSinkCommand.FlushResult> stored = storeOnDestinationFailure(slice, e);
         storeRestToKeepOrder = stored.isPresent();

@@ -18,6 +18,7 @@ import java.util.List;
 /**
  * Covers the writes a sink had taken when a commit barrier marked them, and reports when all of
  * them have been delivered: sent to the destination, kept in a local store, or rejected as errors.
+ * A write that fails once termination starts is never delivered, so the source reads it again.
  */
 public interface DeliveryCheck {
 
@@ -35,7 +36,10 @@ public interface DeliveryCheck {
   /** Whether every covered write has been delivered. Safe to call repeatedly. */
   boolean isDelivered();
 
-  /** Sends covered writes that are still held now and waits until every one is delivered. */
+  /**
+   * Sends covered writes that are still held now and waits until every one is delivered. Throws
+   * {@link DeliveryNotConfirmedException} once a covered write can never be delivered.
+   */
   void awaitDelivered() throws Exception;
 
   static DeliveryCheck allOf(List<DeliveryCheck> checks) {

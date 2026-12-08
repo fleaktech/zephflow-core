@@ -28,6 +28,7 @@ import io.fleak.zephflow.lib.commands.databrickssink.DatabricksSqlExecutor.CopyI
 import io.fleak.zephflow.lib.commands.sink.AbstractBufferedFlusher;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import io.fleak.zephflow.lib.commands.sink.TerminationBound.TerminationDeadlineException;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.parquet.ColumnarBatchConverter;
 import io.fleak.zephflow.lib.parquet.InvalidRecordException;
@@ -146,7 +147,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
   @Override
   protected SimpleSinkCommand.FlushResult doFlush(
       List<Pair<RecordFleakData, Map<String, Object>>> batch) {
-    return doFlushWithRecovery(batch);
+    return writeBatch(batch);
   }
 
   @Override
@@ -189,8 +190,23 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     return "BatchDatabricksFlusher-Flush";
   }
 
+  /** Ends the write at the termination deadline once termination starts; the batch then fails. */
   @Override
   protected SimpleSinkCommand.FlushResult doFlushWithRecovery(
+      List<Pair<RecordFleakData, Map<String, Object>>> batch) {
+    try {
+      return boundedByTermination(() -> writeBatch(batch));
+    } catch (TerminationDeadlineException cutShort) {
+      return createCompleteFailureResult(batch, cutShort.getMessage());
+    } catch (RuntimeException failure) {
+      throw failure;
+    } catch (Exception unreachable) {
+      // writeBatch throws no checked exception
+      throw new IllegalStateException(unreachable);
+    }
+  }
+
+  private SimpleSinkCommand.FlushResult writeBatch(
       List<Pair<RecordFleakData, Map<String, Object>>> batch) {
     List<IndexedRecord> records = new ArrayList<>(batch.size());
     for (int index = 0; index < batch.size(); index++) {

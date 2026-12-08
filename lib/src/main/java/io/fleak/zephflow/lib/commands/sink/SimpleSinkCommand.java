@@ -21,6 +21,7 @@ import io.fleak.zephflow.api.execution.*;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.sink.TerminationBound.TerminationDeadlineException;
 import java.io.Closeable;
 import java.io.IOException;
 import java.time.Instant;
@@ -30,6 +31,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.function.ToIntFunction;
 import java.util.stream.Collectors;
@@ -56,6 +58,7 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   private final long spillAfterMillis;
   private boolean writeFailureCounterWired;
   private transient volatile boolean spillNextBatch;
+  private final TerminationBound terminationBound = new TerminationBound();
 
   protected SimpleSinkCommand(
       String nodeId,
@@ -212,14 +215,30 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
 
   private void replaySpilled(List<RecordFleakData> records, SinkExecutionContext<T> context)
       throws Exception {
-    replay(
-        records,
+    boundedByTermination(
         context.flusher(),
-        context.messagePreProcessor(),
-        context.errorCounter(),
-        context.sinkOutputCounter(),
-        context.outputSizeCounter(),
-        context.sinkErrorCounter());
+        () -> {
+          replay(
+              records,
+              context.flusher(),
+              context.messagePreProcessor(),
+              context.errorCounter(),
+              context.sinkOutputCounter(),
+              context.outputSizeCounter(),
+              context.sinkErrorCounter());
+          return null;
+        });
+  }
+
+  /**
+   * Ends a call to the destination at the termination deadline once termination starts. Buffered
+   * flushers bound their own sends, including the ones they make for a flush called here.
+   */
+  protected final <R> R boundedByTermination(Flusher<?> flusher, Callable<R> call)
+      throws Exception {
+    return flusher instanceof AbstractBufferedFlusher<?>
+        ? call.call()
+        : terminationBound.write(call);
   }
 
   /**
@@ -257,8 +276,15 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     countSinkErrors(sinkErrorCounter, errors, tags);
   }
 
+  /** Once termination starts, the close is waited for only until the termination deadline. */
+  @Override
+  public void terminate() throws IOException {
+    terminationBound.close(super::terminate);
+  }
+
   @Override
   public void prepareForTermination(Instant deadline) {
+    terminationBound.startTermination(deadline);
     if (executionContext instanceof SinkExecutionContext<?> sinkContext) {
       sinkContext.flusher().prepareForTermination(deadline);
     }
@@ -328,14 +354,19 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   @Override
   public void awaitDeliveryConfirmation() throws Exception {
     if (getExecutionContext() instanceof SinkExecutionContext<?> sinkContext) {
-      sinkContext.flusher().awaitDeliveryConfirmation();
+      boundedByTermination(
+          sinkContext.flusher(),
+          () -> {
+            sinkContext.flusher().awaitDeliveryConfirmation();
+            return null;
+          });
     }
   }
 
   @Override
   public DeliveryCheck markDelivery() throws Exception {
     if (getExecutionContext() instanceof SinkExecutionContext<?> sinkContext) {
-      return sinkContext.flusher().markDelivery();
+      return boundedByTermination(sinkContext.flusher(), sinkContext.flusher()::markDelivery);
     }
     return DeliveryCheck.DELIVERED;
   }
@@ -517,7 +548,10 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     FlushResult flushResult;
     long flushStartNanos = System.nanoTime();
     try {
-      flushResult = sinkContext.flusher().flush(preparedInputEvents, callingUserTag);
+      flushResult =
+          boundedByTermination(
+              sinkContext.flusher(),
+              () -> sinkContext.flusher().flush(preparedInputEvents, callingUserTag));
       if (spillAfterMillis > 0
           && System.nanoTime() - flushStartNanos
               > TimeUnit.MILLISECONDS.toNanos(spillAfterMillis)) {
@@ -527,7 +561,7 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
       // Connectivity failure with store-and-forward enrolled: persist the prepared records to local
       // storage instead of dropping them. Only records that preprocessed successfully are buffered;
       // preprocess errors stay on the normal error path.
-      if (storeForward.shouldBuffer(e)) {
+      if (!(e instanceof TerminationDeadlineException) && storeForward.shouldBuffer(e)) {
         return bufferToDisk(
             batch,
             preparedInputEvents,

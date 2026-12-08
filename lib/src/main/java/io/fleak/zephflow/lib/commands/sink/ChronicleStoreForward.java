@@ -588,7 +588,8 @@ public class ChronicleStoreForward implements SinkStoreForward {
       inc(replayedCounter, chunk.records.size());
       return DrainOutcome.DELIVERED;
     } catch (Exception e) {
-      if (closed) {
+      // A replay cut short at the termination deadline keeps its records for the next run
+      if (closed || e instanceof TerminationBound.TerminationDeadlineException) {
         clearInterruptIfStopping();
         tailer.moveToIndex(chunk.startIndex);
         return DrainOutcome.CONN_FAILURE;
