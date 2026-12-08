@@ -13,18 +13,39 @@
  */
 package io.fleak.zephflow.lib.commands.jdbcsink;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.fleak.zephflow.lib.commands.jdbcsource.JdbcConnections;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkDataSizeEstimator;
 import io.fleak.zephflow.lib.utils.SqlIdentifiers;
 import java.io.IOException;
 import java.sql.*;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
 public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Object>> {
+
+  /**
+   * How long a login may take, and, once the pipeline terminates, a write with its commit, unless
+   * the connection has a network timeout of its own, such as a {@code socketTimeout} in the URL, or
+   * less time remains until the termination deadline. The terminating thread holds the pipeline
+   * lock, and a database that stops answering or reading would otherwise block it indefinitely:
+   * PgJDBC sets no socket or login timeout by default, and no socket timeout bounds a send the
+   * server does not read.
+   */
+  static final Duration DESTINATION_TIMEOUT = Duration.ofMinutes(2);
+
+  private static final ScheduledThreadPoolExecutor WRITE_DEADLINES = newWriteDeadlines();
 
   private final String jdbcUrl;
   private final String username;
@@ -33,8 +54,15 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
   private final String schemaName;
   private final JdbcSinkDto.WriteMode writeMode;
   private final List<String> upsertKeyColumns;
+  private final Duration destinationTimeout;
 
   private Connection connection;
+  private Duration writeDeadline;
+  private final Object terminationLock = new Object();
+  // Guarded by terminationLock: termination and close end the login or write in flight
+  private Instant terminationDeadline;
+  private InFlightOperation inFlight;
+  private boolean closed;
 
   public JdbcSinkFlusher(
       String jdbcUrl,
@@ -44,6 +72,26 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
       String schemaName,
       JdbcSinkDto.WriteMode writeMode,
       List<String> upsertKeyColumns) {
+    this(
+        jdbcUrl,
+        username,
+        password,
+        tableName,
+        schemaName,
+        writeMode,
+        upsertKeyColumns,
+        DESTINATION_TIMEOUT);
+  }
+
+  JdbcSinkFlusher(
+      String jdbcUrl,
+      String username,
+      String password,
+      String tableName,
+      String schemaName,
+      JdbcSinkDto.WriteMode writeMode,
+      List<String> upsertKeyColumns,
+      Duration destinationTimeout) {
     this.jdbcUrl = jdbcUrl;
     this.username = username;
     this.password = password;
@@ -51,6 +99,7 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
     this.schemaName = schemaName;
     this.writeMode = writeMode;
     this.upsertKeyColumns = upsertKeyColumns;
+    this.destinationTimeout = destinationTimeout;
   }
 
   @Override
@@ -81,6 +130,59 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
     }
 
     ensureConnection();
+    Connection writing = connection;
+    InFlightOperation write = new InFlightOperation(() -> abort(writing));
+    start(write, writeDeadline);
+    try {
+      return write(data, bounded);
+    } catch (Exception e) {
+      if (!end(write)) throw e;
+      throw new SQLTimeoutException(
+          "JDBC write did not finish within " + write.armedAfter() + "; the connection was aborted",
+          e);
+    } finally {
+      if (end(write)) {
+        connection = null;
+      }
+    }
+  }
+
+  /**
+   * Makes {@code operation} the one in flight. Once termination has started it is armed to abort
+   * after {@code ownBound}, or at the termination deadline if that comes first.
+   *
+   * @return the termination deadline, or null before termination starts
+   */
+  private Instant start(InFlightOperation operation, Duration ownBound) throws SQLException {
+    synchronized (terminationLock) {
+      if (closed) {
+        throw closedFailure();
+      }
+      Instant deadline = terminationDeadline;
+      if (deadline != null && !deadline.isAfter(operation.startedAt())) {
+        throw new SQLTimeoutException("The termination deadline has passed");
+      }
+      inFlight = operation;
+      if (deadline != null) {
+        Instant ownLimit = operation.startedAt().plus(ownBound);
+        operation.armAt(ownLimit.isBefore(deadline) ? ownLimit : deadline);
+      }
+      return deadline;
+    }
+  }
+
+  /** Returns whether the operation was aborted before it ended. */
+  private boolean end(InFlightOperation operation) {
+    synchronized (terminationLock) {
+      if (inFlight == operation) {
+        inFlight = null;
+      }
+    }
+    return operation.finish();
+  }
+
+  private SimpleSinkCommand.FlushResult write(List<Map<String, Object>> data, boolean bounded)
+      throws Exception {
     boolean originalAutoCommit = connection.getAutoCommit();
     connection.setAutoCommit(false);
     try {
@@ -122,20 +224,242 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
   }
 
   @Override
-  public void close() throws IOException {
-    if (connection != null) {
-      try {
-        connection.close();
-      } catch (SQLException e) {
-        throw new IOException("Failed to close JDBC connection", e);
+  public void prepareForTermination(Instant deadline) {
+    synchronized (terminationLock) {
+      if (terminationDeadline != null) {
+        return;
       }
-      connection = null;
+      terminationDeadline = deadline;
+      if (inFlight != null) {
+        inFlight.armAt(deadline);
+      }
     }
   }
 
+  @VisibleForTesting
+  static int queuedDeadlines() {
+    return WRITE_DEADLINES.getQueue().size();
+  }
+
+  /** Ends a login or write in flight now; a connection its login opens later is closed. */
+  @Override
+  public void close() throws IOException {
+    Connection open;
+    synchronized (terminationLock) {
+      closed = true;
+      if (inFlight != null) {
+        inFlight.armAt(Instant.now());
+      }
+      open = connection;
+      connection = null;
+    }
+    if (open == null) {
+      return;
+    }
+    try {
+      open.close();
+    } catch (SQLException e) {
+      throw new IOException("Failed to close JDBC connection", e);
+    }
+  }
+
+  private static SQLException closedFailure() {
+    return new SQLException("The JDBC sink is closed");
+  }
+
   private void ensureConnection() throws SQLException {
-    if (connection == null || connection.isClosed()) {
-      connection = JdbcConnections.open(jdbcUrl, username, password);
+    if (connection != null && !connection.isClosed()) {
+      return;
+    }
+    Connection opened = login();
+    try {
+      writeDeadline = networkTimeoutOrDefault(opened);
+    } catch (SQLException | RuntimeException e) {
+      try {
+        opened.close();
+      } catch (SQLException closeFailure) {
+        e.addSuppressed(closeFailure);
+      }
+      throw e;
+    }
+    synchronized (terminationLock) {
+      if (!closed) {
+        connection = opened;
+        return;
+      }
+    }
+    closeAbandoned(opened);
+    throw closedFailure();
+  }
+
+  /**
+   * Logs in on a thread of its own, so termination can end the wait at its deadline whatever login
+   * timeout the URL or the driver sets, as SQL Server's 30 s default or PgJDBC's loginTimeout=0
+   * would otherwise hold it longer, and close ends it at once. A connection that arrives after that
+   * is closed.
+   *
+   * <p>Known limit: a login that timed out at the deadline leaves its daemon thread blocked on the
+   * socket until the peer or the process closes it; it does not hold up the JVM's exit.
+   */
+  private Connection login() throws SQLException {
+    CompletableFuture<Connection> login = new CompletableFuture<>();
+    InFlightOperation operation =
+        new InFlightOperation(() -> login.completeExceptionally(loginEndedEarly()));
+    Instant deadline = start(operation, destinationTimeout);
+    Duration loginTimeout = destinationTimeout;
+    if (deadline != null) {
+      Duration remaining = Duration.between(Instant.now(), deadline);
+      loginTimeout = remaining.compareTo(destinationTimeout) < 0 ? remaining : destinationTimeout;
+    }
+    Duration driverLoginTimeout = loginTimeout;
+    try {
+      Thread.ofPlatform()
+          .daemon()
+          .name("jdbc-sink-login")
+          .start(() -> openFor(login, driverLoginTimeout));
+      return login.get();
+    } catch (ExecutionException e) {
+      switch (e.getCause()) {
+        case SQLException failure -> throw failure;
+        case RuntimeException failure -> throw failure;
+        case Error failure -> throw failure;
+        default -> throw new SQLException("JDBC login failed", e.getCause());
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      abandonLogin(login, e);
+      throw new SQLException("Interrupted while logging in", e);
+    } finally {
+      end(operation);
+    }
+  }
+
+  private SQLException loginEndedEarly() {
+    synchronized (terminationLock) {
+      return closed
+          ? closedFailure()
+          : new SQLTimeoutException("JDBC login did not finish by the termination deadline");
+    }
+  }
+
+  /** Gives up on a login; a connection it already delivered is closed, not leaked. */
+  @VisibleForTesting
+  static void abandonLogin(CompletableFuture<Connection> login, Throwable cause) {
+    if (!login.completeExceptionally(cause) && login.state() == Future.State.SUCCESS) {
+      closeAbandoned(login.resultNow());
+    }
+  }
+
+  private static void closeAbandoned(Connection connection) {
+    try {
+      connection.close();
+    } catch (SQLException | RuntimeException e) {
+      log.warn("Failed to close an abandoned JDBC connection", e);
+    }
+  }
+
+  private void openFor(CompletableFuture<Connection> login, Duration loginTimeout) {
+    try {
+      Connection opened = JdbcConnections.open(jdbcUrl, username, password, loginTimeout);
+      if (!login.complete(opened)) {
+        closeAbandoned(opened);
+      }
+    } catch (SQLException | RuntimeException | Error e) {
+      login.completeExceptionally(e);
+    }
+  }
+
+  private Duration networkTimeoutOrDefault(Connection opened) throws SQLException {
+    try {
+      int networkTimeoutMillis = opened.getNetworkTimeout();
+      return networkTimeoutMillis > 0
+          ? Duration.ofMillis(networkTimeoutMillis)
+          : destinationTimeout;
+    } catch (SQLFeatureNotSupportedException e) {
+      return destinationTimeout;
+    }
+  }
+
+  private static ScheduledThreadPoolExecutor newWriteDeadlines() {
+    ScheduledThreadPoolExecutor deadlines =
+        new ScheduledThreadPoolExecutor(
+            1, Thread.ofPlatform().daemon().name("jdbc-sink-write-deadline").factory());
+    deadlines.setRemoveOnCancelPolicy(true);
+    return deadlines;
+  }
+
+  /**
+   * Aborts the connection of a write past its deadline. The abort runs on its own thread: a
+   * driver's abort may itself block, and must not hold up other writes' deadlines.
+   *
+   * <p>Known limit: MariaDB's abort opens a second connection to send KILL; when the server answers
+   * on neither, the abort itself can hang, and only Grid's kill of the process ends it.
+   */
+  private static void abort(Connection connection) {
+    try {
+      connection.abort(Runnable::run);
+    } catch (SQLException | RuntimeException e) {
+      log.warn("Failed to abort a JDBC write past its deadline", e);
+    }
+  }
+
+  /**
+   * A login or write that is aborted at the time it is armed for, unless it has finished first.
+   * Termination arms the one in flight when it starts; one started after is armed when it starts.
+   */
+  private static final class InFlightOperation {
+    private final Runnable abort;
+    private final Instant startedAt = Instant.now();
+    private Instant abortAt;
+    private ScheduledFuture<?> abortTask;
+    private boolean finished;
+    private boolean aborted;
+
+    InFlightOperation(Runnable abort) {
+      this.abort = abort;
+    }
+
+    Instant startedAt() {
+      return startedAt;
+    }
+
+    synchronized Duration armedAfter() {
+      return Duration.between(startedAt, abortAt);
+    }
+
+    /** Arms the abort for {@code time}, unless it finished or is armed for earlier. */
+    synchronized void armAt(Instant time) {
+      if (finished || (abortAt != null && !time.isBefore(abortAt))) {
+        return;
+      }
+      if (abortTask != null) {
+        abortTask.cancel(false);
+      }
+      abortAt = time;
+      abortTask =
+          WRITE_DEADLINES.schedule(
+              this::abortIfUnfinished,
+              Math.max(0, Duration.between(Instant.now(), time).toMillis()),
+              TimeUnit.MILLISECONDS);
+    }
+
+    /** Disarms the abort; returns whether it ran first. */
+    synchronized boolean finish() {
+      finished = true;
+      if (abortTask != null) {
+        abortTask.cancel(false);
+      }
+      return aborted;
+    }
+
+    private void abortIfUnfinished() {
+      synchronized (this) {
+        if (finished) {
+          return;
+        }
+        aborted = true;
+      }
+      Thread.ofPlatform().daemon().name("jdbc-sink-abort").start(abort);
     }
   }
 

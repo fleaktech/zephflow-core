@@ -23,6 +23,7 @@ import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import java.io.Closeable;
 import java.io.IOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -254,6 +255,13 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
       errors.addAll(flushResult.errorOutputList());
     }
     countSinkErrors(sinkErrorCounter, errors, tags);
+  }
+
+  @Override
+  public void prepareForTermination(Instant deadline) {
+    if (executionContext instanceof SinkExecutionContext<?> sinkContext) {
+      sinkContext.flusher().prepareForTermination(deadline);
+    }
   }
 
   @Override
@@ -623,6 +631,11 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     default FlushResult flushNow(PreparedInputEvents<T> events, Map<String, String> metricTags)
         throws Exception {
       return flush(events, metricTags);
+    }
+
+    /** See {@link ScalarSinkCommand#prepareForTermination}. */
+    default void prepareForTermination(Instant deadline) {
+      // A flusher whose writes already end on their own needs nothing here.
     }
 
     /** Moves records held in memory into the store so they stay ahead of newer stored input. */
