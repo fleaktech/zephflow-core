@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import org.apache.commons.lang3.tuple.Pair;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 class SimpleSinkSpillTest {
@@ -74,6 +75,31 @@ class SimpleSinkSpillTest {
 
     assertInstanceOf(ChronicleStoreForward.class, storeForward(sink));
     sink.terminate();
+  }
+
+  @Test
+  @Timeout(30)
+  void terminateWhileAddingTheDiskBufferClosesTheSinkOnce(@TempDir Path dir) throws Exception {
+    RecordingFlusher flusher = new RecordingFlusher(0);
+    SpillSink sink = new SpillSink(jobContext(dir, "20"), flusher, null, null);
+    CountDownLatch addingDiskBuffer = new CountDownLatch(1);
+    CountDownLatch terminated = new CountDownLatch(1);
+    sink.beforeBatchSize =
+        () -> {
+          addingDiskBuffer.countDown();
+          awaitLatch(terminated);
+        };
+    CompletableFuture<Void> initialization =
+        CompletableFuture.runAsync(
+            () -> sink.initialize(new MetricClientProvider.NoopMetricClientProvider()));
+    addingDiskBuffer.await();
+    sink.terminate();
+    terminated.countDown();
+    initialization.get(10, TimeUnit.SECONDS);
+    sink.terminate();
+
+    assertEquals(
+        new Termination(1, false), new Termination(flusher.closes.get(), sink.isInitialized()));
   }
 
   @Test
@@ -287,6 +313,17 @@ class SimpleSinkSpillTest {
     fail("condition not met within timeout");
   }
 
+  private static void awaitLatch(CountDownLatch latch) {
+    try {
+      latch.await();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(e);
+    }
+  }
+
+  private record Termination(int flusherCloses, boolean initialized) {}
+
   private record Replayed(List<RecordFleakData> delivered, int failedSends, long sinkOutput) {}
 
   private static final class SpillSink extends SimpleSinkCommand<RecordFleakData> {
@@ -295,6 +332,7 @@ class SimpleSinkSpillTest {
     private final FleakCounter sinkOutputCounter;
     final CountingCounter errorCounter = new CountingCounter();
     SinkMessagePreProcessor<RecordFleakData> preProcessor = (event, ts) -> event;
+    Runnable beforeBatchSize = () -> {};
 
     SpillSink(
         JobContext jobContext,
@@ -309,6 +347,7 @@ class SimpleSinkSpillTest {
 
     @Override
     protected int batchSize() {
+      beforeBatchSize.run();
       return 100;
     }
 
@@ -347,6 +386,7 @@ class SimpleSinkSpillTest {
     final List<RecordFleakData> delivered = new CopyOnWriteArrayList<>();
     final CountDownLatch laterFlushes = new CountDownLatch(1);
     final AtomicInteger failedFlushes = new AtomicInteger();
+    final AtomicInteger closes = new AtomicInteger();
     volatile boolean failLaterFlushes = false;
 
     RecordingFlusher(long firstFlushDelayMillis) {
@@ -373,7 +413,9 @@ class SimpleSinkSpillTest {
     }
 
     @Override
-    public void close() {}
+    public void close() {
+      closes.incrementAndGet();
+    }
   }
 
   private static final class BufferedRecordingFlusher

@@ -104,9 +104,21 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     synchronized (this) {
       //noinspection unchecked
       SinkExecutionContext<T> context = (SinkExecutionContext<T>) executionContext;
-      if (context.storeForward() == SinkStoreForward.noop()) {
-        executionContext = withSpillBuffer(context, metricClientProvider);
+      if (context == null || context.storeForward() != SinkStoreForward.noop()) {
+        return;
       }
+      SinkExecutionContext<T> spilling = withSpillBuffer(context, metricClientProvider);
+      if (!replaceExecutionContext(context, spilling)) {
+        closeSpillBuffer(spilling.storeForward());
+      }
+    }
+  }
+
+  private void closeSpillBuffer(SinkStoreForward spillBuffer) {
+    try {
+      spillBuffer.close();
+    } catch (IOException | RuntimeException e) {
+      log.warn("failed to close the spill buffer of terminated sink {}", nodeId, e);
     }
   }
 
