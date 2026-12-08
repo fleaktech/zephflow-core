@@ -18,6 +18,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -35,6 +36,7 @@ public final class JdbcConnections {
 
   private static final String POSTGRESQL_PREFIX = "jdbc:postgresql:";
   private static final Set<String> POSTGRESQL_SECRET_PARAMETERS = Set.of("password", "sslpassword");
+  private static final String POSTGRESQL_LOGIN_TIMEOUT = "loginTimeout";
 
   private JdbcConnections() {}
 
@@ -44,7 +46,23 @@ public final class JdbcConnections {
    */
   public static Connection open(String jdbcUrl, String username, String password)
       throws SQLException {
-    JdbcDriverLoader.loadDriverForUrl(jdbcUrl);
+    return open(jdbcUrl, credentials(username, password));
+  }
+
+  /**
+   * As {@link #open(String, String, String)}, but a PostgreSQL server that does not complete the
+   * login within {@code loginTimeout} fails the connection. A {@code loginTimeout} in the URL wins.
+   */
+  public static Connection open(
+      String jdbcUrl, String username, String password, Duration loginTimeout) throws SQLException {
+    Properties properties = credentials(username, password);
+    if (jdbcUrl.startsWith(POSTGRESQL_PREFIX)) {
+      properties.setProperty(POSTGRESQL_LOGIN_TIMEOUT, String.valueOf(loginTimeout.toSeconds()));
+    }
+    return open(jdbcUrl, properties);
+  }
+
+  private static Properties credentials(String username, String password) {
     Properties properties = new Properties();
     if (username != null) {
       properties.setProperty("user", username);
@@ -52,6 +70,11 @@ public final class JdbcConnections {
         properties.setProperty("password", password);
       }
     }
+    return properties;
+  }
+
+  private static Connection open(String jdbcUrl, Properties properties) throws SQLException {
+    JdbcDriverLoader.loadDriverForUrl(jdbcUrl);
     if (!jdbcUrl.startsWith(POSTGRESQL_PREFIX)) {
       return DriverManager.getConnection(jdbcUrl, properties);
     }

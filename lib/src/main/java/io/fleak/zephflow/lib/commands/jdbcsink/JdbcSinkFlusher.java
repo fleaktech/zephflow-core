@@ -19,12 +19,20 @@ import io.fleak.zephflow.lib.commands.sink.SinkDataSizeEstimator;
 import io.fleak.zephflow.lib.utils.SqlIdentifiers;
 import java.io.IOException;
 import java.sql.*;
+import java.time.Duration;
 import java.util.*;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
 public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Object>> {
+
+  /**
+   * How long a login, or a write waiting for the database's answer, may take before it fails. A
+   * database that stops answering would otherwise block the write, and the pipeline with it,
+   * indefinitely: PgJDBC sets no socket or login timeout by default.
+   */
+  static final Duration DESTINATION_TIMEOUT = Duration.ofMinutes(2);
 
   private final String jdbcUrl;
   private final String username;
@@ -33,6 +41,7 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
   private final String schemaName;
   private final JdbcSinkDto.WriteMode writeMode;
   private final List<String> upsertKeyColumns;
+  private final Duration destinationTimeout;
 
   private Connection connection;
 
@@ -44,6 +53,26 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
       String schemaName,
       JdbcSinkDto.WriteMode writeMode,
       List<String> upsertKeyColumns) {
+    this(
+        jdbcUrl,
+        username,
+        password,
+        tableName,
+        schemaName,
+        writeMode,
+        upsertKeyColumns,
+        DESTINATION_TIMEOUT);
+  }
+
+  JdbcSinkFlusher(
+      String jdbcUrl,
+      String username,
+      String password,
+      String tableName,
+      String schemaName,
+      JdbcSinkDto.WriteMode writeMode,
+      List<String> upsertKeyColumns,
+      Duration destinationTimeout) {
     this.jdbcUrl = jdbcUrl;
     this.username = username;
     this.password = password;
@@ -51,6 +80,7 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
     this.schemaName = schemaName;
     this.writeMode = writeMode;
     this.upsertKeyColumns = upsertKeyColumns;
+    this.destinationTimeout = destinationTimeout;
   }
 
   @Override
@@ -134,8 +164,15 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
   }
 
   private void ensureConnection() throws SQLException {
-    if (connection == null || connection.isClosed()) {
-      connection = JdbcConnections.open(jdbcUrl, username, password);
+    if (connection != null && !connection.isClosed()) {
+      return;
+    }
+    connection = JdbcConnections.open(jdbcUrl, username, password, destinationTimeout);
+    try {
+      connection.setNetworkTimeout(Runnable::run, (int) destinationTimeout.toMillis());
+    } catch (SQLFeatureNotSupportedException e) {
+      log.warn(
+          "JDBC driver sets no network timeout; a database that stops answering blocks writes");
     }
   }
 
