@@ -77,6 +77,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @Testcontainers
 class JdbcSinkFlusherHungDatabaseTest {
 
+  private static final String LOGIN_DEADLINE_FAILURE =
+      "SQLTimeoutException: JDBC login did not finish by the termination deadline";
   private static final Duration TIMEOUT = Duration.ofSeconds(2);
   private static final Duration SHORT_TIMEOUT = Duration.ofMillis(300);
   private static final Duration LIMIT = Duration.ofSeconds(30);
@@ -309,9 +311,6 @@ class JdbcSinkFlusherHungDatabaseTest {
   }
 
   record InFlight(String failure, boolean endedSoonAfterTheDeadline) {}
-
-  private static final String LOGIN_DEADLINE_FAILURE =
-      "SQLTimeoutException: JDBC login did not finish by the termination deadline";
 
   @Test
   void aLoginInProgressWhenTerminationStartsEndsAtTheDeadline() throws Exception {

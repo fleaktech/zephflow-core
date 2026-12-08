@@ -531,7 +531,9 @@ class TerminateFlushLossTest {
     }
 
     @Override
-    protected void ensureCanWriteRecord(RecordFleakData record) {}
+    protected void ensureCanWriteRecord(RecordFleakData record) {
+      // Every record can be written; the failure comes from the flush.
+    }
 
     @Override
     public void close() {

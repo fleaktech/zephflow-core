@@ -634,7 +634,9 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     }
 
     /** See {@link ScalarSinkCommand#prepareForTermination}. */
-    default void prepareForTermination(Instant deadline) {}
+    default void prepareForTermination(Instant deadline) {
+      // A flusher whose writes already end on their own needs nothing here.
+    }
 
     /** Moves records held in memory into the store so they stay ahead of newer stored input. */
     default void moveBufferedToStore() {}

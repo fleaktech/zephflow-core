@@ -54,7 +54,9 @@ public abstract class ScalarSinkCommand extends OperatorCommand {
    * instead of retrying or waiting for a destination that is down or stops answering, as a write at
    * close does, and does not outlast {@code deadline}.
    */
-  public void prepareForTermination(Instant deadline) {}
+  public void prepareForTermination(Instant deadline) {
+    // A sink whose writes already end on their own needs nothing here.
+  }
 
   @Data
   @NoArgsConstructor

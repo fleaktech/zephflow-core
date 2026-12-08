@@ -39,6 +39,7 @@ import java.util.regex.Pattern;
  */
 public final class JdbcConnections {
 
+  private static final Pattern HOST_PROPERTY_NAME = Pattern.compile("[(,]\\s*([^=(),\\s]+)\\s*=");
   private static final String POSTGRESQL_PREFIX = "jdbc:postgresql:";
   private static final Set<String> POSTGRESQL_SECRET_PARAMETERS = Set.of("password", "sslpassword");
 
@@ -159,8 +160,6 @@ public final class JdbcConnections {
         .filter(property -> property.appliesTo(jdbcUrl, urlParameterNames))
         .toList();
   }
-
-  private static final Pattern HOST_PROPERTY_NAME = Pattern.compile("[(,]\\s*([^=(),\\s]+)\\s*=");
 
   /** The names of the query parameters and, for MySQL, of the properties in its host specs. */
   private static List<String> urlParameterNames(String jdbcUrl) {
