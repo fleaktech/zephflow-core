@@ -15,6 +15,7 @@ package io.fleak.zephflow.runner;
 
 import io.fleak.zephflow.api.SourceCommand;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import lombok.extern.slf4j.Slf4j;
@@ -34,6 +35,8 @@ final class ShutdownFlushHook {
 
   // Grid force-kills the process 10s after SIGTERM.
   static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(8);
+  // Sink writes end by then, leaving time to log what they lost and close the sinks.
+  static final Duration SINK_DEADLINE = Duration.ofSeconds(9);
 
   private final SourceCommand sourceCommand;
   private final NoSourceDagRunner noSourceDagRunner;
@@ -77,6 +80,7 @@ final class ShutdownFlushHook {
       return;
     }
     log.info("Shutdown requested: stopping the source and flushing pending output");
+    noSourceDagRunner.prepareForTermination(Instant.now().plus(SINK_DEADLINE));
     boolean stopping = false;
     try {
       stopping = sourceCommand.requestStop();

@@ -21,6 +21,7 @@ import io.fleak.zephflow.lib.utils.SqlIdentifiers;
 import java.io.IOException;
 import java.sql.*;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -33,10 +34,11 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
 
   /**
    * How long a login may take, and, once the pipeline terminates, a write with its commit, unless
-   * the connection has a network timeout of its own, such as a {@code socketTimeout} in the URL.
-   * The terminating thread holds the pipeline lock, and a database that stops answering or reading
-   * would otherwise block it indefinitely: PgJDBC sets no socket or login timeout by default, and
-   * no socket timeout bounds a send the server does not read.
+   * the connection has a network timeout of its own, such as a {@code socketTimeout} in the URL, or
+   * less time remains until the termination deadline. The terminating thread holds the pipeline
+   * lock, and a database that stops answering or reading would otherwise block it indefinitely:
+   * PgJDBC sets no socket or login timeout by default, and no socket timeout bounds a send the
+   * server does not read.
    */
   static final Duration DESTINATION_TIMEOUT = Duration.ofMinutes(2);
 
@@ -53,7 +55,7 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
 
   private Connection connection;
   private Duration writeDeadline;
-  private volatile boolean writesBounded;
+  private volatile Instant terminationDeadline;
 
   public JdbcSinkFlusher(
       String jdbcUrl,
@@ -120,24 +122,37 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
       return new SimpleSinkCommand.FlushResult(0, 0, List.of());
     }
 
-    ensureConnection();
-    if (!writesBounded) {
+    Instant deadline = terminationDeadline;
+    ensureConnection(deadline);
+    if (deadline == null) {
       return write(data, bounded);
     }
+    Duration writeBound = boundedBy(writeDeadline, deadline);
     WriteUnderDeadline write = new WriteUnderDeadline(connection);
-    ScheduledFuture<?> deadline =
+    ScheduledFuture<?> abortTask =
         WRITE_DEADLINES.schedule(
-            write::abortIfUnfinished, writeDeadline.toMillis(), TimeUnit.MILLISECONDS);
-    SimpleSinkCommand.FlushResult result;
+            write::abortIfUnfinished, writeBound.toMillis(), TimeUnit.MILLISECONDS);
     try {
-      result = write(data, bounded);
+      return write(data, bounded);
     } catch (Exception e) {
-      if (!finish(write, deadline)) throw e;
+      if (!finish(write, abortTask)) throw e;
       throw new SQLTimeoutException(
-          "JDBC write did not finish within " + writeDeadline + "; the connection was aborted", e);
+          "JDBC write did not finish within " + writeBound + "; the connection was aborted", e);
+    } finally {
+      finish(write, abortTask);
     }
-    finish(write, deadline);
-    return result;
+  }
+
+  /** {@code timeout}, or less when less time remains until {@code deadline}. */
+  private static Duration boundedBy(Duration timeout, Instant deadline) throws SQLTimeoutException {
+    if (deadline == null) {
+      return timeout;
+    }
+    Duration remaining = Duration.between(Instant.now(), deadline);
+    if (!remaining.isPositive()) {
+      throw new SQLTimeoutException("The termination deadline has passed");
+    }
+    return remaining.compareTo(timeout) < 0 ? remaining : timeout;
   }
 
   /** Ends the write; its connection, if aborted, is dropped, so the next write opens another. */
@@ -193,8 +208,8 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
   }
 
   @Override
-  public void prepareForTermination() {
-    writesBounded = true;
+  public void prepareForTermination(Instant deadline) {
+    terminationDeadline = deadline;
   }
 
   @VisibleForTesting
@@ -214,11 +229,12 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
     }
   }
 
-  private void ensureConnection() throws SQLException {
+  private void ensureConnection(Instant deadline) throws SQLException {
     if (connection != null && !connection.isClosed()) {
       return;
     }
-    Connection opened = JdbcConnections.open(jdbcUrl, username, password, destinationTimeout);
+    Connection opened =
+        JdbcConnections.open(jdbcUrl, username, password, boundedBy(destinationTimeout, deadline));
     try {
       writeDeadline = networkTimeoutOrDefault(opened);
     } catch (SQLException | RuntimeException e) {

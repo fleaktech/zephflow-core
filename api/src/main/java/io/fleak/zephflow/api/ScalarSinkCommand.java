@@ -15,6 +15,7 @@ package io.fleak.zephflow.api;
 
 import io.fleak.zephflow.api.execution.EffectOutcome;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import lombok.AllArgsConstructor;
@@ -48,12 +49,12 @@ public abstract class ScalarSinkCommand extends OperatorCommand {
       List<RecordFleakData> events, @NonNull String callingUser, ExecutionContext context);
 
   /**
-   * Called once when the pipeline terminates, before it waits for the running batch and before its
-   * final flush, possibly from a thread other than the writing one. From then on a write fails
-   * within a bound instead of retrying or waiting indefinitely for a destination that is down or
-   * stops answering, as a write at close does.
+   * Called when the pipeline starts terminating, before it waits for the running batch and before
+   * its final flush, possibly from a thread other than the writing one. From then on a write fails
+   * instead of retrying or waiting for a destination that is down or stops answering, as a write at
+   * close does, and does not outlast {@code deadline}.
    */
-  public void prepareForTermination() {}
+  public void prepareForTermination(Instant deadline) {}
 
   @Data
   @NoArgsConstructor

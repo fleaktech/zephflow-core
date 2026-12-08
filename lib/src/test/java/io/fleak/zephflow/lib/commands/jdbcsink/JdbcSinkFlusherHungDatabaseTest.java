@@ -43,6 +43,7 @@ import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -255,6 +256,79 @@ class JdbcSinkFlusherHungDatabaseTest {
     }
   }
 
+  record TerminationLogin(String failure, boolean failedBeforeTheDestinationTimeout) {}
+
+  @Test
+  void aLoginAfterTerminationStartsEndsAtTheTerminationDeadline() throws Exception {
+    try (ServerSocket silentServer = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+      JdbcSinkFlusher flusher =
+          flusher(
+              "jdbc:postgresql://127.0.0.1:"
+                  + silentServer.getLocalPort()
+                  + "/db?sslmode=disable&gssEncMode=disable",
+              JdbcSinkFlusher.DESTINATION_TIMEOUT);
+      flusher.prepareForTermination(Instant.now().plus(TIMEOUT));
+      long started = System.nanoTime();
+
+      String failure = assertTimeoutPreemptively(LIMIT, () -> write(flusher, row("1")));
+
+      assertEquals(
+          new TerminationLogin("PSQLException: Connection attempt timed out.", true),
+          new TerminationLogin(
+              failure,
+              Duration.ofNanos(System.nanoTime() - started).compareTo(TIMEOUT.plus(SLACK)) < 0));
+    }
+  }
+
+  @Test
+  void aWriteAfterTheTerminationDeadlineFailsWithoutConnecting() throws Exception {
+    ScriptedDriver driver =
+        new ScriptedDriver(
+            "jdbc:fleak-scripted:past-deadline", scriptedConnection(() -> new int[] {1}, () -> {}));
+    DriverManager.registerDriver(driver);
+    try {
+      JdbcSinkFlusher flusher = flusher(driver.url, TIMEOUT);
+      flusher.prepareForTermination(Instant.now().minusSeconds(1));
+
+      assertEquals(
+          List.of("SQLTimeoutException: The termination deadline has passed", 0),
+          List.of(write(flusher, row("1")), driver.opened.get()));
+    } finally {
+      DriverManager.deregisterDriver(driver);
+    }
+  }
+
+  record ErrorUnwound(String failure, int deadlinesQueued) {}
+
+  @Test
+  void anErrorThrownDuringAWriteLeavesNoDeadlineQueued() throws Exception {
+    ScriptedDriver driver =
+        new ScriptedDriver(
+            "jdbc:fleak-scripted:error",
+            scriptedConnection(
+                () -> {
+                  throw new AssertionError("driver bug");
+                },
+                () -> {}));
+    DriverManager.registerDriver(driver);
+    try {
+      JdbcSinkFlusher flusher = terminatingFlusher(driver.url, TIMEOUT);
+      String failure;
+      try {
+        write(flusher, row("1"));
+        failure = "none";
+      } catch (AssertionError e) {
+        failure = e.getMessage();
+      }
+
+      assertEquals(
+          new ErrorUnwound("driver bug", 0),
+          new ErrorUnwound(failure, JdbcSinkFlusher.queuedDeadlines()));
+    } finally {
+      DriverManager.deregisterDriver(driver);
+    }
+  }
+
   record Reconnection(int connectionsOpened, boolean firstConnectionClosed) {}
 
   @Test
@@ -352,7 +426,7 @@ class JdbcSinkFlusherHungDatabaseTest {
 
   private static JdbcSinkFlusher terminatingFlusher(String jdbcUrl, Duration timeout) {
     JdbcSinkFlusher flusher = flusher(jdbcUrl, timeout);
-    flusher.prepareForTermination();
+    flusher.prepareForTermination(Instant.now().plus(LIMIT));
     return flusher;
   }
 

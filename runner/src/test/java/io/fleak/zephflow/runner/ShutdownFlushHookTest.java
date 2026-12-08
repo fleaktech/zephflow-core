@@ -13,8 +13,10 @@
  */
 package io.fleak.zephflow.runner;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -22,6 +24,10 @@ import static org.mockito.Mockito.when;
 
 import io.fleak.zephflow.api.SourceCommand;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 class ShutdownFlushHookTest {
@@ -30,6 +36,40 @@ class ShutdownFlushHookTest {
   private final NoSourceDagRunner runner = mock(NoSourceDagRunner.class);
   private final ShutdownFlushHook hook =
       new ShutdownFlushHook(source, runner, Duration.ofMillis(200));
+
+  record Preparation(List<String> calls, boolean deadlineNineSecondsAfterSigterm) {}
+
+  @Test
+  void preparesTheRunnerForTerminationAtOnceWithADeadlineBeforeGridKillsTheProcess() {
+    List<String> calls = new CopyOnWriteArrayList<>();
+    AtomicReference<Instant> deadline = new AtomicReference<>();
+    doAnswer(
+            invocation -> {
+              calls.add("prepareForTermination");
+              deadline.set(invocation.getArgument(0));
+              return null;
+            })
+        .when(runner)
+        .prepareForTermination(any());
+    when(source.requestStop())
+        .thenAnswer(
+            invocation -> {
+              calls.add("requestStop");
+              return true;
+            });
+
+    Instant sigterm = Instant.now();
+    hook.stopAndFlush();
+    Instant flushed = Instant.now();
+
+    assertEquals(
+        new Preparation(List.of("prepareForTermination", "requestStop"), true),
+        new Preparation(
+            calls,
+            deadline.get() != null
+                && !deadline.get().isBefore(sigterm.plusSeconds(9))
+                && !deadline.get().isAfter(flushed.plusSeconds(9))));
+  }
 
   @Test
   void stoppedPipeline_flushesOnItsOwnThread() {

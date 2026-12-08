@@ -43,11 +43,13 @@ import io.fleak.zephflow.runner.dag.Edge;
 import io.fleak.zephflow.runner.dag.Node;
 import java.io.IOException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -62,6 +64,8 @@ import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
 import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The output a stateful node emits at termination belongs to inputs the source has committed, so
@@ -164,7 +168,9 @@ class TerminateFlushLossTest {
         new NoSourceDagRunner(
             List.of(Edge.builder().from("source").to("sample").build()),
             new Dag<>(
-                List.of(node("sample", sample("sample")), node("down", new BufferedSink(flusher))),
+                List.of(
+                    node("sample", sample("sample")),
+                    node("down", new BufferedSink(flusher, null))),
                 List.of(Edge.builder().from("sample").to("down").build())),
             new MetricClientProvider.NoopMetricClientProvider(),
             counters,
@@ -188,32 +194,121 @@ class TerminateFlushLossTest {
         new DownDestinationOutcome(errorCounts, errorLogs, flusher.sendAttempts.get()));
   }
 
-  @Test
-  void terminateStopsABatchThatIsRetryingADownDestination() throws Exception {
+  record AbandonedBatch(boolean terminateReturned, String batchFailure) {}
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void terminateAbandonsABatchWaitingToRetryAndTheSourceDoesNotCommitIt(boolean useDlq)
+      throws Exception {
     DownDestinationFlusher flusher = new DownDestinationFlusher(60_000);
-    NoSourceDagRunner runner =
-        new NoSourceDagRunner(
-            List.of(
-                Edge.builder().from("source").to("sample").build(),
-                Edge.builder().from("source").to("down").build()),
-            new Dag<>(
-                List.of(node("sample", sample("sample")), node("down", new BufferedSink(flusher))),
-                List.of()),
-            new MetricClientProvider.NoopMetricClientProvider(),
-            mock(DagRunCounters.class),
-            false);
+    NoSourceDagRunner runner = runnerWithRetryingSink(new BufferedSink(flusher, null), useDlq);
     ExecutorService batchThread = Executors.newSingleThreadExecutor();
     try {
       Future<?> batch =
           batchThread.submit(() -> runner.run(List.of(event("a")), "user", RUN_CONFIG));
-      assertTrue(flusher.firstAttempt.await(10, TimeUnit.SECONDS), "the batch never sent");
+      assertTrue(flusher.waitingToRetry.await(10, TimeUnit.SECONDS), "the batch never retried");
+      Thread terminator = Thread.ofPlatform().daemon().start(runner::terminate);
 
-      assertTimeoutPreemptively(Duration.ofSeconds(10), runner::terminate);
-
-      batch.get(10, TimeUnit.SECONDS);
+      assertEquals(
+          new AbandonedBatch(true, "PipelineTerminatedException"),
+          new AbandonedBatch(terminator.join(Duration.ofSeconds(10)), failureOf(batch)));
     } finally {
       batchThread.shutdownNow();
     }
+  }
+
+  @Test
+  void aSinkThatInitializesWhileTerminateWaitsIsPreparedForTermination() throws Exception {
+    DownDestinationFlusher flusher = new DownDestinationFlusher(60_000);
+    CountDownLatch initializing = new CountDownLatch(1);
+    CountDownLatch releaseInitialization = new CountDownLatch(1);
+    BufferedSink sink =
+        new BufferedSink(flusher, new InitializationPause(initializing, releaseInitialization));
+    NoSourceDagRunner runner = runnerWithRetryingSink(sink, false);
+    ExecutorService batchThread = Executors.newSingleThreadExecutor();
+    try {
+      Future<?> batch =
+          batchThread.submit(() -> runner.run(List.of(event("a")), "user", RUN_CONFIG));
+      assertTrue(initializing.await(10, TimeUnit.SECONDS), "the sink never initialized");
+      Thread terminator = Thread.ofPlatform().daemon().start(runner::terminate);
+      awaitWaiting(terminator);
+      releaseInitialization.countDown();
+
+      assertEquals(
+          new AbandonedBatch(true, "PipelineTerminatedException"),
+          new AbandonedBatch(terminator.join(Duration.ofSeconds(10)), failureOf(batch)));
+    } finally {
+      releaseInitialization.countDown();
+      batchThread.shutdownNow();
+    }
+  }
+
+  @Test
+  void aDeadlineSetBeforeTerminateIsKeptAndTerminateAloneUsesTheDefault() {
+    Instant sigtermDeadline = Instant.now().plusSeconds(9);
+    TerminationAwareSink preparedAtSigterm = new TerminationAwareSink();
+    NoSourceDagRunner preparedRunner = sampleIntoSink(preparedAtSigterm);
+    preparedRunner.run(List.of(event("a")), "user", RUN_CONFIG);
+    TerminationAwareSink terminatedOnly = new TerminationAwareSink();
+    NoSourceDagRunner terminatedRunner = sampleIntoSink(terminatedOnly);
+    terminatedRunner.run(List.of(event("a")), "user", RUN_CONFIG);
+
+    preparedRunner.prepareForTermination(sigtermDeadline);
+    preparedRunner.terminate();
+    Instant beforeTerminate = Instant.now();
+    terminatedRunner.terminate();
+    Instant afterTerminate = Instant.now();
+
+    Instant defaultDeadline = terminatedOnly.deadlines.getFirst();
+    assertEquals(
+        List.of(List.of(sigtermDeadline), 1, true),
+        List.of(
+            preparedAtSigterm.deadlines,
+            terminatedOnly.deadlines.size(),
+            !defaultDeadline.isBefore(
+                    beforeTerminate.plus(NoSourceDagRunner.DEFAULT_TERMINATION_TIMEOUT))
+                && !defaultDeadline.isAfter(
+                    afterTerminate.plus(NoSourceDagRunner.DEFAULT_TERMINATION_TIMEOUT))));
+  }
+
+  private static NoSourceDagRunner sampleIntoSink(ScalarSinkCommand sink) {
+    return new NoSourceDagRunner(
+        List.of(Edge.builder().from("source").to("sample").build()),
+        new Dag<>(
+            List.of(node("sample", sample("sample")), node("sink", sink)),
+            List.of(Edge.builder().from("sample").to("sink").build())),
+        new MetricClientProvider.NoopMetricClientProvider(),
+        mock(DagRunCounters.class),
+        false);
+  }
+
+  private static NoSourceDagRunner runnerWithRetryingSink(BufferedSink sink, boolean useDlq) {
+    return new NoSourceDagRunner(
+        List.of(
+            Edge.builder().from("source").to("sample").build(),
+            Edge.builder().from("source").to("down").build()),
+        new Dag<>(List.of(node("sample", sample("sample")), node("down", sink)), List.of()),
+        new MetricClientProvider.NoopMetricClientProvider(),
+        mock(DagRunCounters.class),
+        useDlq);
+  }
+
+  private static String failureOf(Future<?> batch) throws Exception {
+    try {
+      batch.get(10, TimeUnit.SECONDS);
+      return "none";
+    } catch (ExecutionException e) {
+      return e.getCause().getClass().getSimpleName();
+    }
+  }
+
+  /** Waits until {@code thread} blocks on a lock, as terminate does on the pipeline lock. */
+  private static void awaitWaiting(Thread thread) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (thread.getState() != Thread.State.WAITING && System.nanoTime() < deadline) {
+      Thread.sleep(10);
+    }
+    assertEquals(Thread.State.WAITING, thread.getState());
   }
 
   @Test
@@ -303,6 +398,7 @@ class TerminateFlushLossTest {
 
   private static class TerminationAwareSink extends CapturingSinkCommand {
     final List<Boolean> boundedAtEachWrite = new CopyOnWriteArrayList<>();
+    final List<Instant> deadlines = new CopyOnWriteArrayList<>();
     private volatile boolean bounded;
 
     TerminationAwareSink() {
@@ -310,7 +406,8 @@ class TerminateFlushLossTest {
     }
 
     @Override
-    public void prepareForTermination() {
+    public void prepareForTermination(Instant deadline) {
+      deadlines.add(deadline);
       bounded = true;
     }
 
@@ -328,7 +425,7 @@ class TerminateFlushLossTest {
     }
 
     @Override
-    public void prepareForTermination() {
+    public void prepareForTermination(Instant deadline) {
       throw new IllegalStateException("cannot prepare");
     }
   }
@@ -336,7 +433,7 @@ class TerminateFlushLossTest {
   /** A destination that is down: every send fails with an error the sink retries. */
   private static class DownDestinationFlusher extends AbstractBufferedFlusher<RecordFleakData> {
     final AtomicInteger sendAttempts = new AtomicInteger();
-    final CountDownLatch firstAttempt = new CountDownLatch(1);
+    final CountDownLatch waitingToRetry = new CountDownLatch(1);
     private final long retryDelayMillis;
 
     DownDestinationFlusher(long retryDelayMillis) {
@@ -358,6 +455,7 @@ class TerminateFlushLossTest {
 
     @Override
     protected long retryDelayMillis(int attempt) {
+      waitingToRetry.countDown();
       return retryDelayMillis;
     }
 
@@ -365,7 +463,6 @@ class TerminateFlushLossTest {
     protected SimpleSinkCommand.FlushResult doFlush(
         List<Pair<RecordFleakData, RecordFleakData>> batch) throws IOException {
       sendAttempts.incrementAndGet();
-      firstAttempt.countDown();
       throw new IOException("destination down");
     }
 
@@ -378,10 +475,13 @@ class TerminateFlushLossTest {
     }
   }
 
+  record InitializationPause(CountDownLatch initializing, CountDownLatch release) {}
+
   private static class BufferedSink extends SimpleSinkCommand<RecordFleakData> {
     private final DownDestinationFlusher flusher;
+    private final InitializationPause pause;
 
-    BufferedSink(DownDestinationFlusher flusher) {
+    BufferedSink(DownDestinationFlusher flusher, InitializationPause pause) {
       super(
           "down",
           JobContext.builder()
@@ -391,6 +491,7 @@ class TerminateFlushLossTest {
           null,
           null);
       this.flusher = flusher;
+      this.pause = pause;
     }
 
     @Override
@@ -409,6 +510,15 @@ class TerminateFlushLossTest {
         JobContext jobContext,
         CommandConfig commandConfig,
         String nodeId) {
+      if (pause != null) {
+        pause.initializing().countDown();
+        try {
+          pause.release().await();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException(e);
+        }
+      }
       return new SinkExecutionContext<>(
           flusher,
           (event, timestamp) -> event,

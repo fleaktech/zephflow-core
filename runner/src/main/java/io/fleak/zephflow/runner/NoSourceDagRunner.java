@@ -40,12 +40,15 @@ import io.fleak.zephflow.lib.commands.NodeExecutionException;
 import io.fleak.zephflow.runner.dag.Dag;
 import io.fleak.zephflow.runner.dag.Edge;
 import io.fleak.zephflow.runner.dag.Node;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 import lombok.Builder;
@@ -86,6 +89,10 @@ import org.slf4j.MDC;
 public class NoSourceDagRunner {
 
   private static final long DEFAULT_FLUSH_TICK_MS = 1000L;
+
+  /** How long sink writes may take once a termination that names no deadline starts. */
+  static final Duration DEFAULT_TERMINATION_TIMEOUT = Duration.ofMinutes(2);
+
   private static final DagRunConfig FLUSH_RUN_CONFIG = new DagRunConfig(false, false);
   private static final NodeFlush END_OF_INPUT_FLUSH =
       (command, callingUser) ->
@@ -115,6 +122,8 @@ public class NoSourceDagRunner {
   // read it without waiting for the closes.
   private volatile boolean commandsClosed;
   private final Set<String> nodesClosedByTerminate = new HashSet<>();
+  // Set once, when termination starts; a sink initialized from then on is prepared at once.
+  private final AtomicReference<Instant> terminationDeadline = new AtomicReference<>();
 
   private volatile ScheduledExecutorService flushScheduler;
   private volatile ScheduledFuture<?> flushTask;
@@ -457,9 +466,10 @@ public class NoSourceDagRunner {
     if (log.isDebugEnabled() && MapUtils.isNotEmpty(dagResult.getErrorByStep())) {
       log.debug("failed to process events: {}", toJsonString(dagResult.errorByStep));
     }
-    // A stateless run takes no lock, so terminate() may close the commands mid-run and fail the
-    // records in flight. Those records were not processed: the source must read them again.
-    if (dagResult.hasFailure() && commandsClosed) {
+    // Once termination starts, sinks give up on writes they would otherwise retry, and a stateless
+    // run, which takes no lock, may find its commands closed mid-run. Records that failed then
+    // were not processed: the source must read them again rather than commit or dead-letter them.
+    if (dagResult.hasFailure() && terminationDeadline.get() != null) {
       throw new PipelineTerminatedException(
           "Pipeline terminated while node "
               + dagResult.getFirstFailure().nodeId()
@@ -813,6 +823,11 @@ public class NoSourceDagRunner {
       if (failure != null)
         throw new NodeExecutionException(
             node.getId(), command.commandName(), failure.getMessage(), failure);
+      // Read after publishing the command, so termination either sees it or is seen here
+      Instant deadline = terminationDeadline.get();
+      if (deadline != null) {
+        prepareSinkForTermination(node, deadline);
+      }
     }
   }
 
@@ -1037,7 +1052,7 @@ public class NoSourceDagRunner {
       return;
     }
     // Before waiting for the running batch or tick, so a write retrying a down destination gives up
-    prepareSinksForTermination();
+    prepareForTermination(Instant.now().plus(DEFAULT_TERMINATION_TIMEOUT));
     // Stop the timer first (no concurrent flush), then emit all pending output (remaining windows,
     // incomplete sample groups) while sinks are still open, and only then close the commands.
     stopFlushScheduler();
@@ -1059,16 +1074,29 @@ public class NoSourceDagRunner {
     }
   }
 
-  private void prepareSinksForTermination() {
+  /**
+   * Starts termination: from now on sink writes give up on a destination that is down or does not
+   * answer, by {@code deadline} at the latest, and records that fail are read again by the source.
+   * Only the first call counts, so a deadline set when the process is asked to exit is kept by the
+   * {@link #terminate} that follows.
+   */
+  public void prepareForTermination(Instant deadline) {
+    if (!terminationDeadline.compareAndSet(null, deadline)) {
+      return;
+    }
     for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
-      if (!(node.getNodeContent() instanceof ScalarSinkCommand sink) || !sink.isInitialized()) {
-        continue;
-      }
-      try {
-        sink.prepareForTermination();
-      } catch (RuntimeException e) {
-        log.error("failed to prepare sink {} for termination", node.getId(), e);
-      }
+      prepareSinkForTermination(node, deadline);
+    }
+  }
+
+  private static void prepareSinkForTermination(Node<OperatorCommand> node, Instant deadline) {
+    if (!(node.getNodeContent() instanceof ScalarSinkCommand sink) || !sink.isInitialized()) {
+      return;
+    }
+    try {
+      sink.prepareForTermination(deadline);
+    } catch (RuntimeException e) {
+      log.error("failed to prepare sink {} for termination", node.getId(), e);
     }
   }
 
