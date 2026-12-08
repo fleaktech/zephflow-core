@@ -23,6 +23,8 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockingDetails;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.fleak.zephflow.api.structure.FleakData;
@@ -49,6 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -395,6 +398,53 @@ class JdbcSinkFlusherHungDatabaseTest {
       driver.releaseConnects.countDown();
       writer.shutdownNow();
       DriverManager.deregisterDriver(driver);
+    }
+  }
+
+  record ClosedDuringLogin(String failure, boolean connectionClosed) {}
+
+  @Test
+  void aConnectionArrivingAfterCloseIsClosedNotStored() throws Exception {
+    Connection connection = scriptedConnection(() -> new int[] {1}, () -> {});
+    ScriptedDriver driver =
+        new ScriptedDriver("jdbc:fleak-scripted:closed-during-login", connection);
+    driver.holdConnects();
+    DriverManager.registerDriver(driver);
+    ExecutorService writer = Executors.newSingleThreadExecutor();
+    try {
+      JdbcSinkFlusher flusher = flusher(driver.url, JdbcSinkFlusher.DESTINATION_TIMEOUT);
+      Future<String> write = writer.submit(() -> write(flusher, row("1")));
+      assertTrue(driver.connecting.await(10, TimeUnit.SECONDS), "the login never started");
+      flusher.close();
+      driver.releaseConnects.countDown();
+      String failure = write.get(LIMIT.toSeconds(), TimeUnit.SECONDS);
+
+      assertEquals(
+          new ClosedDuringLogin("SQLException: The JDBC sink is closed", true),
+          new ClosedDuringLogin(failure, closedWithin(connection, Duration.ofSeconds(10))));
+    } finally {
+      driver.releaseConnects.countDown();
+      writer.shutdownNow();
+      DriverManager.deregisterDriver(driver);
+    }
+  }
+
+  @Test
+  void aLoginAbandonedAfterTheConnectionArrivedClosesIt() throws Exception {
+    Connection connection = mock(Connection.class);
+    CompletableFuture<Connection> login = CompletableFuture.completedFuture(connection);
+
+    JdbcSinkFlusher.abandonLogin(login, new InterruptedException());
+
+    verify(connection).close();
+  }
+
+  private static boolean closedWithin(Connection connection, Duration wait) throws Exception {
+    try {
+      verify(connection, timeout(wait.toMillis())).close();
+      return true;
+    } catch (AssertionError notClosed) {
+      return false;
     }
   }
 

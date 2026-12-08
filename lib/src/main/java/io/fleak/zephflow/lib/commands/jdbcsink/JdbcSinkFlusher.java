@@ -25,6 +25,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -58,9 +59,10 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
   private Connection connection;
   private Duration writeDeadline;
   private final Object terminationLock = new Object();
-  // Both guarded by terminationLock: termination arms the login or write in flight when it starts
+  // Guarded by terminationLock: termination and close end the login or write in flight
   private Instant terminationDeadline;
   private InFlightOperation inFlight;
+  private boolean closed;
 
   public JdbcSinkFlusher(
       String jdbcUrl,
@@ -151,8 +153,11 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
    *
    * @return the termination deadline, or null before termination starts
    */
-  private Instant start(InFlightOperation operation, Duration ownBound) throws SQLTimeoutException {
+  private Instant start(InFlightOperation operation, Duration ownBound) throws SQLException {
     synchronized (terminationLock) {
+      if (closed) {
+        throw closedFailure();
+      }
       Instant deadline = terminationDeadline;
       if (deadline != null && !deadline.isAfter(operation.startedAt())) {
         throw new SQLTimeoutException("The termination deadline has passed");
@@ -236,16 +241,30 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
     return WRITE_DEADLINES.getQueue().size();
   }
 
+  /** Ends a login or write in flight now; a connection its login opens later is closed. */
   @Override
   public void close() throws IOException {
-    if (connection != null) {
-      try {
-        connection.close();
-      } catch (SQLException e) {
-        throw new IOException("Failed to close JDBC connection", e);
+    Connection open;
+    synchronized (terminationLock) {
+      closed = true;
+      if (inFlight != null) {
+        inFlight.armAt(Instant.now());
       }
+      open = connection;
       connection = null;
     }
+    if (open == null) {
+      return;
+    }
+    try {
+      open.close();
+    } catch (SQLException e) {
+      throw new IOException("Failed to close JDBC connection", e);
+    }
+  }
+
+  private static SQLException closedFailure() {
+    return new SQLException("The JDBC sink is closed");
   }
 
   private void ensureConnection() throws SQLException {
@@ -263,22 +282,29 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
       }
       throw e;
     }
-    connection = opened;
+    synchronized (terminationLock) {
+      if (!closed) {
+        connection = opened;
+        return;
+      }
+    }
+    closeAbandoned(opened);
+    throw closedFailure();
   }
 
   /**
    * Logs in on a thread of its own, so termination can end the wait at its deadline whatever login
    * timeout the URL or the driver sets, as SQL Server's 30 s default or PgJDBC's loginTimeout=0
-   * would otherwise hold it longer. A connection that arrives after that is closed.
+   * would otherwise hold it longer, and close ends it at once. A connection that arrives after that
+   * is closed.
+   *
+   * <p>Known limit: a login that timed out at the deadline leaves its daemon thread blocked on the
+   * socket until the peer or the process closes it; it does not hold up the JVM's exit.
    */
   private Connection login() throws SQLException {
     CompletableFuture<Connection> login = new CompletableFuture<>();
     InFlightOperation operation =
-        new InFlightOperation(
-            () ->
-                login.completeExceptionally(
-                    new SQLTimeoutException(
-                        "JDBC login did not finish by the termination deadline")));
+        new InFlightOperation(() -> login.completeExceptionally(loginEndedEarly()));
     Instant deadline = start(operation, destinationTimeout);
     Duration loginTimeout = destinationTimeout;
     if (deadline != null) {
@@ -301,10 +327,34 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
       }
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-      login.completeExceptionally(e);
+      abandonLogin(login, e);
       throw new SQLException("Interrupted while logging in", e);
     } finally {
       end(operation);
+    }
+  }
+
+  private SQLException loginEndedEarly() {
+    synchronized (terminationLock) {
+      return closed
+          ? closedFailure()
+          : new SQLTimeoutException("JDBC login did not finish by the termination deadline");
+    }
+  }
+
+  /** Gives up on a login; a connection it already delivered is closed, not leaked. */
+  @VisibleForTesting
+  static void abandonLogin(CompletableFuture<Connection> login, Throwable cause) {
+    if (!login.completeExceptionally(cause) && login.state() == Future.State.SUCCESS) {
+      closeAbandoned(login.resultNow());
+    }
+  }
+
+  private static void closeAbandoned(Connection connection) {
+    try {
+      connection.close();
+    } catch (SQLException | RuntimeException e) {
+      log.warn("Failed to close an abandoned JDBC connection", e);
     }
   }
 
@@ -312,7 +362,7 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
     try {
       Connection opened = JdbcConnections.open(jdbcUrl, username, password, loginTimeout);
       if (!login.complete(opened)) {
-        opened.close();
+        closeAbandoned(opened);
       }
     } catch (SQLException | RuntimeException | Error e) {
       login.completeExceptionally(e);
