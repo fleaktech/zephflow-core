@@ -195,7 +195,7 @@ public record DagExecutor(
                     recordFleakData,
                     jobConfig.getJobId(),
                     new NoSourceDagRunner.DagRunConfig(true, false));
-              } catch (NodeExecutionException e) {
+              } catch (NodeExecutionException | PipelineTerminatedException e) {
                 throw e;
               } catch (Exception e) {
                 throw new NodeExecutionException(sourceNodeId, "unknown", e.getMessage(), e);

@@ -24,10 +24,14 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.ToIntFunction;
+import java.util.stream.Collectors;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.tuple.Pair;
@@ -49,6 +53,7 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   private static final ConnectionFailureClassifier RETRY_EVERY_FAILURE = failure -> true;
 
   private final long spillAfterMillis;
+  private boolean writeFailureCounterWired;
   private transient volatile boolean spillNextBatch;
 
   protected SimpleSinkCommand(
@@ -82,18 +87,45 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   @Override
   public void initialize(MetricClientProvider metricClientProvider) {
     super.initialize(metricClientProvider);
+    synchronized (this) {
+      if (!writeFailureCounterWired
+          && executionContext instanceof SinkExecutionContext<?> sinkContext
+          && sinkContext.flusher() instanceof AbstractBufferedFlusher<?> buffered) {
+        buffered.countWriteFailuresOn(
+            metricClientProvider.counter(
+                METRIC_NAME_SINK_WRITE_FAILURE_COUNT,
+                basicCommandMetricTags(jobContext.getMetricTags(), commandName(), nodeId)));
+      }
+      writeFailureCounterWired = true;
+    }
     if (spillAfterMillis == 0 || executionHooks != null) {
       return;
     }
     synchronized (this) {
       //noinspection unchecked
       SinkExecutionContext<T> context = (SinkExecutionContext<T>) executionContext;
-      if (context.storeForward() == SinkStoreForward.noop()) {
-        executionContext = withSpillBuffer(context, metricClientProvider);
+      if (context == null || context.storeForward() != SinkStoreForward.noop()) {
+        return;
       }
+      SinkExecutionContext<T> spilling = withSpillBuffer(context, metricClientProvider);
+      if (!replaceExecutionContext(context, spilling)) {
+        closeSpillBuffer(spilling.storeForward());
+        return;
+      }
+      spilling.storeForward().start(records -> replaySpilled(records, context));
+      log.info("sink {} spills to disk after a flush slower than {} ms", nodeId, spillAfterMillis);
     }
   }
 
+  private void closeSpillBuffer(SinkStoreForward spillBuffer) {
+    try {
+      spillBuffer.close();
+    } catch (IOException | RuntimeException e) {
+      log.warn("failed to close the spill buffer of terminated sink {}", nodeId, e);
+    }
+  }
+
+  /** Wraps {@code context} with a disk buffer whose replay is not started yet. */
   private SinkExecutionContext<T> withSpillBuffer(
       SinkExecutionContext<T> context, MetricClientProvider metricClientProvider) {
     ConnectionFailureClassifier classifier = RETRY_EVERY_FAILURE;
@@ -117,8 +149,6 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
             drainChunk,
             maxRetries,
             classifier);
-    spillBuffer.start(records -> replaySpilled(records, context));
-    log.info("sink {} spills to disk after a flush slower than {} ms", nodeId, spillAfterMillis);
     return new SinkExecutionContext<>(
         context.flusher(),
         context.messagePreProcessor(),
@@ -251,8 +281,28 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
 
     SinkResult sinkResult = new SinkResult();
     batches.stream().map(p -> writeOneBatch(p, ts, tags, context)).forEach(sinkResult::merge);
-
+    if (sinkContext.flusher() instanceof AbstractBufferedFlusher<?>) {
+      separateFailuresOfEarlierWrites(sinkResult, events);
+    }
     return sinkResult;
+  }
+
+  /**
+   * A buffered flush also sends records of earlier writes. Their failures must not fail this write
+   * and dead-letter an unrelated input, so they move to the earlier-write failures.
+   */
+  private static void separateFailuresOfEarlierWrites(
+      SinkResult sinkResult, List<RecordFleakData> events) {
+    if (sinkResult.getFailureEvents().isEmpty()) {
+      return;
+    }
+    Set<RecordFleakData> written = Collections.newSetFromMap(new IdentityHashMap<>());
+    written.addAll(events);
+    Map<Boolean, List<ErrorOutput>> failuresByWrite =
+        sinkResult.getFailureEvents().stream()
+            .collect(Collectors.partitioningBy(error -> written.contains(error.inputEvent())));
+    sinkResult.setFailureEvents(new ArrayList<>(failuresByWrite.get(true)));
+    sinkResult.setEarlierWriteFailureEvents(new ArrayList<>(failuresByWrite.get(false)));
   }
 
   protected abstract int batchSize();

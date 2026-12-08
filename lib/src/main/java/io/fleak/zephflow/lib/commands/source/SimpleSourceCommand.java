@@ -105,6 +105,8 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         processFetchedData(
             convertedResults, sourceEventAcceptor, committer, dlqWriter, encoder, commitStrategy);
       }
+    } catch (DeliveryNotConfirmedException e) {
+      throw e;
     } catch (Exception e) {
       log.error("Fleak Source unexpected exception", e);
     } finally {
@@ -181,7 +183,12 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         new BatchEmittingConverter.Emitter() {
           @Override
           public void accept(List<RecordFleakData> batch) {
-            sourceEventAcceptor.accept(batch);
+            try {
+              sourceEventAcceptor.accept(batch);
+            } catch (PipelineTerminatedException e) {
+              stopForTerminatedPipeline();
+              throw e;
+            }
           }
 
           @Override
@@ -266,6 +273,9 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         }
         log.trace("Transformed data: {}", convertedResult.transformedData().size());
         sourceEventAcceptor.accept(convertedResult.transformedData());
+      } catch (PipelineTerminatedException e) {
+        stopForTerminatedPipeline();
+        return;
       } catch (Exception e) {
         log.debug(
             "failed to process {} records",
@@ -364,6 +374,12 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
   @Override
   public boolean confirmsDeliveryBeforeCommit() {
     return true;
+  }
+
+  /** Leaves the records in hand unacknowledged and uncommitted, to be read again. */
+  private void stopForTerminatedPipeline() {
+    log.info("Pipeline terminated; source {} stops without committing the records in hand", nodeId);
+    requestStop();
   }
 
   /** The fetch loop exits after the batch in hand; the thread running it releases resources. */

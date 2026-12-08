@@ -432,20 +432,27 @@ public class ChronicleStoreForward implements SinkStoreForward {
 
   @Override
   public void start(ReplayTarget target) {
-    this.replayTarget = target;
-    positionFromAck();
-    // Resume a backlog from a previous run before the sink does any direct write; if there is none,
-    // reclaim the empty queue the constructor just built (and any leftovers from a clean shutdown).
-    if (peekHasMore()) {
-      pendingRecords.set(countUnread());
-      buffering = true;
-      log.info("store-and-forward [{}] found a backlog on startup; resuming drain", nodeId);
-    } else {
-      teardownQueue();
+    // Under stateLock so a concurrent close either stops the worker or keeps it from starting.
+    synchronized (stateLock) {
+      if (closed) {
+        return;
+      }
+      this.replayTarget = target;
+      positionFromAck();
+      // Resume a backlog from a previous run before the sink does any direct write; if there is
+      // none, reclaim the empty queue the constructor just built (and any leftovers from a clean
+      // shutdown).
+      if (peekHasMore()) {
+        pendingRecords.set(countUnread());
+        buffering = true;
+        log.info("store-and-forward [{}] found a backlog on startup; resuming drain", nodeId);
+      } else {
+        teardownQueue();
+      }
+      worker = new Thread(this::drainLoop, "sink-store-forward-" + nodeId);
+      worker.setDaemon(true);
+      worker.start();
     }
-    worker = new Thread(this::drainLoop, "sink-store-forward-" + nodeId);
-    worker.setDaemon(true);
-    worker.start();
   }
 
   @Override
@@ -490,12 +497,20 @@ public class ChronicleStoreForward implements SinkStoreForward {
         return;
       }
       released = true;
-      // May already be null if the buffer drained back to DIRECT. Never delete files here: a
-      // still-buffering instance shut down must leave its undelivered records + ack for the next.
-      if (queue != null) {
-        queue.close();
+      try {
+        // May already be null if the buffer drained back to DIRECT. Never delete files here: a
+        // still-buffering instance shut down must leave its undelivered records + ack for the
+        // next.
+        if (queue != null) {
+          queue.close();
+        }
+      } finally {
+        releaseDir();
       }
     }
+  }
+
+  private void releaseDir() {
     try {
       dirLock.release();
     } catch (IOException e) {

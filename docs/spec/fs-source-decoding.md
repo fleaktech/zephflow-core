@@ -127,7 +127,8 @@ instead of reading a file that cannot be read (3.2); its value is empty too.
 | A terminal `Failed` of a whole document of 1 byte to 128 KiB | A record entry, as above, without the index, so a small bad document keeps its bytes as before. A whole document is a decoder outcome with `recordIndex` -1: json `object`, xml `document`, yaml `document`, protobuf `single`, avro `datum`, and the `encodingType`s JSON_OBJECT and XML. Other terminal `Failed`s, such as a CSV header with duplicate names or an unclosed CSV quote, are summary entries, as in the S3 realtime source |
 | Summary entry: `MALFORMED`, `OVERSIZED`, and a `CORRUPT_COMPRESSION` that does not end the file (an avro block's own codec) | Value: empty. Metadata: `__md_fs_source_urn`. Node: the source |
 | `CORRUPT_COMPRESSION` that ends the file: the file's compression is cut short (for example still being written), damaged, followed by extra bytes, or set wrongly | A read failure |
-| Read failure: a failed copy or open, a `SourceReadException`, a `CORRUPT_COMPRESSION` that ends the file, or any other exception while reading the file | No DLQ entry. Logged at error with what to check. The file ends early (3.1) and is counted as `read_error` |
+| A csv or text file with no compression configured that starts with a compression signature (the decoder's terminal `MALFORMED` with `UndeclaredCompressionException`) | A read failure, so the file is read again once the compression is set |
+| Read failure: a failed copy or open, a `SourceReadException`, a `CORRUPT_COMPRESSION` that ends the file, compressed csv or text with no compression configured, or any other exception while reading the file | No DLQ entry. Logged at error with what to check. The file ends early (3.1) and is counted as `read_error` |
 | Downstream failure: any exception from `accept`, such as a node failing a record while a DLQ is configured, or a node failing to initialize, with or without a DLQ | No DLQ entry, as before. Logged at error. The file ends early (3.1) and is counted as `downstream_error`. Without a DLQ, the runner drops and counts failed records without throwing, as before |
 | A parquet file that does not fit in `localSpoolMaxBytes` (3.2) | One entry, first line `FILE_TOO_LARGE <format> file`, value empty, metadata `__md_fs_source_urn`. The file is checkpointed as done |
 
@@ -323,16 +324,19 @@ old ones:
 10. **`chunkSizeBytes` has no effect.** Batches are bounded as in 3.4.
 11. **`skippedFileCount`** no longer has the reason `nothing_deserialized`, and `file_too_large`
     now means only a parquet file on a remote backend that does not fit in `localSpoolMaxBytes`.
-    **`deserializeFailureCount`** counts every outcome other than `Decoded` and a
-    `CORRUPT_COMPRESSION` that ends the file (a read failure). So an oversized line or a CSV header
+    **`deserializeFailureCount`** counts every outcome other than `Decoded`, a
+    `CORRUPT_COMPRESSION` that ends the file, and compressed csv or text with no compression
+    configured (both read failures). So an oversized line or a CSV header
     failure adds to it; before, an oversized line was a `file_too_large` skip.
 12. **`inputEventSizeCount`** is the end of the last record's byte span (the stored size for formats
     whose records have no spans, 0 for a file without records). For a file that ends early (3.1),
     it is the end of the last emitted record's span. Before, it was every decompressed byte read.
 
-13. **A compressed csv or text file with an empty `decoding` compression** fails as `MALFORMED`
-   (generic decoder spec 4.1) instead of giving garbage records. `encodingType` reads with `auto`
-   and is not affected.
+13. **A compressed csv or text file with an empty `decoding` compression** gives no records
+   instead of garbage records. The decoder refuses it with a terminal `MALFORMED` (generic decoder
+   spec 4.1), and FsSource handles that as a read failure (3.3): no DLQ entry, `read_error`, the
+   file is not checkpointed and is read again on every run, so it is read once the compression is
+   set. `encodingType` reads with `auto` and is not affected.
 ## 5. Compatibility
 
 - No code outside this repository uses the `fssource` classes, so removing `FsPayloadReader` and
@@ -452,14 +456,12 @@ The first plan is the version of this design that was agreed before implementati
 
   Writers should write under a temporary name and rename the file when it is complete, or
   `fileNameRegex` should exclude files in progress.
-- A compressed file that never decodes (damaged, followed by extra bytes, or with a wrong
-  compression setting) is read again on every run, and holds its bucket's watermark until it is
+- A compressed file that never decodes (damaged, followed by extra bytes, or with a wrong or
+  missing compression setting) is read again on every run, and holds its bucket's watermark until it is
   rewritten. The error log and `read_error` show it. When no other file of the run finishes (3.1),
   the run fails. If the runner retries a failed run, each attempt emits the batches decoded
   before the failure again and writes its record entries again. The old code did the same for its
-  read errors. A csv or text file with no compression configured that starts with a compression
-  signature is different: it fails as `MALFORMED`, gets a summary entry and is done, so correcting
-  the compression does not read it again. It must be uploaded under a new name.
+  read errors.
 - A run killed while copying can leave one copy of up to `localSpoolMaxBytes`. A copy in the
   working directory is removed only by a runner that deletes the task's working directory; a copy
   under `java.io.tmpdir` is never removed (6.1).

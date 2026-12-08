@@ -57,6 +57,12 @@ public abstract class ScalarSinkCommand extends OperatorCommand {
     EffectOutcome effectOutcome;
     Throwable invocationFailure;
 
+    /**
+     * Failures of records that earlier writes handed over and a buffered flush sent with this one.
+     * They are not failures of this write; the caller decides whom they belong to.
+     */
+    List<ErrorOutput> earlierWriteFailureEvents = new ArrayList<>();
+
     public SinkResult(int inputCount, int successCount, List<ErrorOutput> failureEvents) {
       this(inputCount, successCount, failureEvents, null, null);
     }
@@ -66,10 +72,20 @@ public abstract class ScalarSinkCommand extends OperatorCommand {
       this(inputCount, successCount, failureEvents, outcome, null);
     }
 
+    public SinkResult(
+        int inputCount,
+        int successCount,
+        List<ErrorOutput> failureEvents,
+        EffectOutcome outcome,
+        Throwable invocationFailure) {
+      this(inputCount, successCount, failureEvents, outcome, invocationFailure, new ArrayList<>());
+    }
+
     public void merge(SinkResult that) {
       this.inputCount += that.inputCount;
       this.successCount += that.successCount;
       this.failureEvents.addAll(that.failureEvents);
+      this.earlierWriteFailureEvents.addAll(that.earlierWriteFailureEvents);
       if (that.invocationFailure != null) {
         if (this.invocationFailure == null) this.invocationFailure = that.invocationFailure;
         else if (this.invocationFailure != that.invocationFailure)

@@ -29,6 +29,7 @@ import io.fleak.zephflow.lib.serdes.decode.DecodeOutcome;
 import io.fleak.zephflow.lib.serdes.decode.ErrorKind;
 import io.fleak.zephflow.lib.serdes.decode.RawSpan;
 import io.fleak.zephflow.lib.serdes.decode.SourceReadException;
+import io.fleak.zephflow.lib.serdes.decode.internal.UndeclaredCompressionException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -66,8 +67,9 @@ public final class UnitRun {
   /**
    * How a source handles failures.
    *
-   * @param endEarly whether a read failure, a downstream failure and a terminal {@code
-   *     CORRUPT_COMPRESSION} end the unit early, without its summaries, instead of being summarized
+   * @param endEarly whether a read failure, a downstream failure, a terminal {@code
+   *     CORRUPT_COMPRESSION} and compressed input with no compression configured end the unit
+   *     early, without its summaries, instead of being summarized
    * @param keepSmallDocuments whether a terminal {@code Failed} of a whole document (record index
    *     -1) is dead-lettered with its bytes when they fit, like a bad record
    * @param summarizeWithoutDlq whether, without a DLQ, bad records are counted into summaries and
@@ -109,7 +111,8 @@ public final class UnitRun {
   /**
    * Reading the unit failed; nothing more was emitted or written (an {@code endEarly} policy). The
    * input bytes counted are those through the last record emitted. {@code compression} is true when
-   * the unit's compression ended it (a terminal {@code CORRUPT_COMPRESSION}).
+   * the unit's compression ended it (a terminal {@code CORRUPT_COMPRESSION}, or compressed input
+   * with no compression configured).
    */
   public record ReadFailed(Exception error, boolean compression) implements End {}
 
@@ -247,9 +250,7 @@ public final class UnitRun {
       }
       case DecodeOutcome.Failed failed -> {
         track(failed.span());
-        if (settings.policy().endEarly()
-            && failed.terminal()
-            && failed.kind() == ErrorKind.CORRUPT_COMPRESSION) {
+        if (settings.policy().endEarly() && failed.terminal() && isCompressionFailure(failed)) {
           endedEarly = new ReadFailed(failed.error(), true);
           return false;
         }
@@ -286,6 +287,11 @@ public final class UnitRun {
       }
     }
     return endedEarly == null && !emitter.stopped();
+  }
+
+  private static boolean isCompressionFailure(DecodeOutcome.Failed failed) {
+    return failed.kind() == ErrorKind.CORRUPT_COMPRESSION
+        || failed.error() instanceof UndeclaredCompressionException;
   }
 
   /**

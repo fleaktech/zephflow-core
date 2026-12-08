@@ -168,6 +168,29 @@ class SimpleSourceCommandBatchEmittingTest {
   }
 
   @Test
+  void aTerminatedPipelineStopsTheSourceWithoutDeadLetteringOrCommittingTheRecord() {
+    when(fetcher.fetch()).thenReturn(List.of("a", "b", "c"));
+    when(fetcher.isExhausted()).thenReturn(true);
+    doAnswer(
+            invocation -> {
+              List<RecordFleakData> batch = invocation.getArgument(0);
+              Object id = batch.getFirst().unwrap().get("id");
+              events.add("accept " + id);
+              if ("b-1".equals(id)) {
+                throw new PipelineTerminatedException("Pipeline is terminated");
+              }
+              return null;
+            })
+        .when(acceptor)
+        .accept(anyList());
+
+    run(new TwoBatches());
+
+    assertEquals(List.of("accept a-1", "accept a-2", "ack a", "commit", "accept b-1"), events);
+    assertEquals(List.of(), dlq);
+  }
+
+  @Test
   void aStopDuringACommitLeavesTheNextRecordUnhandled() {
     when(fetcher.fetch()).thenReturn(List.of("a", "b"));
     when(fetcher.isExhausted()).thenReturn(true);
