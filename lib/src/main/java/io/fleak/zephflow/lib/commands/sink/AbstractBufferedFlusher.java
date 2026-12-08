@@ -254,6 +254,11 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     }
   }
 
+  @Override
+  public final void stopRetryingUntilDelivered() {
+    closing = true;
+  }
+
   /** Stops the timer-based flush scheduler. Call from subclass close(). */
   protected final synchronized void stopFlushTimer() {
     closing = true;

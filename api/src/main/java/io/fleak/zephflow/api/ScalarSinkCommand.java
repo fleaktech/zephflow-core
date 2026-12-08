@@ -47,6 +47,12 @@ public abstract class ScalarSinkCommand extends OperatorCommand {
   public abstract SinkResult writeToSink(
       List<RecordFleakData> events, @NonNull String callingUser, ExecutionContext context);
 
+  /**
+   * Called before the final flush at terminate: from then on a write gives up on a destination that
+   * is down within a bound, as a write at close does, instead of retrying until it is delivered.
+   */
+  public void stopRetryingUntilDelivered() {}
+
   @Data
   @NoArgsConstructor
   @AllArgsConstructor

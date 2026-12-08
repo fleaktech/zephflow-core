@@ -16,6 +16,7 @@ package io.fleak.zephflow.runner;
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_ENV;
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_SERVICE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
@@ -32,12 +33,21 @@ import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sample.SampleCommandFactory;
+import io.fleak.zephflow.lib.commands.sink.AbstractBufferedFlusher;
+import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
+import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
 import io.fleak.zephflow.runner.dag.Dag;
 import io.fleak.zephflow.runner.dag.Edge;
 import io.fleak.zephflow.runner.dag.Node;
+import java.io.IOException;
+import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -108,6 +118,48 @@ class TerminateFlushLossTest {
         new Outcome(errorCounts, errorLogs, deliveredSink.captured));
   }
 
+  record DownDestinationOutcome(List<Long> errorCounts, List<String> errorLogs, int sendAttempts) {}
+
+  @Test
+  void aBufferedSinkGivesUpOnADownDestinationDuringTheFinalFlush() {
+    List<Long> errorCounts = new CopyOnWriteArrayList<>();
+    DagRunCounters counters = mock(DagRunCounters.class);
+    doAnswer(
+            invocation -> {
+              errorCounts.add(invocation.getArgument(0));
+              return null;
+            })
+        .when(counters)
+        .increaseErrorEventCounter(anyLong(), any());
+    DownDestinationFlusher flusher = new DownDestinationFlusher();
+    NoSourceDagRunner runner =
+        new NoSourceDagRunner(
+            List.of(Edge.builder().from("source").to("sample").build()),
+            new Dag<>(
+                List.of(node("sample", sample("sample")), node("down", new BufferedSink(flusher))),
+                List.of(Edge.builder().from("sample").to("down").build())),
+            new MetricClientProvider.NoopMetricClientProvider(),
+            counters,
+            false);
+    runner.run(List.of(event("a"), event("a")), "user", RUN_CONFIG);
+    errorCounts.clear();
+
+    List<String> errorLogs;
+    try (ErrorLogCapture logs = new ErrorLogCapture()) {
+      assertTimeoutPreemptively(Duration.ofSeconds(10), runner::terminate);
+      errorLogs = logs.messages;
+    }
+
+    assertEquals(
+        new DownDestinationOutcome(
+            List.of(1L),
+            List.of(
+                "Final flush at termination lost output of node sample: delivery failed at node"
+                    + " down (records flushed: 1): Write failed: destination down"),
+            2),
+        new DownDestinationOutcome(errorCounts, errorLogs, flusher.sendAttempts.get()));
+  }
+
   private static RecordFleakData event(String host) {
     return (RecordFleakData) FleakData.wrap(Map.of("host", host));
   }
@@ -160,6 +212,89 @@ class TerminateFlushLossTest {
           events.size(),
           0,
           events.stream().map(event -> new ErrorOutput(event, "database down")).toList());
+    }
+  }
+
+  /** A destination that is down: every send fails with an error the sink retries. */
+  private static class DownDestinationFlusher extends AbstractBufferedFlusher<RecordFleakData> {
+    final AtomicInteger sendAttempts = new AtomicInteger();
+
+    DownDestinationFlusher() {
+      super(
+          null,
+          null,
+          "down",
+          new MetricClientProvider.NoopMetricClientProvider().counter("output", Map.of()),
+          new MetricClientProvider.NoopMetricClientProvider().counter("size", Map.of()),
+          new MetricClientProvider.NoopMetricClientProvider().counter("errors", Map.of()));
+      enableStoreForward(SinkStoreForward.noop(), failure -> true);
+    }
+
+    @Override
+    protected int getBatchSize() {
+      return 1;
+    }
+
+    @Override
+    protected long retryDelayMillis(int attempt) {
+      return 1;
+    }
+
+    @Override
+    protected SimpleSinkCommand.FlushResult doFlush(
+        List<Pair<RecordFleakData, RecordFleakData>> batch) throws IOException {
+      sendAttempts.incrementAndGet();
+      throw new IOException("destination down");
+    }
+
+    @Override
+    protected void ensureCanWriteRecord(RecordFleakData record) {}
+
+    @Override
+    public void close() {
+      stopFlushTimer();
+    }
+  }
+
+  private static class BufferedSink extends SimpleSinkCommand<RecordFleakData> {
+    private final DownDestinationFlusher flusher;
+
+    BufferedSink(DownDestinationFlusher flusher) {
+      super(
+          "down",
+          JobContext.builder()
+              .otherProperties(new HashMap<>())
+              .metricTags(Map.of(METRIC_TAG_SERVICE, "test", METRIC_TAG_ENV, "test"))
+              .build(),
+          null,
+          null);
+      this.flusher = flusher;
+    }
+
+    @Override
+    protected int batchSize() {
+      return 1;
+    }
+
+    @Override
+    public String commandName() {
+      return "downsink";
+    }
+
+    @Override
+    protected ExecutionContext createExecutionContext(
+        MetricClientProvider metricClientProvider,
+        JobContext jobContext,
+        CommandConfig commandConfig,
+        String nodeId) {
+      return new SinkExecutionContext<>(
+          flusher,
+          (event, timestamp) -> event,
+          metricClientProvider.counter("input", Map.of()),
+          metricClientProvider.counter("error", Map.of()),
+          metricClientProvider.counter("output", Map.of()),
+          metricClientProvider.counter("size", Map.of()),
+          metricClientProvider.counter("sinkError", Map.of()));
     }
   }
 

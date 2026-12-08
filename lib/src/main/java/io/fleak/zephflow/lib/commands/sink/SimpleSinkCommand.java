@@ -318,6 +318,13 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   }
 
   @Override
+  public void stopRetryingUntilDelivered() {
+    if (executionContext instanceof SinkExecutionContext<?> sinkContext) {
+      sinkContext.flusher().stopRetryingUntilDelivered();
+    }
+  }
+
+  @Override
   public void awaitDeliveryConfirmation() throws Exception {
     if (getExecutionContext() instanceof SinkExecutionContext<?> sinkContext) {
       sinkContext.flusher().awaitDeliveryConfirmation();
@@ -627,6 +634,9 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
 
     /** Moves records held in memory into the store so they stay ahead of newer stored input. */
     default void moveBufferedToStore() {}
+
+    /** See {@link ScalarSinkCommand#stopRetryingUntilDelivered}. */
+    default void stopRetryingUntilDelivered() {}
 
     /** Waits for writes that {@link #flush} returned before the target system confirmed. */
     default void awaitDeliveryConfirmation() throws Exception {}

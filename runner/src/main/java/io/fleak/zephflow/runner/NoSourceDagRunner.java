@@ -1088,6 +1088,11 @@ public class NoSourceDagRunner {
    * its sinks is lost: the traversal counts it as errors, and it is logged here.
    */
   private void flushAtTermination() {
+    for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
+      if (node.getNodeContent() instanceof ScalarSinkCommand sink) {
+        sink.stopRetryingUntilDelivered();
+      }
+    }
     String callingUser = Objects.requireNonNullElse(flushCallingUser, "");
     Map<String, String> tags = getCallingUserTagAndEventTags(callingUser, null);
     for (Node<OperatorCommand> node : endOfInputNodes) {
