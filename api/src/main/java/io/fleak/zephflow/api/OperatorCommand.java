@@ -37,6 +37,8 @@ public abstract class OperatorCommand implements Serializable {
   // Guards replacing and clearing executionContext, never creating it, so terminate does not wait
   // for a slow initialize.
   private final transient Object contextLock = new Object();
+  // Guarded by contextLock: a close of the kept context started and has not succeeded yet.
+  private transient boolean closeIncomplete;
 
   protected OperatorCommand(
       String nodeId,
@@ -144,14 +146,14 @@ public abstract class OperatorCommand implements Serializable {
 
   /**
    * Replaces the execution context with {@code replacement} unless {@link #terminate} or {@link
-   * #abort} closed {@code expected} since it was read.
+   * #abort} started closing {@code expected} since it was read.
    *
    * @return whether {@code replacement} was published; if not, the caller still owns it
    */
   protected final boolean replaceExecutionContext(
       ExecutionContext expected, ExecutionContext replacement) {
     synchronized (contextLock) {
-      if (executionContext != expected) {
+      if (closeIncomplete || executionContext != expected) {
         return false;
       }
       executionContext = replacement;
@@ -165,8 +167,10 @@ public abstract class OperatorCommand implements Serializable {
       if (executionContext == null) {
         return;
       }
+      closeIncomplete = true;
       executionContext.abort();
       executionContext = null;
+      closeIncomplete = false;
     }
   }
 
@@ -176,8 +180,10 @@ public abstract class OperatorCommand implements Serializable {
       if (executionContext == null) {
         return;
       }
+      closeIncomplete = true;
       executionContext.close();
       executionContext = null;
+      closeIncomplete = false;
     }
   }
 }

@@ -110,7 +110,10 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
       SinkExecutionContext<T> spilling = withSpillBuffer(context, metricClientProvider);
       if (!replaceExecutionContext(context, spilling)) {
         closeSpillBuffer(spilling.storeForward());
+        return;
       }
+      spilling.storeForward().start(records -> replaySpilled(records, context));
+      log.info("sink {} spills to disk after a flush slower than {} ms", nodeId, spillAfterMillis);
     }
   }
 
@@ -122,6 +125,7 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     }
   }
 
+  /** Wraps {@code context} with a disk buffer whose replay is not started yet. */
   private SinkExecutionContext<T> withSpillBuffer(
       SinkExecutionContext<T> context, MetricClientProvider metricClientProvider) {
     ConnectionFailureClassifier classifier = RETRY_EVERY_FAILURE;
@@ -145,8 +149,6 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
             drainChunk,
             maxRetries,
             classifier);
-    spillBuffer.start(records -> replaySpilled(records, context));
-    log.info("sink {} spills to disk after a flush slower than {} ms", nodeId, spillAfterMillis);
     return new SinkExecutionContext<>(
         context.flusher(),
         context.messagePreProcessor(),
