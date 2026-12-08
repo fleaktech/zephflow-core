@@ -477,6 +477,9 @@ The first plan is the version of this design that was agreed before implementati
 - A file is checkpointed only after its DLQ entries are uploaded, so the checkpoint waits for one
   DLQ upload when the file has entries. An entry whose upload fails after the writer's retries is
   counted as not written and the file is still checkpointed, as before.
+- A file is checkpointed only once the sinks have delivered its records. A sink that holds records
+  in memory (S3, Databricks, Splunk HEC) delays the checkpoint until it flushes them; a crash before
+  that reads the file again on the next run, so its records can reach the sink twice.
 - Several replicas on one machine each use up to `localSpoolMaxBytes` of its disk.
 - The memory limits of the S3 realtime spec 9 (tree documents near the limit, the DLQ writer's
   buffer) apply here too.
