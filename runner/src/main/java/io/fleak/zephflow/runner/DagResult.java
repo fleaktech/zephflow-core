@@ -43,6 +43,9 @@ public class DagResult {
   // the DLQ path can reliably fire regardless of runConfig. Null when the run had no failures.
   @JsonIgnore NodeFailure firstFailure;
 
+  /** The records that failed at each node, in the order the nodes first failed. */
+  @JsonIgnore Map<String, Long> failedRecordsByNode = new LinkedHashMap<>();
+
   void consolidateSinkResult() {
     sinkResultMap.forEach(
         (s, sinkResult) -> {
@@ -61,7 +64,8 @@ public class DagResult {
       List<ErrorOutput> failureEvents,
       DagRunCounters pipelineCounters) {
     if (CollectionUtils.isNotEmpty(failureEvents)) {
-      recordFailure(nodeId, commandName, failureEvents.getFirst().errorMessage());
+      recordFailure(
+          nodeId, commandName, failureEvents.getFirst().errorMessage(), failureEvents.size());
       Map<String, String> tags = new HashMap<>(callingUserTag);
       tags.put(METRIC_TAG_NODE_ID, nodeId);
       tags.put(METRIC_TAG_COMMAND_NAME, commandName);
@@ -79,8 +83,12 @@ public class DagResult {
     }
   }
 
-  /** Remembers the first node failure of the run; later failures don't overwrite it. */
-  void recordFailure(String nodeId, String commandName, String errorMessage) {
+  /**
+   * Remembers the first node failure of the run, which later failures don't overwrite, and counts
+   * the records that failed at the node.
+   */
+  void recordFailure(String nodeId, String commandName, String errorMessage, long failedRecords) {
+    failedRecordsByNode.merge(nodeId, failedRecords, Long::sum);
     if (firstFailure == null) {
       firstFailure = new NodeFailure(nodeId, commandName, errorMessage);
     }

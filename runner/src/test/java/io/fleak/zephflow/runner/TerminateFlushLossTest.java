@@ -81,10 +81,12 @@ class TerminateFlushLossTest {
                 List.of(
                     node("lostSample", sample("lostSample")),
                     node("failing", new FailingSinkCommand("failing")),
+                    node("alsoFailing", new FailingSinkCommand("alsoFailing")),
                     node("deliveredSample", sample("deliveredSample")),
                     node("delivered", deliveredSink)),
                 List.of(
                     Edge.builder().from("lostSample").to("failing").build(),
+                    Edge.builder().from("lostSample").to("alsoFailing").build(),
                     Edge.builder().from("deliveredSample").to("delivered").build())),
             new MetricClientProvider.NoopMetricClientProvider(),
             counters,
@@ -100,12 +102,32 @@ class TerminateFlushLossTest {
 
     assertEquals(
         new Outcome(
-            List.of(1L),
+            List.of(1L, 1L),
             List.of(
-                "Final flush at termination lost output of node lostSample: delivery failed at"
-                    + " node failing (records flushed: 1): database down"),
+                "Final flush at termination lost output of node lostSample: records flushed: 1,"
+                    + " records failed: 2 at nodes {failing=1, alsoFailing=1}: database down"),
             List.of(sampled("a", 3))),
         new Outcome(errorCounts, errorLogs, deliveredSink.captured));
+  }
+
+  @Test
+  void sinksAreToldToBoundTheirWritesBeforeTheFinalFlush() {
+    TerminationAwareSink sink = new TerminationAwareSink();
+    NoSourceDagRunner runner =
+        new NoSourceDagRunner(
+            List.of(Edge.builder().from("source").to("sample").build()),
+            new Dag<>(
+                List.of(node("sample", sample("sample")), node("sink", sink)),
+                List.of(Edge.builder().from("sample").to("sink").build())),
+            new MetricClientProvider.NoopMetricClientProvider(),
+            DagRunCounters.createPipelineCounters(
+                new MetricClientProvider.NoopMetricClientProvider(), Map.of()),
+            false);
+    runner.run(List.of(event("a")), "user", RUN_CONFIG);
+
+    runner.terminate();
+
+    assertEquals(List.of(false, true), sink.boundedAtEachWrite);
   }
 
   private static RecordFleakData event(String host) {
@@ -160,6 +182,27 @@ class TerminateFlushLossTest {
           events.size(),
           0,
           events.stream().map(event -> new ErrorOutput(event, "database down")).toList());
+    }
+  }
+
+  private static class TerminationAwareSink extends CapturingSinkCommand {
+    final List<Boolean> boundedAtEachWrite = new CopyOnWriteArrayList<>();
+    private volatile boolean bounded;
+
+    TerminationAwareSink() {
+      super("sink", null);
+    }
+
+    @Override
+    public void boundWritesForTermination() {
+      bounded = true;
+    }
+
+    @Override
+    public SinkResult writeToSink(
+        List<RecordFleakData> events, String callingUser, ExecutionContext context) {
+      boundedAtEachWrite.add(bounded);
+      return super.writeToSink(events, callingUser, context);
     }
   }
 

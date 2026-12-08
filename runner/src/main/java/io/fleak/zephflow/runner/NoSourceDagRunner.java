@@ -498,7 +498,8 @@ public class NoSourceDagRunner {
         processEvent(e.getTo(), currentNodeId, events, runContext);
       } catch (NodeExecutionException nee) {
         if (runContext.bounded != null) throw nee;
-        runContext.dagResult.recordFailure(nee.getNodeId(), nee.getCommandName(), nee.getMessage());
+        runContext.dagResult.recordFailure(
+            nee.getNodeId(), nee.getCommandName(), nee.getMessage(), events.size());
         Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
         tags.put(METRIC_TAG_NODE_ID, nee.getNodeId());
         tags.put(METRIC_TAG_COMMAND_NAME, nee.getCommandName());
@@ -934,7 +935,7 @@ public class NoSourceDagRunner {
               .flushAtEndOfInput(runContext.callingUser, command.getExecutionContext());
     } catch (Exception e) {
       log.error("end-of-input flush failed at node {}", nodeId, e);
-      runContext.dagResult.recordFailure(nodeId, command.commandName(), e.getMessage());
+      runContext.dagResult.recordFailure(nodeId, command.commandName(), e.getMessage(), 1);
       Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
       tags.put(METRIC_TAG_NODE_ID, nodeId);
       tags.put(METRIC_TAG_COMMAND_NAME, command.commandName());
@@ -1074,6 +1075,7 @@ public class NoSourceDagRunner {
     pipelineLock.lock();
     try {
       if (!endOfInputNodes.isEmpty()) {
+        boundSinkWritesForTermination();
         flushAtTermination();
       }
       closeAllCommands();
@@ -1087,6 +1089,19 @@ public class NoSourceDagRunner {
    * output. The source has committed the inputs behind this output, so output that does not reach
    * its sinks is lost: the traversal counts it as errors, and it is logged here.
    */
+  private void boundSinkWritesForTermination() {
+    for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
+      if (!(node.getNodeContent() instanceof ScalarSinkCommand sink) || !sink.isInitialized()) {
+        continue;
+      }
+      try {
+        sink.boundWritesForTermination();
+      } catch (RuntimeException e) {
+        log.error("failed to bound the writes of sink {} for termination", node.getId(), e);
+      }
+    }
+  }
+
   private void flushAtTermination() {
     String callingUser = Objects.requireNonNullElse(flushCallingUser, "");
     Map<String, String> tags = getCallingUserTagAndEventTags(callingUser, null);
@@ -1104,14 +1119,15 @@ public class NoSourceDagRunner {
         if (!runContext.dagResult.hasFailure()) {
           continue;
         }
-        DagResult.NodeFailure failure = runContext.dagResult.getFirstFailure();
+        Map<String, Long> failedRecordsByNode = runContext.dagResult.getFailedRecordsByNode();
         log.error(
-            "Final flush at termination lost output of node {}: delivery failed at node {}"
-                + " (records flushed: {}): {}",
+            "Final flush at termination lost output of node {}: records flushed: {},"
+                + " records failed: {} at nodes {}: {}",
             node.getId(),
-            failure.nodeId(),
             output.size(),
-            failure.errorMessage());
+            failedRecordsByNode.values().stream().mapToLong(Long::longValue).sum(),
+            failedRecordsByNode,
+            runContext.dagResult.getFirstFailure().errorMessage());
       } catch (Exception e) {
         log.error("Final flush at termination lost output of node {}", node.getId(), e);
       }
