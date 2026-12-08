@@ -21,6 +21,11 @@ import java.io.IOException;
 import java.sql.*;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 
@@ -28,11 +33,17 @@ import lombok.extern.slf4j.Slf4j;
 public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Object>> {
 
   /**
-   * How long a login, or a write waiting for the database's answer, may take before it fails. A
-   * database that stops answering would otherwise block the write, and the pipeline with it,
-   * indefinitely: PgJDBC sets no socket or login timeout by default.
+   * How long a login, or a write with its commit, may take before it fails, unless the connection
+   * has a network timeout of its own, such as a {@code socketTimeout} in the URL. A database that
+   * stops answering or reading would otherwise block the write, and the pipeline with it,
+   * indefinitely: PgJDBC sets no socket or login timeout by default, and no socket timeout bounds a
+   * send the server does not read.
    */
   static final Duration DESTINATION_TIMEOUT = Duration.ofMinutes(2);
+
+  private static final ScheduledExecutorService WRITE_DEADLINES =
+      Executors.newSingleThreadScheduledExecutor(
+          Thread.ofPlatform().daemon().name("jdbc-sink-write-deadline").factory());
 
   private final String jdbcUrl;
   private final String username;
@@ -44,6 +55,7 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
   private final Duration destinationTimeout;
 
   private Connection connection;
+  private Duration writeDeadline;
 
   public JdbcSinkFlusher(
       String jdbcUrl,
@@ -111,6 +123,24 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
     }
 
     ensureConnection();
+    Connection writing = connection;
+    AtomicBoolean aborted = new AtomicBoolean();
+    ScheduledFuture<?> deadline =
+        WRITE_DEADLINES.schedule(
+            () -> abort(writing, aborted), writeDeadline.toMillis(), TimeUnit.MILLISECONDS);
+    try {
+      return write(data, bounded);
+    } catch (Exception e) {
+      if (!aborted.get()) throw e;
+      throw new SQLTimeoutException(
+          "JDBC write did not finish within " + writeDeadline + "; the connection was aborted", e);
+    } finally {
+      deadline.cancel(false);
+    }
+  }
+
+  private SimpleSinkCommand.FlushResult write(List<Map<String, Object>> data, boolean bounded)
+      throws Exception {
     boolean originalAutoCommit = connection.getAutoCommit();
     connection.setAutoCommit(false);
     try {
@@ -167,12 +197,38 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
     if (connection != null && !connection.isClosed()) {
       return;
     }
-    connection = JdbcConnections.open(jdbcUrl, username, password, destinationTimeout);
+    Connection opened = JdbcConnections.open(jdbcUrl, username, password, destinationTimeout);
     try {
-      connection.setNetworkTimeout(Runnable::run, (int) destinationTimeout.toMillis());
+      writeDeadline = networkTimeoutOrDefault(opened);
+    } catch (SQLException | RuntimeException e) {
+      try {
+        opened.close();
+      } catch (SQLException closeFailure) {
+        e.addSuppressed(closeFailure);
+      }
+      throw e;
+    }
+    connection = opened;
+  }
+
+  private Duration networkTimeoutOrDefault(Connection opened) throws SQLException {
+    try {
+      int networkTimeoutMillis = opened.getNetworkTimeout();
+      return networkTimeoutMillis > 0
+          ? Duration.ofMillis(networkTimeoutMillis)
+          : destinationTimeout;
     } catch (SQLFeatureNotSupportedException e) {
-      log.warn(
-          "JDBC driver sets no network timeout; a database that stops answering blocks writes");
+      return destinationTimeout;
+    }
+  }
+
+  /** Closes the connection under a write that is past its deadline, so the write fails. */
+  private static void abort(Connection writing, AtomicBoolean aborted) {
+    aborted.set(true);
+    try {
+      writing.abort(Runnable::run);
+    } catch (SQLException | RuntimeException e) {
+      log.warn("Failed to abort a JDBC write past its deadline", e);
     }
   }
 

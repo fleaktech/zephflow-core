@@ -21,6 +21,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
@@ -36,7 +37,38 @@ public final class JdbcConnections {
 
   private static final String POSTGRESQL_PREFIX = "jdbc:postgresql:";
   private static final Set<String> POSTGRESQL_SECRET_PARAMETERS = Set.of("password", "sslpassword");
-  private static final String POSTGRESQL_LOGIN_TIMEOUT = "loginTimeout";
+
+  /**
+   * Driver properties that bound a login to a server that accepts the connection but never answers
+   * it: PgJDBC, MySQL Connector/J, MariaDB Connector/J and Oracle's thin driver wait for the
+   * server's answer without a read timeout by default, and Oracle's CONNECT_TIMEOUT does not end
+   * that wait. SQL Server already bounds its login at 15 s.
+   */
+  private static final List<LoginTimeoutProperty> LOGIN_TIMEOUT_PROPERTIES =
+      List.of(
+          new LoginTimeoutProperty(POSTGRESQL_PREFIX, "loginTimeout", "logintimeout", true),
+          new LoginTimeoutProperty("jdbc:mysql:", "connectTimeout", "connecttimeout", false),
+          new LoginTimeoutProperty("jdbc:mysql:", "socketTimeout", "sockettimeout", false),
+          new LoginTimeoutProperty("jdbc:mariadb:", "connectTimeout", "connecttimeout", false),
+          new LoginTimeoutProperty("jdbc:mariadb:", "socketTimeout", "sockettimeout", false),
+          new LoginTimeoutProperty(
+              "jdbc:oracle:", "oracle.jdbc.ReadTimeout", "readtimeout", false));
+
+  /**
+   * A timeout property of the drivers whose URLs start with {@code urlPrefix}; a URL that mentions
+   * {@code urlMarker}, in any case, sets it itself.
+   */
+  private record LoginTimeoutProperty(
+      String urlPrefix, String name, String urlMarker, boolean inSeconds) {
+
+    boolean appliesTo(String jdbcUrl) {
+      return jdbcUrl.startsWith(urlPrefix) && !jdbcUrl.toLowerCase(Locale.ROOT).contains(urlMarker);
+    }
+
+    String value(Duration timeout) {
+      return String.valueOf(inSeconds ? timeout.toSeconds() : timeout.toMillis());
+    }
+  }
 
   private JdbcConnections() {}
 
@@ -50,14 +82,17 @@ public final class JdbcConnections {
   }
 
   /**
-   * As {@link #open(String, String, String)}, but a PostgreSQL server that does not complete the
-   * login within {@code loginTimeout} fails the connection. A {@code loginTimeout} in the URL wins.
+   * As {@link #open(String, String, String)}, but a PostgreSQL, MySQL, MariaDB or Oracle server
+   * that does not complete the login within {@code loginTimeout} fails the connection. A timeout
+   * the URL sets wins.
    */
   public static Connection open(
       String jdbcUrl, String username, String password, Duration loginTimeout) throws SQLException {
     Properties properties = credentials(username, password);
-    if (jdbcUrl.startsWith(POSTGRESQL_PREFIX)) {
-      properties.setProperty(POSTGRESQL_LOGIN_TIMEOUT, String.valueOf(loginTimeout.toSeconds()));
+    for (LoginTimeoutProperty property : LOGIN_TIMEOUT_PROPERTIES) {
+      if (property.appliesTo(jdbcUrl)) {
+        properties.setProperty(property.name(), property.value(loginTimeout));
+      }
     }
     return open(jdbcUrl, properties);
   }
