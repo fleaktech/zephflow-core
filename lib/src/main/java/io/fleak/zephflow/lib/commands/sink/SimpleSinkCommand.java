@@ -557,11 +557,13 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
               > TimeUnit.MILLISECONDS.toNanos(spillAfterMillis)) {
         spillNextBatch = true;
       }
+    } catch (TerminationDeadlineException cutShort) {
+      flushResult = failedFlush(preparedInputEvents, cutShort);
     } catch (Exception e) {
       // Connectivity failure with store-and-forward enrolled: persist the prepared records to local
       // storage instead of dropping them. Only records that preprocessed successfully are buffered;
       // preprocess errors stay on the normal error path.
-      if (!(e instanceof TerminationDeadlineException) && storeForward.shouldBuffer(e)) {
+      if (storeForward.shouldBuffer(e)) {
         return bufferToDisk(
             batch,
             preparedInputEvents,
@@ -570,13 +572,7 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
             callingUserTag,
             sinkContext);
       }
-      log.debug("failed to write to sink", e);
-      // if error is thrown, it's a complete failure
-      List<ErrorOutput> error =
-          preparedInputEvents.rawAndPreparedList().stream()
-              .map(pair -> new ErrorOutput(pair.getKey(), e.getMessage()))
-              .toList();
-      flushResult = new FlushResult(0, 0, error);
+      flushResult = failedFlush(preparedInputEvents, e);
     }
     errorOutputs.addAll(flushResult.errorOutputList);
     sinkContext.sinkOutputCounter().increase(flushResult.successCount, callingUserTag);
@@ -584,6 +580,16 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     SinkResult sinkResult = new SinkResult(batch.size(), flushResult.successCount, errorOutputs);
     countSinkErrors(sinkContext.sinkErrorCounter(), errorOutputs, callingUserTag);
     return sinkResult;
+  }
+
+  /** A write that threw failed as a whole: every prepared record is an error. */
+  private FlushResult failedFlush(PreparedInputEvents<T> preparedInputEvents, Exception failure) {
+    log.debug("failed to write to sink", failure);
+    List<ErrorOutput> error =
+        preparedInputEvents.rawAndPreparedList().stream()
+            .map(pair -> new ErrorOutput(pair.getKey(), failure.getMessage()))
+            .toList();
+    return new FlushResult(0, 0, error);
   }
 
   private static final String METRIC_NAME_STORE_FORWARD_BUFFERED = "store_forward_buffered_count";
