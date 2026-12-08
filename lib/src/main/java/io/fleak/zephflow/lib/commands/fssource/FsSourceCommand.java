@@ -408,6 +408,10 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
                     pending.timestamp(),
                     ceilingByBucket.getOrDefault(bucket, Instant.MAX));
         checkpointByBucket.put(bucket, updated);
+        // The file's dead letters are stored before the checkpoint passes it
+        if (executionContext.dlqWriter != null) {
+          executionContext.dlqWriter.flush();
+        }
         FsCheckpointStore.save(
             executionContext.checkpointClient, sourceIdByBucket.get(bucket), updated);
       }
