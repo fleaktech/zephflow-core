@@ -88,7 +88,7 @@ class FsSourceCommandDeliveryTest {
     killed.onAccept = value -> killed.killIf(value.equals("b"));
 
     assertThrows(WorkerKilled.class, () -> run(dir, killed));
-    assertFalse(isCheckpointed("evt_1.log"), "evt_1 was never delivered");
+    assertFalse(isCheckpointed(1), "evt_1 was never delivered");
 
     BufferingSink next = new BufferingSink();
     run(dir, next);
@@ -106,8 +106,8 @@ class FsSourceCommandDeliveryTest {
             sink.flush();
           }
           if (value.equals("c")) {
-            checkpointedWhileReadingC.add(isCheckpointed("evt_1.log"));
-            checkpointedWhileReadingC.add(isCheckpointed("evt_2.log"));
+            checkpointedWhileReadingC.add(isCheckpointed(1));
+            checkpointedWhileReadingC.add(isCheckpointed(2));
           }
         };
 
@@ -117,7 +117,7 @@ class FsSourceCommandDeliveryTest {
         List.of(true, false),
         checkpointedWhileReadingC,
         "evt_1 was delivered by the flush during evt_2; evt_2 was still held");
-    assertTrue(isCheckpointed("evt_3.log"));
+    assertTrue(isCheckpointed(3));
   }
 
   @Test
@@ -129,7 +129,7 @@ class FsSourceCommandDeliveryTest {
 
     assertEquals(1, sink.flushes, "one flush at the end of the run, not one per file");
     assertEquals(List.of("a", "b", "c"), sink.delivered);
-    assertTrue(isCheckpointed("evt_1.log") && isCheckpointed("evt_3.log"));
+    assertTrue(isCheckpointed(1) && isCheckpointed(3));
   }
 
   @Test
@@ -156,21 +156,31 @@ class FsSourceCommandDeliveryTest {
       Thread.sleep(10);
     }
     assertEquals(List.of("a"), sink.delivered);
-    assertTrue(isCheckpointed("evt_1.log"));
+    assertTrue(isCheckpointed(1));
 
     command.requestStop();
     thread.join(10_000);
     assertFalse(thread.isAlive());
   }
 
+  /**
+   * Writes the n-th value to {@code evt_<n>_at_0.log}. Every file has the same timestamp (0), so a
+   * bucket's watermark never moves past a checkpointed file and the file stays listed in its
+   * checkpoint, whichever bucket the random temp path hashes it to. Files of equal timestamp are
+   * read in name order.
+   */
   private static void writeFiles(Path dir, String... values) throws Exception {
     for (int i = 0; i < values.length; i++) {
-      Files.writeString(dir.resolve("evt_" + (i + 1) + ".log"), "{\"v\":\"" + values[i] + "\"}");
+      Files.writeString(dir.resolve(fileName(i + 1)), "{\"v\":\"" + values[i] + "\"}");
     }
   }
 
-  private boolean isCheckpointed(String fileName) {
-    return store.values().stream().anyMatch(body -> body.contains(fileName));
+  private static String fileName(int fileNumber) {
+    return "evt_" + fileNumber + "_at_0.log";
+  }
+
+  private boolean isCheckpointed(int fileNumber) {
+    return store.values().stream().anyMatch(body -> body.contains(fileName(fileNumber)));
   }
 
   private FsSourceCommand newCommand(Path dir) {
@@ -186,7 +196,7 @@ class FsSourceCommandDeliveryTest {
             "root",
             dir.toUri().toString(),
             "fileNameRegex",
-            "evt_(?<ts>\\d+)\\.log",
+            "evt_\\d+_at_(?<ts>\\d+)\\.log",
             "decoding",
             Decodings.autoCompressionConfig(Decodings.JSON_LINES)));
     command.initialize(new MetricClientProvider.NoopMetricClientProvider());
