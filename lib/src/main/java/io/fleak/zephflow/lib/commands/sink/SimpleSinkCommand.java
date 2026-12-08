@@ -257,9 +257,9 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   }
 
   @Override
-  public void boundWritesForTermination() {
+  public void prepareForTermination() {
     if (executionContext instanceof SinkExecutionContext<?> sinkContext) {
-      sinkContext.flusher().boundWritesForTermination();
+      sinkContext.flusher().prepareForTermination();
     }
   }
 
@@ -322,13 +322,6 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   /** Whether flushes may return before delivery is confirmed; read when creating the context. */
   protected boolean isDeliveryConfirmationDeferred() {
     return deliveryConfirmationDeferred;
-  }
-
-  @Override
-  public void stopRetryingUntilDelivered() {
-    if (executionContext instanceof SinkExecutionContext<?> sinkContext) {
-      sinkContext.flusher().stopRetryingUntilDelivered();
-    }
   }
 
   @Override
@@ -639,17 +632,11 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
       return flush(events, metricTags);
     }
 
-    /**
-     * From now on, a write that waits indefinitely for the destination must fail instead; see
-     * {@link ScalarSinkCommand#boundWritesForTermination}.
-     */
-    default void boundWritesForTermination() {}
+    /** See {@link ScalarSinkCommand#prepareForTermination}. */
+    default void prepareForTermination() {}
 
     /** Moves records held in memory into the store so they stay ahead of newer stored input. */
     default void moveBufferedToStore() {}
-
-    /** See {@link ScalarSinkCommand#stopRetryingUntilDelivered}. */
-    default void stopRetryingUntilDelivered() {}
 
     /** Waits for writes that {@link #flush} returned before the target system confirmed. */
     default void awaitDeliveryConfirmation() throws Exception {}

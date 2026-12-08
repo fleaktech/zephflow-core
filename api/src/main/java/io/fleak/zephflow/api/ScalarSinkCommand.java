@@ -48,17 +48,12 @@ public abstract class ScalarSinkCommand extends OperatorCommand {
       List<RecordFleakData> events, @NonNull String callingUser, ExecutionContext context);
 
   /**
-   * Called before the final flush at terminate: from then on a write gives up on a destination that
-   * is down within a bound, as a write at close does, instead of retrying until it is delivered.
+   * Called once when the pipeline terminates, before it waits for the running batch and before its
+   * final flush, possibly from a thread other than the writing one. From then on a write fails
+   * within a bound instead of retrying or waiting indefinitely for a destination that is down or
+   * stops answering, as a write at close does.
    */
-  public void stopRetryingUntilDelivered() {}
-
-  /**
-   * Called when the pipeline terminates, before its final flush. From then on a write must fail
-   * rather than wait indefinitely for a destination that stops answering: the terminating thread
-   * holds the pipeline lock while it writes.
-   */
-  public void boundWritesForTermination() {}
+  public void prepareForTermination() {}
 
   @Data
   @NoArgsConstructor

@@ -17,6 +17,7 @@ import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_ENV;
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_SERVICE;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
@@ -46,6 +47,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.logging.log4j.Level;
@@ -121,7 +127,7 @@ class TerminateFlushLossTest {
   }
 
   @Test
-  void sinksAreToldToBoundTheirWritesBeforeTheFinalFlush() {
+  void sinksArePreparedForTerminationBeforeTheFinalFlush() {
     TerminationAwareSink sink = new TerminationAwareSink();
     NoSourceDagRunner runner =
         new NoSourceDagRunner(
@@ -153,7 +159,7 @@ class TerminateFlushLossTest {
             })
         .when(counters)
         .increaseErrorEventCounter(anyLong(), any());
-    DownDestinationFlusher flusher = new DownDestinationFlusher();
+    DownDestinationFlusher flusher = new DownDestinationFlusher(1);
     NoSourceDagRunner runner =
         new NoSourceDagRunner(
             List.of(Edge.builder().from("source").to("sample").build()),
@@ -180,6 +186,64 @@ class TerminateFlushLossTest {
                     + " 1) at nodes down (1): Write failed: destination down"),
             2),
         new DownDestinationOutcome(errorCounts, errorLogs, flusher.sendAttempts.get()));
+  }
+
+  @Test
+  void terminateStopsABatchThatIsRetryingADownDestination() throws Exception {
+    DownDestinationFlusher flusher = new DownDestinationFlusher(60_000);
+    NoSourceDagRunner runner =
+        new NoSourceDagRunner(
+            List.of(
+                Edge.builder().from("source").to("sample").build(),
+                Edge.builder().from("source").to("down").build()),
+            new Dag<>(
+                List.of(node("sample", sample("sample")), node("down", new BufferedSink(flusher))),
+                List.of()),
+            new MetricClientProvider.NoopMetricClientProvider(),
+            mock(DagRunCounters.class),
+            false);
+    ExecutorService batchThread = Executors.newSingleThreadExecutor();
+    try {
+      Future<?> batch =
+          batchThread.submit(() -> runner.run(List.of(event("a")), "user", RUN_CONFIG));
+      assertTrue(flusher.firstAttempt.await(10, TimeUnit.SECONDS), "the batch never sent");
+
+      assertTimeoutPreemptively(Duration.ofSeconds(10), runner::terminate);
+
+      batch.get(10, TimeUnit.SECONDS);
+    } finally {
+      batchThread.shutdownNow();
+    }
+  }
+
+  @Test
+  void aSinkFailingToPrepareForTerminationDoesNotStopTheOthersOrTheClose() {
+    ThrowingPrepareSink throwingSink = new ThrowingPrepareSink();
+    TerminationAwareSink preparedSink = new TerminationAwareSink();
+    NoSourceDagRunner runner =
+        new NoSourceDagRunner(
+            List.of(Edge.builder().from("source").to("sample").build()),
+            new Dag<>(
+                List.of(
+                    node("sample", sample("sample")),
+                    node("throwing", throwingSink),
+                    node("sink", preparedSink)),
+                List.of(
+                    Edge.builder().from("sample").to("throwing").build(),
+                    Edge.builder().from("sample").to("sink").build())),
+            new MetricClientProvider.NoopMetricClientProvider(),
+            mock(DagRunCounters.class),
+            false);
+    runner.run(List.of(event("a")), "user", RUN_CONFIG);
+
+    runner.terminate();
+
+    assertEquals(
+        List.of(false, false, List.of(false, true)),
+        List.of(
+            throwingSink.isInitialized(),
+            preparedSink.isInitialized(),
+            preparedSink.boundedAtEachWrite));
   }
 
   private static RecordFleakData event(String host) {
@@ -246,7 +310,7 @@ class TerminateFlushLossTest {
     }
 
     @Override
-    public void boundWritesForTermination() {
+    public void prepareForTermination() {
       bounded = true;
     }
 
@@ -258,11 +322,24 @@ class TerminateFlushLossTest {
     }
   }
 
+  private static class ThrowingPrepareSink extends CapturingSinkCommand {
+    ThrowingPrepareSink() {
+      super("throwing", null);
+    }
+
+    @Override
+    public void prepareForTermination() {
+      throw new IllegalStateException("cannot prepare");
+    }
+  }
+
   /** A destination that is down: every send fails with an error the sink retries. */
   private static class DownDestinationFlusher extends AbstractBufferedFlusher<RecordFleakData> {
     final AtomicInteger sendAttempts = new AtomicInteger();
+    final CountDownLatch firstAttempt = new CountDownLatch(1);
+    private final long retryDelayMillis;
 
-    DownDestinationFlusher() {
+    DownDestinationFlusher(long retryDelayMillis) {
       super(
           null,
           null,
@@ -271,6 +348,7 @@ class TerminateFlushLossTest {
           new MetricClientProvider.NoopMetricClientProvider().counter("size", Map.of()),
           new MetricClientProvider.NoopMetricClientProvider().counter("errors", Map.of()));
       enableStoreForward(SinkStoreForward.noop(), failure -> true);
+      this.retryDelayMillis = retryDelayMillis;
     }
 
     @Override
@@ -280,13 +358,14 @@ class TerminateFlushLossTest {
 
     @Override
     protected long retryDelayMillis(int attempt) {
-      return 1;
+      return retryDelayMillis;
     }
 
     @Override
     protected SimpleSinkCommand.FlushResult doFlush(
         List<Pair<RecordFleakData, RecordFleakData>> batch) throws IOException {
       sendAttempts.incrementAndGet();
+      firstAttempt.countDown();
       throw new IOException("destination down");
     }
 

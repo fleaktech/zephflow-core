@@ -1036,6 +1036,8 @@ public class NoSourceDagRunner {
     if (!terminated.compareAndSet(false, true)) {
       return;
     }
+    // Before waiting for the running batch or tick, so a write retrying a down destination gives up
+    prepareSinksForTermination();
     // Stop the timer first (no concurrent flush), then emit all pending output (remaining windows,
     // incomplete sample groups) while sinks are still open, and only then close the commands.
     stopFlushScheduler();
@@ -1049,7 +1051,6 @@ public class NoSourceDagRunner {
     pipelineLock.lock();
     try {
       if (!endOfInputNodes.isEmpty()) {
-        boundSinkWritesForTermination();
         flushAtTermination();
       }
       closeAllCommands();
@@ -1058,25 +1059,20 @@ public class NoSourceDagRunner {
     }
   }
 
-  private void boundSinkWritesForTermination() {
+  private void prepareSinksForTermination() {
     for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
       if (!(node.getNodeContent() instanceof ScalarSinkCommand sink) || !sink.isInitialized()) {
         continue;
       }
       try {
-        sink.boundWritesForTermination();
+        sink.prepareForTermination();
       } catch (RuntimeException e) {
-        log.error("failed to bound the writes of sink {} for termination", node.getId(), e);
+        log.error("failed to prepare sink {} for termination", node.getId(), e);
       }
     }
   }
 
   private void flushAtTermination() {
-    for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
-      if (node.getNodeContent() instanceof ScalarSinkCommand sink) {
-        sink.stopRetryingUntilDelivered();
-      }
-    }
     flushEachReportingLoss(endOfInputNodes, END_OF_INPUT_FLUSH, "Final flush at termination");
   }
 

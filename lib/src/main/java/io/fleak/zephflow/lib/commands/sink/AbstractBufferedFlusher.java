@@ -32,6 +32,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.tuple.Pair;
@@ -66,6 +68,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   private volatile SinkStoreForward storeForward = SinkStoreForward.noop();
   private volatile DestinationFailureClassifier destinationFailureClassifier;
   private volatile boolean closing;
+  private final CountDownLatch closingSignal = new CountDownLatch(1);
   private volatile FleakCounter writeFailureCounter;
   // flushNow replays records a store already holds, so that store's loop owns the retrying
   private final ThreadLocal<Boolean> replaying = ThreadLocal.withInitial(() -> false);
@@ -255,13 +258,19 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   }
 
   @Override
-  public final void stopRetryingUntilDelivered() {
+  public final void prepareForTermination() {
+    startClosing();
+  }
+
+  /** Stops retrying, and wakes a send waiting to retry so it gives up now. */
+  private void startClosing() {
     closing = true;
+    closingSignal.countDown();
   }
 
   /** Stops the timer-based flush scheduler. Call from subclass close(). */
   protected final synchronized void stopFlushTimer() {
-    closing = true;
+    startClosing();
     if (bufferedWriter != null) {
       bufferedWriter.close();
     }
@@ -550,7 +559,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
 
   @Override
   public void abort() throws java.io.IOException {
-    closing = true;
+    startClosing();
     discardPendingRecords();
     close();
   }
@@ -802,8 +811,8 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   }
 
   /**
-   * Logs the failed attempt and sleeps the backoff. Rethrows {@code failure} with the interrupt
-   * flag set when the sleep is interrupted.
+   * Logs the failed attempt and waits the backoff. Rethrows {@code failure} when the flusher starts
+   * closing during the wait, or with the interrupt flag set when the wait is interrupted.
    */
   protected final <E extends Exception> void awaitRetry(int attempt, E failure) throws E {
     long delayMs = retryDelayMillis(attempt);
@@ -813,10 +822,14 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
         attempt,
         delayMs,
         getExceptionMessage(failure));
+    boolean closingStarted;
     try {
-      Thread.sleep(delayMs);
+      closingStarted = closingSignal.await(delayMs, TimeUnit.MILLISECONDS);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
+      throw failure;
+    }
+    if (closingStarted) {
       throw failure;
     }
   }

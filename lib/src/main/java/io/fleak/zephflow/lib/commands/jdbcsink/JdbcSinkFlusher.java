@@ -193,7 +193,7 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
   }
 
   @Override
-  public void boundWritesForTermination() {
+  public void prepareForTermination() {
     writesBounded = true;
   }
 

@@ -352,7 +352,7 @@ class JdbcSinkFlusherHungDatabaseTest {
 
   private static JdbcSinkFlusher terminatingFlusher(String jdbcUrl, Duration timeout) {
     JdbcSinkFlusher flusher = flusher(jdbcUrl, timeout);
-    flusher.boundWritesForTermination();
+    flusher.prepareForTermination();
     return flusher;
   }
 
