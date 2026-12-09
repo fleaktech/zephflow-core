@@ -742,7 +742,11 @@ public class ChronicleStoreForward implements SinkStoreForward {
     String index = afterDelivered ? token.substring(ACK_AFTER_PREFIX.length()) : token;
     try {
       if (!tailer.moveToIndex(Long.parseLong(index))) {
-        log.warn("store-and-forward [{}] could not seek to ack index {}", nodeId, token);
+        log.warn(
+            "store-and-forward [{}] could not seek to ack index {}; replaying from the start",
+            nodeId,
+            token);
+        tailer.toStart(); // a failed seek can leave the tailer past records still on disk
         return;
       }
     } catch (NumberFormatException e) {

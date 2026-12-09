@@ -780,6 +780,33 @@ class ChronicleStoreForwardTest {
   }
 
   @Test
+  void anAckThatCannotBeFoundReplaysTheQueueFromItsStart(@TempDir Path dir) throws Exception {
+    try (ChronicleStoreForward first =
+        new ChronicleStoreForward(config(dir, 1_000_000, 1), IO_IS_CONNECTION, null, null, null)) {
+      AtomicBoolean deliveredFirst = new AtomicBoolean(false);
+      first.start(
+          records -> {
+            if (!deliveredFirst.compareAndSet(false, true)) {
+              throw new IOException("down for the rest of the first run");
+            }
+          });
+      first.offer(List.of(record("a"), record("b")));
+      await(() -> first.pendingRecords() == 1);
+    }
+    Path ackFile = dir.resolve(ChronicleStoreForward.ACK_FILE_NAME);
+    long undeliveredIndex = Long.parseLong(Files.readString(ackFile).trim());
+    Files.writeString(ackFile, "after:" + (undeliveredIndex + 100));
+
+    List<RecordFleakData> delivered = new CopyOnWriteArrayList<>();
+    try (ChronicleStoreForward second =
+        new ChronicleStoreForward(config(dir, 1_000_000, 10), IO_IS_CONNECTION, null, null, null)) {
+      second.start(delivered::addAll);
+      await(() -> !second.isBuffering());
+      assertEquals(List.of("a", "b"), values(delivered));
+    }
+  }
+
+  @Test
   void offerReportsRecordsNotStoredWhenBufferCannotBeReopened(@TempDir Path dir) throws Exception {
     ChronicleStoreForward sf =
         new ChronicleStoreForward(config(dir, 1_000_000, 10), IO_IS_CONNECTION, null, null, null);
