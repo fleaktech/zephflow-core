@@ -38,6 +38,7 @@ import io.fleak.zephflow.runner.dag.Dag;
 import io.fleak.zephflow.runner.dag.Edge;
 import io.fleak.zephflow.runner.dag.Node;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.commons.collections4.MapUtils;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -1559,5 +1560,41 @@ class NoSourceDagRunnerTest {
 
     assertEquals(SINK_ID, thrown.getNodeId());
     assertSame(notAcknowledged, thrown.getCause());
+  }
+
+  record UnconfirmedDelivery(String nodeId, String reason) {}
+
+  @Test
+  void markDelivery_failsOnceTheSinksAreClosed() throws Exception {
+    ScalarSinkCommand barrierSink =
+        mock(ScalarSinkCommand.class, withSettings().extraInterfaces(CommitBarrierSink.class));
+    AtomicBoolean initialized = new AtomicBoolean(true);
+    when(barrierSink.isInitialized()).thenAnswer(invocation -> initialized.get());
+    doAnswer(
+            invocation -> {
+              initialized.set(false);
+              return null;
+            })
+        .when(barrierSink)
+        .terminate();
+    Dag<OperatorCommand> dag =
+        new Dag<>(
+            List.of(Node.<OperatorCommand>builder().id(SINK_ID).nodeContent(barrierSink).build()),
+            List.of());
+    noSourceDagRunner =
+        new NoSourceDagRunner(
+            List.of(Edge.builder().from(SOURCE_NODE_ID).to(SINK_ID).build()),
+            dag,
+            mockMetricProvider,
+            mockCounters,
+            false);
+    noSourceDagRunner.terminate();
+
+    DeliveryNotConfirmedException thrown =
+        assertThrows(DeliveryNotConfirmedException.class, noSourceDagRunner::markDelivery);
+
+    assertEquals(
+        new UnconfirmedDelivery(SINK_ID, "The sink was closed"),
+        new UnconfirmedDelivery(thrown.getNodeId(), thrown.getCause().getMessage()));
   }
 }
