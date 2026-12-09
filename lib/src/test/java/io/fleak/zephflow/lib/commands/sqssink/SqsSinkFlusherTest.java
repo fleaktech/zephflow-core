@@ -204,6 +204,7 @@ class SqsSinkFlusherTest {
     when(sqsClient.sendMessageBatch(any(SendMessageBatchRequest.class)))
         .thenReturn(
             SendMessageBatchResponse.builder()
+                .successful(SendMessageBatchResultEntry.builder().id("2").messageId("m2").build())
                 .failed(
                     entryFailure("0", "InternalError", false),
                     entryFailure("1", "InvalidMessageContents", true))
@@ -212,7 +213,7 @@ class SqsSinkFlusherTest {
     DestinationFailureException failure =
         assertThrows(
             DestinationFailureException.class,
-            () -> flusher.flushNow(prepared("a", "b"), Map.of()));
+            () -> flusher.flushNow(prepared("a", "b", "c"), Map.of()));
 
     assertEquals(
         new Failure(
@@ -242,6 +243,33 @@ class SqsSinkFlusherTest {
                 new ErrorOutput(
                     event("b"), "SQS batch send failed: InvalidMessageContents - failed"))),
         result);
+  }
+
+  @Test
+  void flushNowReturnsABatchSqsRejectsForItsSize() {
+    when(sqsClient.sendMessageBatch(any(SendMessageBatchRequest.class)))
+        .thenThrow(BatchRequestTooLongException.builder().message("batch too long").build());
+
+    SimpleSinkCommand.FlushResult result = flusher.flushNow(prepared("a"), Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0, 0, List.of(new ErrorOutput(event("a"), "SQS client error: batch too long"))),
+        result);
+  }
+
+  @Test
+  void aMessageThatFailsPreparationIsReportedOnceWhenTheCallFails() {
+    when(sqsClient.sendMessageBatch(any(SendMessageBatchRequest.class)))
+        .thenThrow(new RuntimeException("Connection refused"));
+    SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> events = prepared("a");
+    events.add(event("b"), new SqsOutboundMessage(null, null, null));
+
+    SimpleSinkCommand.FlushResult result = flusher.flush(events, Map.of());
+
+    assertEquals(
+        List.of(event("b"), event("a")),
+        result.errorOutputList().stream().map(ErrorOutput::inputEvent).toList());
   }
 
   private static SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> prepared(

@@ -25,6 +25,7 @@ import io.fleak.zephflow.api.CommandConfig;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.ExecutionContext;
 import io.fleak.zephflow.api.JobContext;
+import io.fleak.zephflow.api.ScalarSinkCommand.SinkResult;
 import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
@@ -302,12 +303,16 @@ class SimpleSinkSpillTest {
     ExecutionContext context = sink.getExecutionContext();
 
     sink.writeToSink(List.of(record(0)), "user", context);
-    sink.writeToSink(List.of(record(1)), "user", context);
+    SinkResult spilled = sink.writeToSink(List.of(record(1)), "user", context);
 
     await(() -> !storeForward(sink).isBuffering());
     assertEquals(
-        new SqsReplay(List.of(body(0), body(1)), 5, 0),
-        new SqsReplay(sqs.delivered, sqs.sends.get() - 2, sink.sinkErrorCounter.total()));
+        new SqsReplay(List.of(), List.of(body(0), body(1)), 5, 0),
+        new SqsReplay(
+            spilled.getFailureEvents(),
+            sqs.delivered,
+            sqs.sends.get() - 2,
+            sink.sinkErrorCounter.total()));
     sink.terminate();
   }
 
@@ -320,12 +325,16 @@ class SimpleSinkSpillTest {
     ExecutionContext context = sink.getExecutionContext();
 
     sink.writeToSink(List.of(record(0)), "user", context);
-    sink.writeToSink(List.of(record(1)), "user", context);
+    SinkResult spilled = sink.writeToSink(List.of(record(1)), "user", context);
 
     await(() -> !storeForward(sink).isBuffering());
     assertEquals(
-        new SqsReplay(List.of(body(0)), 0, 1),
-        new SqsReplay(sqs.delivered, sqs.sends.get() - 2, sink.sinkErrorCounter.total()));
+        new SqsReplay(List.of(), List.of(body(0)), 0, 1),
+        new SqsReplay(
+            spilled.getFailureEvents(),
+            sqs.delivered,
+            sqs.sends.get() - 2,
+            sink.sinkErrorCounter.total()));
     sink.terminate();
   }
 
@@ -338,13 +347,16 @@ class SimpleSinkSpillTest {
     ExecutionContext context = sink.getExecutionContext();
 
     sink.writeToSink(List.of(record(0)), "user", context);
-    sink.writeToSink(List.of(record(1), record(2)), "user", context);
+    SinkResult spilled = sink.writeToSink(List.of(record(1), record(2)), "user", context);
 
     await(() -> !storeForward(sink).isBuffering());
     assertEquals(
-        new Rejections(List.of(record(0), record(1), record(2)), 2, 0),
+        new Rejections(List.of(), List.of(record(0), record(1), record(2)), 2, 0),
         new Rejections(
-            flusher.delivered, flusher.rejectedCalls.get(), sink.sinkErrorCounter.total()));
+            spilled.getFailureEvents(),
+            flusher.delivered,
+            flusher.rejectedCalls.get(),
+            sink.sinkErrorCounter.total()));
     sink.terminate();
   }
 
@@ -358,13 +370,16 @@ class SimpleSinkSpillTest {
     ExecutionContext context = sink.getExecutionContext();
 
     sink.writeToSink(List.of(record(0)), "user", context);
-    sink.writeToSink(List.of(record(1), record(2)), "user", context);
+    SinkResult spilled = sink.writeToSink(List.of(record(1), record(2)), "user", context);
 
     await(() -> !storeForward(sink).isBuffering());
     assertEquals(
-        new Rejections(List.of(record(0), record(1)), 1, 1),
+        new Rejections(List.of(), List.of(record(0), record(1)), 1, 1),
         new Rejections(
-            flusher.delivered, flusher.rejectedCalls.get(), sink.sinkErrorCounter.total()));
+            spilled.getFailureEvents(),
+            flusher.delivered,
+            flusher.rejectedCalls.get(),
+            sink.sinkErrorCounter.total()));
     sink.terminate();
   }
 
@@ -559,9 +574,14 @@ class SimpleSinkSpillTest {
 
   private record Replayed(List<RecordFleakData> delivered, int failedSends, long sinkOutput) {}
 
-  private record SqsReplay(List<String> delivered, int retries, long sinkErrors) {}
+  private record SqsReplay(
+      List<ErrorOutput> writeFailures, List<String> delivered, int retries, long sinkErrors) {}
 
-  private record Rejections(List<RecordFleakData> delivered, int rejectedCalls, long sinkErrors) {}
+  private record Rejections(
+      List<ErrorOutput> writeFailures,
+      List<RecordFleakData> delivered,
+      int rejectedCalls,
+      long sinkErrors) {}
 
   private static final class SpillSink extends SimpleSinkCommand<RecordFleakData> {
     private final Flusher<RecordFleakData> flusher;

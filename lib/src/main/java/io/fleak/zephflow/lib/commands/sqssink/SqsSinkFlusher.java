@@ -30,10 +30,15 @@ import java.util.Map;
 import java.util.Set;
 import lombok.extern.slf4j.Slf4j;
 import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.BatchEntryIdsNotDistinctException;
+import software.amazon.awssdk.services.sqs.model.BatchRequestTooLongException;
 import software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry;
+import software.amazon.awssdk.services.sqs.model.EmptyBatchRequestException;
+import software.amazon.awssdk.services.sqs.model.InvalidBatchEntryIdException;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequestEntry;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchResponse;
+import software.amazon.awssdk.services.sqs.model.TooManyEntriesInBatchRequestException;
 
 @Slf4j
 public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMessage> {
@@ -55,7 +60,8 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
 
   /**
    * Throws when SQS could not take the records: a failed call or a batch entry SQS failed on its
-   * own side. Entries SQS rejected as the sender's fault come back as error results.
+   * own side. Entries SQS rejected as the sender's fault, and a batch it rejected for its content,
+   * come back as error results.
    */
   @Override
   public SimpleSinkCommand.FlushResult flushNow(
@@ -97,8 +103,9 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
           entryBuilder.messageDeduplicationId(message.deduplicationId());
         }
 
+        int size = message.body().getBytes(StandardCharsets.UTF_8).length;
         entries.add(entryBuilder.build());
-        messageSizes.add(message.body().getBytes(StandardCharsets.UTF_8).length);
+        messageSizes.add(size);
       } catch (Exception e) {
         ErrorOutput error =
             new ErrorOutput(rawEvent, "Failed to prepare SQS message: " + e.getMessage());
@@ -121,13 +128,20 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
       response = sqsClient.sendMessageBatch(batchRequest);
     } catch (Exception e) {
       log.error("SQS batch send failed", e);
+      boolean contentRejected = rejectsTheBatchContent(e);
       for (SendMessageBatchRequestEntry entry : entries) {
         RecordFleakData rawEvent =
             preparedInputEvents.rawAndPreparedList().get(Integer.parseInt(entry.id())).getLeft();
-        errorOutputs.add(new ErrorOutput(rawEvent, "SQS client error: " + e.getMessage()));
+        ErrorOutput error = new ErrorOutput(rawEvent, "SQS client error: " + e.getMessage());
+        errorOutputs.add(error);
+        if (contentRejected) {
+          recordErrors.add(error);
+        }
       }
       return new SendOutcome(
-          new SimpleSinkCommand.FlushResult(0, 0, errorOutputs), recordErrors, e);
+          new SimpleSinkCommand.FlushResult(0, 0, errorOutputs),
+          recordErrors,
+          contentRejected ? null : e);
     }
 
     int successCount = response.successful() != null ? response.successful().size() : 0;
@@ -166,6 +180,15 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
         new SimpleSinkCommand.FlushResult(successCount, flushedDataSize, errorOutputs),
         recordErrors,
         destinationFailure);
+  }
+
+  /** SQS rejected the batch for what it holds, such as its total size, so a retry fails again. */
+  private static boolean rejectsTheBatchContent(Exception failure) {
+    return failure instanceof BatchRequestTooLongException
+        || failure instanceof TooManyEntriesInBatchRequestException
+        || failure instanceof BatchEntryIdsNotDistinctException
+        || failure instanceof InvalidBatchEntryIdException
+        || failure instanceof EmptyBatchRequestException;
   }
 
   /**
