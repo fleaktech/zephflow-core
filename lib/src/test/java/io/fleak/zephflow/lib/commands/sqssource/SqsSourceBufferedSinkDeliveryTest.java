@@ -18,25 +18,17 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import io.fleak.zephflow.api.DeliveryCheck;
-import io.fleak.zephflow.api.SourceEventAcceptor;
-import io.fleak.zephflow.api.metric.FleakCounter;
-import io.fleak.zephflow.api.structure.RecordFleakData;
-import io.fleak.zephflow.lib.commands.sink.AbstractBufferedFlusher;
-import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import io.fleak.zephflow.lib.commands.sink.BufferingSink;
 import io.fleak.zephflow.lib.commands.source.SimpleSourceCommand;
 import io.fleak.zephflow.lib.commands.source.SourceLoopHarness;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
-import org.apache.commons.lang3.tuple.Pair;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -59,8 +51,7 @@ class SqsSourceBufferedSinkDeliveryTest {
 
   private final List<String> deleted = new CopyOnWriteArrayList<>();
   private final AtomicInteger receives = new AtomicInteger();
-  private final BufferingFlusher flusher = new BufferingFlusher();
-  private final AtomicInteger accepted = new AtomicInteger();
+  private final BufferingSink sink = new BufferingSink();
   private SimpleSourceCommand<SqsReceivedMessage> source;
   private Thread loop;
 
@@ -84,21 +75,21 @@ class SqsSourceBufferedSinkDeliveryTest {
             new SqsSourceFetcher(sqsClient, QUEUE_URL, 10, 0, 30),
             SourceLoopHarness.oneEventPerRecord(),
             null);
-    loop = new Thread(() -> source.execute("user", sinkAcceptor()));
+    loop = new Thread(() -> source.execute("user", sink));
     loop.start();
   }
 
   @AfterEach
   void stopSource() throws InterruptedException {
-    flusher.sendGate.countDown();
+    sink.releaseWrites();
     source.requestStop();
     loop.join(TIMEOUT.toMillis());
-    flusher.close();
+    sink.close();
   }
 
   @Test
   void messagesTheSinkStillHoldsAreNotDeleted() throws Exception {
-    awaitTrue(() -> accepted.get() == 3);
+    awaitTrue(() -> sink.acceptedBatches() == 3);
     int receivesAfterHandling = receives.get();
     awaitTrue(() -> receives.get() >= receivesAfterHandling + 2);
 
@@ -107,9 +98,9 @@ class SqsSourceBufferedSinkDeliveryTest {
 
   @Test
   void messagesAreDeletedOnceTheSinkHasWrittenTheirBatch() throws Exception {
-    awaitTrue(() -> accepted.get() == 3);
+    awaitTrue(() -> sink.acceptedBatches() == 3);
 
-    flusher.executeScheduledFlush();
+    sink.writeHeldRecords();
 
     awaitTrue(() -> deleted.size() == 3);
     assertEquals(List.of("r1", "r2", "r3"), deleted);
@@ -117,14 +108,14 @@ class SqsSourceBufferedSinkDeliveryTest {
 
   @Test
   void messagesTheSinkIsStillWritingWhenTheSourceStopsStayOnTheQueue() throws Exception {
-    awaitTrue(() -> accepted.get() == 3);
-    flusher.sendGate = new CountDownLatch(1);
-    CompletableFuture<Void> write = CompletableFuture.runAsync(flusher::executeScheduledFlush);
-    assertTrue(flusher.sendStarted.await(TIMEOUT.toSeconds(), TimeUnit.SECONDS));
+    awaitTrue(() -> sink.acceptedBatches() == 3);
+    sink.blockWrites();
+    CompletableFuture<Void> write = CompletableFuture.runAsync(sink::writeHeldRecords);
+    assertTrue(sink.awaitWriteStarted());
 
     source.requestStop();
     loop.join(TIMEOUT.toMillis());
-    flusher.sendGate.countDown();
+    sink.releaseWrites();
     write.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
 
     assertFalse(loop.isAlive());
@@ -133,48 +124,13 @@ class SqsSourceBufferedSinkDeliveryTest {
 
   @Test
   void pausingWritesTheHeldBatchAndDeletesItsMessagesFirst() throws Exception {
-    awaitTrue(() -> accepted.get() == 3);
+    awaitTrue(() -> sink.acceptedBatches() == 3);
 
     source.requestPause();
     awaitTrue(source::isPaused);
 
-    assertEquals(List.of(3), flusher.sentBatchSizes);
+    assertEquals(List.of(3), sink.writtenBatchSizes());
     assertEquals(List.of("r1", "r2", "r3"), deleted);
-  }
-
-  /** Hands records to the flusher as the DAG runner hands them to a buffered sink. */
-  private SourceEventAcceptor sinkAcceptor() {
-    return new SourceEventAcceptor() {
-      @Override
-      public void accept(List<RecordFleakData> records) {
-        SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events =
-            new SimpleSinkCommand.PreparedInputEvents<>();
-        records.forEach(record -> events.add(record, record));
-        try {
-          flusher.flush(events, Map.of());
-        } catch (Exception e) {
-          throw new IllegalStateException(e);
-        }
-        accepted.incrementAndGet();
-      }
-
-      @Override
-      public void beforeCommit() {
-        try {
-          flusher.awaitDeliveryConfirmation();
-        } catch (Exception e) {
-          throw new IllegalStateException(e);
-        }
-      }
-
-      @Override
-      public DeliveryCheck markDelivery() {
-        return flusher.markDelivery();
-      }
-
-      @Override
-      public void terminate() {}
-    };
   }
 
   private static ReceiveMessageResponse received(String... receiptHandles) {
@@ -190,44 +146,6 @@ class SqsSourceBufferedSinkDeliveryTest {
     while (!condition.getAsBoolean()) {
       assertTrue(System.nanoTime() < deadline, "timed out");
       Thread.sleep(10);
-    }
-  }
-
-  private static final class BufferingFlusher extends AbstractBufferedFlusher<RecordFleakData> {
-    private final List<Integer> sentBatchSizes = new CopyOnWriteArrayList<>();
-    private final CountDownLatch sendStarted = new CountDownLatch(1);
-    private volatile CountDownLatch sendGate = new CountDownLatch(0);
-
-    BufferingFlusher() {
-      super(
-          null,
-          null,
-          "sink",
-          mock(FleakCounter.class),
-          mock(FleakCounter.class),
-          mock(FleakCounter.class));
-    }
-
-    @Override
-    protected int getBatchSize() {
-      return 100;
-    }
-
-    @Override
-    protected SimpleSinkCommand.FlushResult doFlush(
-        List<Pair<RecordFleakData, RecordFleakData>> batch) throws Exception {
-      sendStarted.countDown();
-      assertTrue(sendGate.await(TIMEOUT.toSeconds(), TimeUnit.SECONDS));
-      sentBatchSizes.add(batch.size());
-      return new SimpleSinkCommand.FlushResult(batch.size(), 0, List.of());
-    }
-
-    @Override
-    protected void ensureCanWriteRecord(RecordFleakData record) {}
-
-    @Override
-    public void close() {
-      stopFlushTimer();
     }
   }
 }

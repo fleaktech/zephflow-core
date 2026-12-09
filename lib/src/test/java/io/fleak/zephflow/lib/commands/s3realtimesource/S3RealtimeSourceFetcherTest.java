@@ -19,11 +19,15 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.*;
 
 import io.fleak.zephflow.api.metric.FleakCounter;
+import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
@@ -286,6 +290,87 @@ class S3RealtimeSourceFetcherTest {
     verify(sqsClient).deleteMessage(deleteFor("receipt-confirmed"));
     verify(sqsClient, never()).deleteMessage(deleteFor("receipt-unprocessed"));
     assertTrue(confirmed.isEmpty());
+  }
+
+  @Test
+  void aPositionDeletesItsConfirmedMessagesOnlyWhenCommitted() throws Exception {
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) fetcher.committer();
+    confirmed.add("receipt-confirmed");
+
+    Fetcher.Position position = committer.positionThrough(1);
+    verify(sqsClient, never()).deleteMessage(any(DeleteMessageRequest.class));
+
+    position.commit();
+    verify(sqsClient).deleteMessage(deleteFor("receipt-confirmed"));
+  }
+
+  @Test
+  void messagesAwaitingDeleteStayInvisibleWhileTheSourceWaitsForTheSinks() throws Exception {
+    AtomicLong nanos = new AtomicLong();
+    List<ChangeMessageVisibilityBatchRequest> extensions = new ArrayList<>();
+    when(sqsClient.changeMessageVisibilityBatch(any(ChangeMessageVisibilityBatchRequest.class)))
+        .thenAnswer(
+            call -> {
+              extensions.add(call.getArgument(0));
+              return ChangeMessageVisibilityBatchResponse.builder().build();
+            });
+    when(sqsClient.receiveMessage(any(ReceiveMessageRequest.class)))
+        .thenReturn(
+            ReceiveMessageResponse.builder()
+                .messages(
+                    message("m1", "r1", 1, objectCreated("b", "k1")),
+                    message("m2", "r2", 1, objectCreated("b", "k2")))
+                .build())
+        .thenReturn(ReceiveMessageResponse.builder().build());
+    S3RealtimeSourceFetcher clockedFetcher =
+        new S3RealtimeSourceFetcher(
+            sqsClient,
+            s3Clients,
+            QUEUE_URL,
+            10,
+            20,
+            30,
+            MAX_RETRIES,
+            dlqWriter,
+            "nodeId",
+            deserializeFailureCounter,
+            confirmed,
+            nanos::get);
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) clockedFetcher.committer();
+
+    clockedFetcher.fetch();
+    confirmed.add("r1");
+    Fetcher.Position first = committer.positionThrough(1);
+    confirmed.add("r2");
+    Fetcher.Position second = committer.positionThrough(2);
+    nanos.set(Duration.ofSeconds(4).toNanos());
+    clockedFetcher.fetch();
+    List<ChangeMessageVisibilityBatchRequest> beforeTheyCouldLapse = List.copyOf(extensions);
+    nanos.set(Duration.ofSeconds(6).toNanos());
+    clockedFetcher.fetch();
+    first.commit();
+    second.commit();
+    nanos.set(Duration.ofSeconds(60).toNanos());
+    clockedFetcher.fetch();
+
+    assertEquals(List.of(), beforeTheyCouldLapse);
+    assertEquals(
+        List.of(
+            ChangeMessageVisibilityBatchRequest.builder()
+                .queueUrl(QUEUE_URL)
+                .entries(visibility("0", "r1"), visibility("1", "r2"))
+                .build()),
+        extensions,
+        "extended once their visibility could lapse during the next receive, not after the delete");
+  }
+
+  private static ChangeMessageVisibilityBatchRequestEntry visibility(
+      String id, String receiptHandle) {
+    return ChangeMessageVisibilityBatchRequestEntry.builder()
+        .id(id)
+        .receiptHandle(receiptHandle)
+        .visibilityTimeout(30)
+        .build();
   }
 
   @Test
