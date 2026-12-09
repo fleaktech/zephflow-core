@@ -19,6 +19,7 @@ import static org.mockito.Mockito.*;
 
 import com.databricks.sdk.service.sql.StatementState;
 import io.delta.kernel.types.*;
+import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
@@ -34,7 +35,13 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -895,6 +902,54 @@ class BatchDatabricksRecoveryTest {
 
       assertEquals(1, fixture.copies.size());
       assertEquals(3, result.errorOutputList().size());
+    }
+  }
+
+  @Test
+  void aCopyStuckWhenTerminationStartsFailsTheBatchAtTheDeadline() throws Exception {
+    try (Fixture fixture = new Fixture(3, true)) {
+      CountDownLatch copying = new CountDownLatch(1);
+      CountDownLatch release = new CountDownLatch(1);
+      fixture.copyBehavior =
+          ids -> {
+            copying.countDown();
+            awaitIgnoringInterrupts(release);
+            return stats(ids.size());
+          };
+      List<Map<String, Object>> records = List.of(record(1, 1), record(2, 2), record(3, 3));
+      ExecutorService flushThread = Executors.newSingleThreadExecutor();
+      try {
+        Future<SimpleSinkCommand.FlushResult> flush =
+            flushThread.submit(() -> fixture.flush(records));
+        assertTrue(copying.await(10, TimeUnit.SECONDS), "the copy never started");
+        fixture.flusher.prepareForTermination(Instant.now().plusSeconds(1));
+
+        String cutShort = "The sink's destination call did not finish by the termination deadline";
+        assertEquals(
+            new SimpleSinkCommand.FlushResult(
+                0,
+                0,
+                records.stream()
+                    .map(
+                        record ->
+                            new ErrorOutput((RecordFleakData) FleakData.wrap(record), cutShort))
+                    .toList()),
+            flush.get(5, TimeUnit.SECONDS));
+      } finally {
+        release.countDown();
+        flushThread.shutdownNow();
+      }
+    }
+  }
+
+  private static void awaitIgnoringInterrupts(CountDownLatch latch) {
+    while (true) {
+      try {
+        latch.await();
+        return;
+      } catch (InterruptedException ignored) {
+        // A client that does not answer interrupts.
+      }
     }
   }
 

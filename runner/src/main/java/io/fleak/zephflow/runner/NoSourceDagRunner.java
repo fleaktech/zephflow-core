@@ -1099,11 +1099,15 @@ public class NoSourceDagRunner {
   /**
    * Starts termination: from now on sink writes give up on a destination that is down or does not
    * answer, by {@code deadline} at the latest, and records that fail are read again by the source.
-   * Only the first call counts, so a deadline set when the process is asked to exit is kept by the
-   * {@link #terminate} that follows.
+   * A later call can only bring the deadline earlier, so a deadline set when the process is asked
+   * to exit holds whether {@link #terminate} started before it or follows it.
    */
   public void prepareForTermination(Instant deadline) {
-    if (!terminationDeadline.compareAndSet(null, deadline)) {
+    Instant previous =
+        terminationDeadline.getAndAccumulate(
+            deadline,
+            (current, offered) -> current == null || offered.isBefore(current) ? offered : current);
+    if (previous != null && !deadline.isBefore(previous)) {
       return;
     }
     for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {

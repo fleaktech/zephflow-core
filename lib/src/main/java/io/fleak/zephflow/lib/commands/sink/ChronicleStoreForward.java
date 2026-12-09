@@ -587,11 +587,11 @@ public class ChronicleStoreForward implements SinkStoreForward {
       pendingRecords.addAndGet(-chunk.records.size());
       inc(replayedCounter, chunk.records.size());
       return DrainOutcome.DELIVERED;
+    } catch (TerminationBound.TerminationDeadlineException cutShort) {
+      return keepForTheNextRun(chunk);
     } catch (Exception e) {
       if (closed) {
-        clearInterruptIfStopping();
-        tailer.moveToIndex(chunk.startIndex);
-        return DrainOutcome.CONN_FAILURE;
+        return keepForTheNextRun(chunk);
       }
       boolean retriesLeft =
           maxRetries == Config.UNLIMITED_RETRIES || retriesOfCurrentChunk < maxRetries;
@@ -621,6 +621,15 @@ public class ChronicleStoreForward implements SinkStoreForward {
           e);
       return DrainOutcome.DELIVERED;
     }
+  }
+
+  /**
+   * A replay cut short by closing or the termination deadline keeps its records for the next run.
+   */
+  private DrainOutcome keepForTheNextRun(Chunk chunk) {
+    clearInterruptIfStopping();
+    tailer.moveToIndex(chunk.startIndex);
+    return DrainOutcome.CONN_FAILURE;
   }
 
   /** Records past the cap are dropped while the remote is down instead of blocking writers. */

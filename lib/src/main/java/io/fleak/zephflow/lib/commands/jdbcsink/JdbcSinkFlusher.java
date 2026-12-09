@@ -226,7 +226,7 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
   @Override
   public void prepareForTermination(Instant deadline) {
     synchronized (terminationLock) {
-      if (terminationDeadline != null) {
+      if (terminationDeadline != null && !deadline.isBefore(terminationDeadline)) {
         return;
       }
       terminationDeadline = deadline;

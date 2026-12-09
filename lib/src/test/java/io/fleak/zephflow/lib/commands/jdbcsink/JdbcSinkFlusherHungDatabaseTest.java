@@ -369,6 +369,28 @@ class JdbcSinkFlusherHungDatabaseTest {
   }
 
   @Test
+  void aWriteBlockedWhenTheDeadlineIsBroughtEarlierEndsAtTheEarlierDeadline() throws Exception {
+    try (Connection lockHolder = lockEventsTable()) {
+      JdbcSinkFlusher flusher = flusher(POSTGRES.getJdbcUrl(), JdbcSinkFlusher.DESTINATION_TIMEOUT);
+      ExecutorService writer = Executors.newSingleThreadExecutor();
+      try {
+        Future<String> write = writer.submit(() -> write(flusher, row("1")));
+        awaitWriteWaitingOnALock();
+        flusher.prepareForTermination(Instant.now().plus(LIMIT));
+        InFlight inFlight = terminateWhileInFlight(flusher, write);
+
+        assertEquals(
+            new InFlight("SQLTimeoutException: JDBC write did not finish", true),
+            new InFlight(
+                StringUtils.substringBefore(inFlight.failure(), " within"),
+                inFlight.endedSoonAfterTheDeadline()));
+      } finally {
+        writer.shutdownNow();
+      }
+    }
+  }
+
+  @Test
   void aWriteAfterALoginThatBeganBeforeTerminationEndsAtTheDeadline() throws Exception {
     CountDownLatch aborted = new CountDownLatch(1);
     ScriptedDriver driver =

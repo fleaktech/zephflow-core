@@ -20,6 +20,7 @@ import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -120,6 +121,28 @@ class AbstractBufferedFlusherDeliveryTest {
 
     assertTrue(delivery.isDelivered(), "rejected records are handled, as errors");
     assertEquals(0, flusher.undeliveredRecords());
+  }
+
+  record CutShortDelivery(boolean delivered, int undeliveredRecords, String awaitFailure) {}
+
+  @Test
+  void aBatchCutShortAtTheTerminationDeadlineIsNeverDelivered() throws Exception {
+    flusher.flush(events(2), Map.of());
+    DeliveryCheck delivery = flusher.markDelivery();
+    flusher.sendGate = new CountDownLatch(1);
+    flusher.prepareForTermination(Instant.now().plusMillis(500));
+
+    flusher.executeScheduledFlush();
+
+    String awaitFailure = "none";
+    try {
+      delivery.awaitDelivered();
+    } catch (Exception e) {
+      awaitFailure = e.getClass().getSimpleName();
+    }
+    assertEquals(
+        new CutShortDelivery(false, 2, "DeliveryNotConfirmedException"),
+        new CutShortDelivery(delivery.isDelivered(), flusher.undeliveredRecords(), awaitFailure));
   }
 
   private static SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events(int count) {
