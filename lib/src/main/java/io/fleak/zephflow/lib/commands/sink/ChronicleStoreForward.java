@@ -66,6 +66,11 @@ import net.openhft.chronicle.wire.DocumentContext;
 @Slf4j
 public class ChronicleStoreForward implements SinkStoreForward {
 
+  /**
+   * @param maxRetries how often a failed chunk is retried before it is dropped. A {@link
+   *     DestinationFailureException} the classifier accepts is retried until the chunk is
+   *     delivered.
+   */
   public record Config(
       Path storePath,
       long maxBytes,
@@ -594,7 +599,9 @@ public class ChronicleStoreForward implements SinkStoreForward {
         return keepForTheNextRun(chunk);
       }
       boolean retriesLeft =
-          maxRetries == Config.UNLIMITED_RETRIES || retriesOfCurrentChunk < maxRetries;
+          maxRetries == Config.UNLIMITED_RETRIES
+              || retriesOfCurrentChunk < maxRetries
+              || e instanceof DestinationFailureException;
       if (classifier.isConnectionFailure(e) && retriesLeft) {
         retriesOfCurrentChunk++;
         tailer.moveToIndex(chunk.startIndex); // rewind; keep the records for the next attempt

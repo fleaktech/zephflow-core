@@ -17,12 +17,14 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
+import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.execution.EffectOutcome;
 import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.execution.ExecutionStoppedException;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.api.structure.StringPrimitiveFleakData;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import java.util.List;
 import java.util.Map;
@@ -182,6 +184,114 @@ class SqsSinkFlusherTest {
     assertEquals(1, result.errorOutputList().size());
     assertTrue(result.errorOutputList().get(0).errorMessage().contains("SQS client error"));
   }
+
+  @Test
+  void flushNowThrowsWhenTheSqsCallFails() {
+    when(sqsClient.sendMessageBatch(any(SendMessageBatchRequest.class)))
+        .thenThrow(new RuntimeException("Connection refused"));
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class, () -> flusher.flushNow(prepared("a"), Map.of()));
+
+    assertEquals(
+        new Failure("Connection refused", List.of()),
+        new Failure(failure.getMessage(), failure.getRecordErrors()));
+  }
+
+  @Test
+  void flushNowThrowsWhenSqsFailsAnEntryOnItsOwnSide() {
+    when(sqsClient.sendMessageBatch(any(SendMessageBatchRequest.class)))
+        .thenReturn(
+            SendMessageBatchResponse.builder()
+                .successful(SendMessageBatchResultEntry.builder().id("2").messageId("m2").build())
+                .failed(
+                    entryFailure("0", "InternalError", false),
+                    entryFailure("1", "InvalidMessageContents", true))
+                .build());
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class,
+            () -> flusher.flushNow(prepared("a", "b", "c"), Map.of()));
+
+    assertEquals(
+        new Failure(
+            "SQS batch send failed: InternalError - failed",
+            List.of(
+                new ErrorOutput(
+                    event("b"), "SQS batch send failed: InvalidMessageContents - failed"))),
+        new Failure(failure.getMessage(), failure.getRecordErrors()));
+  }
+
+  @Test
+  void flushNowReturnsEntriesSqsRejectedAsTheSendersFault() {
+    when(sqsClient.sendMessageBatch(any(SendMessageBatchRequest.class)))
+        .thenReturn(
+            SendMessageBatchResponse.builder()
+                .successful(SendMessageBatchResultEntry.builder().id("0").messageId("m0").build())
+                .failed(entryFailure("1", "InvalidMessageContents", true))
+                .build());
+
+    SimpleSinkCommand.FlushResult result = flusher.flushNow(prepared("a", "b"), Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            1,
+            "{\"data\":\"a\"}".length(),
+            List.of(
+                new ErrorOutput(
+                    event("b"), "SQS batch send failed: InvalidMessageContents - failed"))),
+        result);
+  }
+
+  @Test
+  void flushNowReturnsABatchSqsRejectsForItsSize() {
+    when(sqsClient.sendMessageBatch(any(SendMessageBatchRequest.class)))
+        .thenThrow(BatchRequestTooLongException.builder().message("batch too long").build());
+
+    SimpleSinkCommand.FlushResult result = flusher.flushNow(prepared("a"), Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0, 0, List.of(new ErrorOutput(event("a"), "SQS client error: batch too long"))),
+        result);
+  }
+
+  @Test
+  void aMessageThatFailsPreparationIsReportedOnceWhenTheCallFails() {
+    when(sqsClient.sendMessageBatch(any(SendMessageBatchRequest.class)))
+        .thenThrow(new RuntimeException("Connection refused"));
+    SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> events = prepared("a");
+    events.add(event("b"), new SqsOutboundMessage(null, null, null));
+
+    SimpleSinkCommand.FlushResult result = flusher.flush(events, Map.of());
+
+    assertEquals(
+        List.of(event("b"), event("a")),
+        result.errorOutputList().stream().map(ErrorOutput::inputEvent).toList());
+  }
+
+  private static SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> prepared(
+      String... values) {
+    SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> events =
+        new SimpleSinkCommand.PreparedInputEvents<>();
+    for (String value : values) {
+      events.add(event(value), new SqsOutboundMessage("{\"data\":\"" + value + "\"}", null, null));
+    }
+    return events;
+  }
+
+  private static BatchResultErrorEntry entryFailure(String id, String code, boolean senderFault) {
+    return BatchResultErrorEntry.builder()
+        .id(id)
+        .code(code)
+        .message("failed")
+        .senderFault(senderFault)
+        .build();
+  }
+
+  private record Failure(String message, List<ErrorOutput> recordErrors) {}
 
   private static RecordFleakData event(String value) {
     return new RecordFleakData(Map.of("data", new StringPrimitiveFleakData(value)));

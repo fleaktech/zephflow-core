@@ -243,8 +243,8 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
 
   /**
    * Delivers stored records through {@link Flusher#flushNow}. Records that fail preprocessing or
-   * that the flusher reports as errors are counted and dropped; an exception is passed on so the
-   * store keeps the records for a retry.
+   * that the destination rejected on their own content are counted and dropped; an exception, such
+   * as a destination failure, is passed on so the store keeps the records for a retry.
    */
   static <T> void replay(
       List<RecordFleakData> records,
@@ -666,11 +666,25 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
 
     /**
      * Sends the events now, without holding any in memory. Throws when the destination cannot take
-     * them, so a caller replaying stored records keeps them for a retry.
+     * them, so a caller replaying stored records keeps them for a retry; error results are records
+     * the destination rejected on their own content, which the caller drops. Throw a {@link
+     * DestinationFailureException} to have a store retry the records until they are delivered.
+     *
+     * <p>This default cannot tell why {@link #flush} reported an error, so it treats a flush that
+     * delivered none of the records as a destination failure and throws. When some records were
+     * delivered the destination is up, so the error results are rejected records.
      */
     default FlushResult flushNow(PreparedInputEvents<T> events, Map<String, String> metricTags)
         throws Exception {
-      return flush(events, metricTags);
+      FlushResult result = flush(events, metricTags);
+      if (result.successCount() > 0 || result.errorOutputList().isEmpty()) {
+        return result;
+      }
+      throw new IllegalStateException(
+          "the destination took none of "
+              + events.preparedList().size()
+              + " records: "
+              + result.errorOutputList().getFirst().errorMessage());
     }
 
     /** See {@link ScalarSinkCommand#prepareForTermination}. */

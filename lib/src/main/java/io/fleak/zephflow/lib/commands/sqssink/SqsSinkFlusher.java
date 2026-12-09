@@ -19,6 +19,7 @@ import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.execution.ExecutionStoppedException;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -28,12 +29,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.lang3.tuple.Pair;
 import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.BatchEntryIdsNotDistinctException;
+import software.amazon.awssdk.services.sqs.model.BatchRequestTooLongException;
 import software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry;
+import software.amazon.awssdk.services.sqs.model.EmptyBatchRequestException;
+import software.amazon.awssdk.services.sqs.model.InvalidBatchEntryIdException;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequestEntry;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchResponse;
+import software.amazon.awssdk.services.sqs.model.TooManyEntriesInBatchRequestException;
 
 @Slf4j
 public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMessage> {
@@ -49,16 +54,36 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
   @Override
   public SimpleSinkCommand.FlushResult flush(
       SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> preparedInputEvents,
-      Map<String, String> metricTags)
-      throws Exception {
+      Map<String, String> metricTags) {
+    return send(preparedInputEvents).result();
+  }
 
+  /**
+   * Throws when SQS could not take the records: a failed call or a batch entry SQS failed on its
+   * own side. Entries SQS rejected as the sender's fault, and a batch it rejected for its content,
+   * come back as error results.
+   */
+  @Override
+  public SimpleSinkCommand.FlushResult flushNow(
+      SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> preparedInputEvents,
+      Map<String, String> metricTags) {
+    SendOutcome outcome = send(preparedInputEvents);
+    if (outcome.destinationFailure() == null) {
+      return outcome.result();
+    }
+    throw new DestinationFailureException(outcome.destinationFailure(), outcome.recordErrors());
+  }
+
+  private SendOutcome send(
+      SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> preparedInputEvents) {
     List<SqsOutboundMessage> messages = preparedInputEvents.preparedList();
     if (messages.isEmpty()) {
-      return new SimpleSinkCommand.FlushResult(0, 0, List.of());
+      return new SendOutcome(new SimpleSinkCommand.FlushResult(0, 0, List.of()), List.of(), null);
     }
 
     List<SendMessageBatchRequestEntry> entries = new ArrayList<>(messages.size());
     List<ErrorOutput> errorOutputs = new ArrayList<>();
+    List<ErrorOutput> recordErrors = new ArrayList<>();
     List<Integer> messageSizes = new ArrayList<>();
 
     for (int i = 0; i < messages.size(); i++) {
@@ -78,62 +103,102 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
           entryBuilder.messageDeduplicationId(message.deduplicationId());
         }
 
+        int size = message.body().getBytes(StandardCharsets.UTF_8).length;
         entries.add(entryBuilder.build());
-        messageSizes.add(message.body().getBytes(StandardCharsets.UTF_8).length);
+        messageSizes.add(size);
       } catch (Exception e) {
-        errorOutputs.add(
-            new ErrorOutput(rawEvent, "Failed to prepare SQS message: " + e.getMessage()));
+        ErrorOutput error =
+            new ErrorOutput(rawEvent, "Failed to prepare SQS message: " + e.getMessage());
+        errorOutputs.add(error);
+        recordErrors.add(error);
         messageSizes.add(0);
       }
     }
 
     if (entries.isEmpty()) {
-      return new SimpleSinkCommand.FlushResult(0, 0, errorOutputs);
+      return new SendOutcome(
+          new SimpleSinkCommand.FlushResult(0, 0, errorOutputs), recordErrors, null);
     }
 
     SendMessageBatchRequest batchRequest =
         SendMessageBatchRequest.builder().queueUrl(queueUrl).entries(entries).build();
 
+    SendMessageBatchResponse response;
     try {
-      SendMessageBatchResponse response = sqsClient.sendMessageBatch(batchRequest);
-
-      int successCount = response.successful() != null ? response.successful().size() : 0;
-      long flushedDataSize = 0;
-
-      if (response.successful() != null) {
-        for (var success : response.successful()) {
-          int index = Integer.parseInt(success.id());
-          flushedDataSize += messageSizes.get(index);
-        }
-      }
-
-      if (response.failed() != null) {
-        for (BatchResultErrorEntry failed : response.failed()) {
-          int index = Integer.parseInt(failed.id());
-          RecordFleakData rawEvent = preparedInputEvents.rawAndPreparedList().get(index).getLeft();
-          errorOutputs.add(
-              new ErrorOutput(
-                  rawEvent,
-                  String.format(
-                      "SQS batch send failed: %s - %s", failed.code(), failed.message())));
-        }
-      }
-
-      log.debug(
-          "SQS flush completed: {} successful, {} failed",
-          successCount,
-          response.failed() != null ? response.failed().size() : 0);
-
-      return new SimpleSinkCommand.FlushResult(successCount, flushedDataSize, errorOutputs);
+      response = sqsClient.sendMessageBatch(batchRequest);
     } catch (Exception e) {
       log.error("SQS batch send failed", e);
-      for (Pair<RecordFleakData, SqsOutboundMessage> pair :
-          preparedInputEvents.rawAndPreparedList()) {
-        errorOutputs.add(new ErrorOutput(pair.getLeft(), "SQS client error: " + e.getMessage()));
+      boolean contentRejected = rejectsTheBatchContent(e);
+      for (SendMessageBatchRequestEntry entry : entries) {
+        RecordFleakData rawEvent =
+            preparedInputEvents.rawAndPreparedList().get(Integer.parseInt(entry.id())).getLeft();
+        ErrorOutput error = new ErrorOutput(rawEvent, "SQS client error: " + e.getMessage());
+        errorOutputs.add(error);
+        if (contentRejected) {
+          recordErrors.add(error);
+        }
       }
-      return new SimpleSinkCommand.FlushResult(0, 0, errorOutputs);
+      return new SendOutcome(
+          new SimpleSinkCommand.FlushResult(0, 0, errorOutputs),
+          recordErrors,
+          contentRejected ? null : e);
     }
+
+    int successCount = response.successful() != null ? response.successful().size() : 0;
+    long flushedDataSize = 0;
+
+    if (response.successful() != null) {
+      for (var success : response.successful()) {
+        int index = Integer.parseInt(success.id());
+        flushedDataSize += messageSizes.get(index);
+      }
+    }
+
+    Exception destinationFailure = null;
+    if (response.failed() != null) {
+      for (BatchResultErrorEntry failed : response.failed()) {
+        int index = Integer.parseInt(failed.id());
+        RecordFleakData rawEvent = preparedInputEvents.rawAndPreparedList().get(index).getLeft();
+        String message =
+            String.format("SQS batch send failed: %s - %s", failed.code(), failed.message());
+        ErrorOutput error = new ErrorOutput(rawEvent, message);
+        errorOutputs.add(error);
+        if (Boolean.TRUE.equals(failed.senderFault())) {
+          recordErrors.add(error);
+        } else if (destinationFailure == null) {
+          destinationFailure = new IllegalStateException(message);
+        }
+      }
+    }
+
+    log.debug(
+        "SQS flush completed: {} successful, {} failed",
+        successCount,
+        response.failed() != null ? response.failed().size() : 0);
+
+    return new SendOutcome(
+        new SimpleSinkCommand.FlushResult(successCount, flushedDataSize, errorOutputs),
+        recordErrors,
+        destinationFailure);
   }
+
+  /** SQS rejected the batch for what it holds, such as its total size, so a retry fails again. */
+  private static boolean rejectsTheBatchContent(Exception failure) {
+    return failure instanceof BatchRequestTooLongException
+        || failure instanceof TooManyEntriesInBatchRequestException
+        || failure instanceof BatchEntryIdsNotDistinctException
+        || failure instanceof InvalidBatchEntryIdException
+        || failure instanceof EmptyBatchRequestException;
+  }
+
+  /**
+   * @param recordErrors errors of records SQS rejected on their own content
+   * @param destinationFailure why SQS could not take records, or null when it could
+   */
+  private record SendOutcome(
+      SimpleSinkCommand.FlushResult result,
+      List<ErrorOutput> recordErrors,
+      Exception destinationFailure) {}
 
   @Override
   public SimpleSinkCommand.FlushResult flushBounded(
