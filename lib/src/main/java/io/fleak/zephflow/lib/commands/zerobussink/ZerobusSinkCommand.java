@@ -95,7 +95,7 @@ public class ZerobusSinkCommand extends SimpleSinkCommand<Map<String, Object>> {
                 config.getForwardRetryIntervalMillis(),
                 batchSize(),
                 nodeId),
-            new ZerobusConnectionFailureClassifier(),
+            new ZerobusConnectionFailureClassifier().orDestinationFailure(),
             metricClientProvider.counter(METRIC_NAME_STORE_FORWARD_BUFFERED, metricTags),
             metricClientProvider.counter(METRIC_NAME_STORE_FORWARD_REPLAYED, metricTags),
             metricClientProvider.counter(METRIC_NAME_STORE_FORWARD_DROPPED, metricTags));

@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
@@ -57,7 +58,7 @@ class KafkaSinkStoreForwardReplayTest {
   @TempDir Path storeDir;
   private KafkaProducer<byte[], byte[]> producer;
   private final List<String> delivered = new CopyOnWriteArrayList<>();
-  private final AtomicLong sinkErrors = new AtomicLong();
+  private final Map<String, AtomicLong> counts = new ConcurrentHashMap<>();
 
   @BeforeEach
   @SuppressWarnings("unchecked")
@@ -76,15 +77,15 @@ class KafkaSinkStoreForwardReplayTest {
     command.writeToSink(EVENTS, "user", command.getExecutionContext());
 
     awaitDrained(command);
-    assertEquals(new Replay(List.of("{\"num\":1}"), 1), new Replay(delivered, sinkErrors.get()));
+    assertEquals(new Replay(2, List.of("{\"num\":1}"), 1, 1), replayed());
     command.terminate();
   }
 
   @Test
   void aRecordTheBrokerCannotTakeOnReplayStaysStoredUntilDelivered() throws Exception {
     sendsInOrder(
-        delivers(),
         rejects(new TopicAuthorizationException("not authorized")),
+        delivers(),
         delivers(),
         delivers());
     KafkaSinkCommand command = storeAndForwardCommand();
@@ -93,12 +94,23 @@ class KafkaSinkStoreForwardReplayTest {
 
     awaitDrained(command);
     assertEquals(
-        new Replay(List.of("{\"num\":1}", "{\"num\":1}", "{\"num\":2}"), 0),
-        new Replay(delivered, sinkErrors.get()));
+        new Replay(2, List.of("{\"num\":2}", "{\"num\":1}", "{\"num\":2}"), 3, 0), replayed());
     command.terminate();
   }
 
-  private record Replay(List<String> delivered, long sinkErrors) {}
+  private record Replay(long buffered, List<String> delivered, long sinkOutputs, long sinkErrors) {}
+
+  private Replay replayed() {
+    return new Replay(
+        count("store_forward_buffered_count"),
+        delivered,
+        count("sink_output_count"),
+        count("sink_error_count"));
+  }
+
+  private long count(String metricName) {
+    return counts.computeIfAbsent(metricName, name -> new AtomicLong()).get();
+  }
 
   private record Send(Exception failure) {}
 
@@ -152,7 +164,7 @@ class KafkaSinkStoreForwardReplayTest {
         new MetricClientProvider.NoopMetricClientProvider() {
           @Override
           public FleakCounter counter(String name, Map<String, String> tags) {
-            return "sink_error_count".equals(name) ? new Counting() : super.counter(name, tags);
+            return new Counting(counts.computeIfAbsent(name, metricName -> new AtomicLong()));
           }
         });
     return command;
@@ -174,15 +186,15 @@ class KafkaSinkStoreForwardReplayTest {
     fail("condition not met within timeout");
   }
 
-  private final class Counting implements FleakCounter {
+  private record Counting(AtomicLong count) implements FleakCounter {
     @Override
     public void increase(Map<String, String> additionalTags) {
-      sinkErrors.incrementAndGet();
+      count.incrementAndGet();
     }
 
     @Override
     public void increase(long n, Map<String, String> additionalTags) {
-      sinkErrors.addAndGet(n);
+      count.addAndGet(n);
     }
   }
 }

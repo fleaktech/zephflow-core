@@ -358,7 +358,8 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
 
   /**
    * @param onSendFailure called with each send or ack failure before it becomes an error result; it
-   *     may throw to fail the whole flush instead
+   *     may throw to fail the whole flush instead, which stops further sends and is rethrown once
+   *     the acks of the records already sent are counted
    */
   private SimpleSinkCommand.FlushResult sendAndAwaitAcks(
       List<RecordFleakData> events,
@@ -367,6 +368,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
       throws InterruptedException {
     List<ErrorOutput> errorOutputs = new ArrayList<>();
     List<Inflight> inflight = new ArrayList<>();
+    RuntimeException flushFailure = null;
 
     for (RecordFleakData event : events) {
       byte[] eventValue;
@@ -387,7 +389,10 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
             producer.send(new ProducerRecord<>(topic, eventKey, eventValue));
         inflight.add(new Inflight(event, eventValue.length, future));
       } catch (Exception e) {
-        onSendFailure.accept(e);
+        flushFailure = firstFlushFailure(flushFailure, e, onSendFailure);
+        if (flushFailure != null) {
+          break;
+        }
         errorOutputs.add(new ErrorOutput(event, e.getMessage()));
       }
     }
@@ -404,14 +409,30 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         asyncDeliveredCountCounter.increase(metricTags);
         asyncDeliveredSizeCounter.increase(item.size, metricTags);
       } catch (ExecutionException e) {
-        onSendFailure.accept(e.getCause());
+        flushFailure = firstFlushFailure(flushFailure, e.getCause(), onSendFailure);
         errorOutputs.add(new ErrorOutput(item.event, e.getCause().getMessage()));
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
         throw e;
       }
     }
+    if (flushFailure != null) {
+      throw flushFailure;
+    }
     return new SimpleSinkCommand.FlushResult(delivered, deliveredSize, errorOutputs);
+  }
+
+  private static RuntimeException firstFlushFailure(
+      RuntimeException earlier, Throwable sendFailure, Consumer<Throwable> onSendFailure) {
+    if (earlier != null) {
+      return earlier;
+    }
+    try {
+      onSendFailure.accept(sendFailure);
+      return null;
+    } catch (RuntimeException flushFailure) {
+      return flushFailure;
+    }
   }
 
   /**

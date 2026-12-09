@@ -22,7 +22,6 @@ import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.metric.MetricClientProvider.NoopMetricClientProvider.NoopFleakCounter;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sink.ChronicleStoreForward;
-import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.PassThroughMessagePreProcessor;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
@@ -206,9 +205,7 @@ public class KafkaSinkCommand extends SimpleSinkCommand<RecordFleakData> {
                 config.getForwardRetryIntervalMillis(),
                 STORE_FORWARD_DRAIN_CHUNK,
                 nodeId),
-            failure ->
-                failure instanceof DestinationFailureException
-                    || classifier.isConnectionFailure(failure),
+            classifier.orDestinationFailure(),
             metricClientProvider.counter(METRIC_NAME_STORE_FORWARD_BUFFERED, metricTags),
             metricClientProvider.counter(METRIC_NAME_STORE_FORWARD_REPLAYED, metricTags),
             metricClientProvider.counter(METRIC_NAME_STORE_FORWARD_DROPPED, metricTags));

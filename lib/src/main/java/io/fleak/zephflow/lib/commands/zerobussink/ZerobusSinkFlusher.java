@@ -24,6 +24,7 @@ import io.fleak.zephflow.api.execution.EffectOutcome;
 import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.RetriableConnectionException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand.FlushResult;
@@ -222,14 +223,18 @@ public class ZerobusSinkFlusher implements Flusher<Map<String, Object>> {
   }
 
   /**
-   * The same as {@link #flush}: its error results are records that fail encoding, and a failure to
-   * reach the stream is thrown for the store-and-forward classifier to keep the records.
+   * Error results are records that fail encoding. Any failure to write to the stream is a {@link
+   * DestinationFailureException}, so a replay keeps the records until the table takes them.
    */
   @Override
   public FlushResult flushNow(
       PreparedInputEvents<Map<String, Object>> preparedInputEvents, Map<String, String> metricTags)
       throws Exception {
-    return flush(preparedInputEvents, metricTags);
+    try {
+      return flush(preparedInputEvents, metricTags);
+    } catch (RuntimeException failure) {
+      throw new DestinationFailureException(failure, List.of());
+    }
   }
 
   @Override
