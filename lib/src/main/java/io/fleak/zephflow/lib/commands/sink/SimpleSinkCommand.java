@@ -116,7 +116,18 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
         closeSpillBuffer(spilling.storeForward());
         return;
       }
-      spilling.storeForward().start(records -> replaySpilled(records, context));
+      spilling
+          .storeForward()
+          .start(
+              storedRecordReplay(
+                  context.flusher(),
+                  context.messagePreProcessor(),
+                  new SinkCounters(
+                      context.inputMessageCounter(),
+                      context.errorCounter(),
+                      context.sinkOutputCounter(),
+                      context.outputSizeCounter(),
+                      context.sinkErrorCounter())));
       log.info("sink {} spills to disk after a flush slower than {} ms", nodeId, spillAfterMillis);
     }
   }
@@ -213,21 +224,26 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     return SPILL_RETRY_INTERVAL_MS;
   }
 
-  private void replaySpilled(List<RecordFleakData> records, SinkExecutionContext<T> context)
-      throws Exception {
-    boundedByTermination(
-        context.flusher(),
-        () -> {
-          replay(
-              records,
-              context.flusher(),
-              context.messagePreProcessor(),
-              context.errorCounter(),
-              context.sinkOutputCounter(),
-              context.outputSizeCounter(),
-              context.sinkErrorCounter());
-          return null;
-        });
+  /**
+   * Replays records a store holds through {@link #replay}, ending the call at the termination
+   * deadline once termination starts.
+   */
+  protected final SinkStoreForward.ReplayTarget storedRecordReplay(
+      Flusher<T> flusher, SinkMessagePreProcessor<T> preprocessor, SinkCounters counters) {
+    return records ->
+        boundedByTermination(
+            flusher,
+            () -> {
+              replay(
+                  records,
+                  flusher,
+                  preprocessor,
+                  counters.errorCounter(),
+                  counters.sinkOutputCounter(),
+                  counters.outputSizeCounter(),
+                  counters.sinkErrorCounter());
+              return null;
+            });
   }
 
   /**
@@ -511,7 +527,7 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   }
 
   /** Helper record to hold sink counters */
-  protected record SinkCounters(
+  public record SinkCounters(
       @NonNull FleakCounter inputMessageCounter,
       @NonNull FleakCounter errorCounter,
       @NonNull FleakCounter sinkOutputCounter,

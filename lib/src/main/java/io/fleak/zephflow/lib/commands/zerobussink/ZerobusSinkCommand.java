@@ -17,7 +17,6 @@ import static io.fleak.zephflow.lib.utils.MiscUtils.*;
 
 import io.fleak.zephflow.api.*;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
-import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sink.ChronicleStoreForward;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
@@ -57,7 +56,8 @@ public class ZerobusSinkCommand extends SimpleSinkCommand<Map<String, Object>> {
     SinkMessagePreProcessor<Map<String, Object>> preprocessor = new ZerobusMessageProcessor();
 
     SinkStoreForward storeForward =
-        createStoreForward(metricClientProvider, jobContext, config, nodeId, flusher, preprocessor);
+        createStoreForward(
+            metricClientProvider, jobContext, config, nodeId, flusher, preprocessor, counters);
 
     return new SinkExecutionContext<>(
         flusher,
@@ -70,13 +70,14 @@ public class ZerobusSinkCommand extends SimpleSinkCommand<Map<String, Object>> {
         counters.sinkErrorCounter());
   }
 
-  private SinkStoreForward createStoreForward(
+  SinkStoreForward createStoreForward(
       MetricClientProvider metricClientProvider,
       JobContext jobContext,
       ZerobusSinkDto.Config config,
       String nodeId,
       Flusher<Map<String, Object>> flusher,
-      SinkMessagePreProcessor<Map<String, Object>> preprocessor) {
+      SinkMessagePreProcessor<Map<String, Object>> preprocessor,
+      SinkCounters counters) {
     if (!config.isStoreAndForwardEnabled() || jobContext.getExecutionHooks() != null) {
       return SinkStoreForward.noop();
     }
@@ -94,21 +95,12 @@ public class ZerobusSinkCommand extends SimpleSinkCommand<Map<String, Object>> {
                 config.getForwardRetryIntervalMillis(),
                 batchSize(),
                 nodeId),
-            new ZerobusConnectionFailureClassifier(),
+            new ZerobusConnectionFailureClassifier().orDestinationFailure(),
             metricClientProvider.counter(METRIC_NAME_STORE_FORWARD_BUFFERED, metricTags),
             metricClientProvider.counter(METRIC_NAME_STORE_FORWARD_REPLAYED, metricTags),
             metricClientProvider.counter(METRIC_NAME_STORE_FORWARD_DROPPED, metricTags));
 
-    // Replay re-runs the normal preprocess+flush; the flusher reconnects its stream as needed.
-    storeForward.start(
-        records -> {
-          PreparedInputEvents<Map<String, Object>> prepared = new PreparedInputEvents<>();
-          long ts = System.currentTimeMillis();
-          for (RecordFleakData record : records) {
-            prepared.add(record, preprocessor.preprocess(record, ts));
-          }
-          boundedByTermination(flusher, () -> flusher.flush(prepared, Map.of()));
-        });
+    storeForward.start(storedRecordReplay(flusher, preprocessor, counters));
     return storeForward;
   }
 
