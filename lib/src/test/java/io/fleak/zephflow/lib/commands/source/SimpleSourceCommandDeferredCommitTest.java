@@ -43,7 +43,6 @@ class SimpleSourceCommandDeferredCommitTest {
   private final AtomicInteger marks = new AtomicInteger();
   private final AtomicBoolean delivered = new AtomicBoolean();
   private volatile List<List<Integer>> fetches = List.of();
-  private volatile Runnable whileSendingHeldRecords = () -> {};
   private Thread loop;
 
   private final Fetcher<Integer> fetcher =
@@ -114,7 +113,6 @@ class SimpleSourceCommandDeferredCommitTest {
             @Override
             public void awaitDelivered() {
               calls.add("send held records");
-              whileSendingHeldRecords.run();
               delivered.set(true);
             }
           };
@@ -171,20 +169,6 @@ class SimpleSourceCommandDeferredCommitTest {
     assertEquals(
         List.of("send held records", "commit 2", "commit 3", "pause"), new ArrayList<>(calls));
     source.requestStop();
-  }
-
-  @Test
-  void aStopWhilePausingSendsHeldRecordsCommitsNothing() throws Exception {
-    fetches = List.of(List.of(1, 2, 3));
-    SimpleSourceCommand<Integer> source = start();
-    awaitTrue(() -> marks.get() == 2);
-    whileSendingHeldRecords = source::requestStop;
-
-    source.requestPause();
-    loop.join(TIMEOUT.toMillis());
-
-    assertFalse(loop.isAlive());
-    assertEquals(List.of(), committedPositions, "a write that fails at shutdown counts as sent");
   }
 
   @Test

@@ -39,7 +39,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
   // Set only by requestStop() and terminate(); finished is also set when the fetcher is exhausted.
   private final AtomicBoolean stopping = new AtomicBoolean();
   private final SourcePause pause = new SourcePause();
-  private final DeferredCommits deferredCommits = new DeferredCommits(stopping::get);
+  private final DeferredCommits deferredCommits = new DeferredCommits();
 
   protected SimpleSourceCommand(
       String nodeId,

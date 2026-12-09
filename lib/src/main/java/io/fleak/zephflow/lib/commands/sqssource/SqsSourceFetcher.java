@@ -41,7 +41,7 @@ import software.amazon.awssdk.services.sqs.model.ReceiveMessageResponse;
 public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
 
   private static final long BACKLOG_READ_INTERVAL_NANOS = Duration.ofSeconds(30).toNanos();
-  private static final long VISIBILITY_EXTENSION_MARGIN_NANOS = Duration.ofSeconds(5).toNanos();
+  private static final int VISIBILITY_EXTENSION_MARGIN_SECONDS = 5;
   private static final int MAX_BATCH_ENTRIES = 10;
 
   private final SqsClient sqsClient;
@@ -199,27 +199,30 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
     if (visibilityTimeoutSeconds <= 0 || visibleAgainNanosAwaitingDelete.isEmpty()) {
       return;
     }
+    int receiveSeconds = waitTimeSeconds + VISIBILITY_EXTENSION_MARGIN_SECONDS;
+    int extensionSeconds = Math.max(visibilityTimeoutSeconds, receiveSeconds);
     long now = nanoClock.getAsLong();
-    long receiveEndsNanos =
-        now + Duration.ofSeconds(waitTimeSeconds).toNanos() + VISIBILITY_EXTENSION_MARGIN_NANOS;
+    long receiveEndsNanos = now + Duration.ofSeconds(receiveSeconds).toNanos();
     List<String> lapsing =
         visibleAgainNanosAwaitingDelete.entrySet().stream()
             .filter(entry -> entry.getValue() <= receiveEndsNanos)
             .map(Map.Entry::getKey)
             .toList();
+    long visibleAgainNanos = now + Duration.ofSeconds(extensionSeconds).toNanos();
     for (List<String> batch : Lists.partition(lapsing, MAX_BATCH_ENTRIES)) {
-      extendVisibility(batch, now + visibilityTimeoutNanos());
+      extendVisibility(batch, extensionSeconds, visibleAgainNanos);
     }
   }
 
-  private void extendVisibility(List<String> receiptHandles, long visibleAgainNanos) {
+  private void extendVisibility(
+      List<String> receiptHandles, int extensionSeconds, long visibleAgainNanos) {
     List<ChangeMessageVisibilityBatchRequestEntry> entries = new ArrayList<>();
     for (int index = 0; index < receiptHandles.size(); index++) {
       entries.add(
           ChangeMessageVisibilityBatchRequestEntry.builder()
               .id(String.valueOf(index))
               .receiptHandle(receiptHandles.get(index))
-              .visibilityTimeout(visibilityTimeoutSeconds)
+              .visibilityTimeout(extensionSeconds)
               .build());
     }
     List<BatchResultErrorEntry> failed;
@@ -236,16 +239,24 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
       log.warn("Failed to extend the visibility of SQS messages awaiting delete", e);
       return;
     }
-    receiptHandles.forEach(
-        handle -> visibleAgainNanosAwaitingDelete.put(handle, visibleAgainNanos));
-    for (BatchResultErrorEntry failure : failed) {
-      String receiptHandle = receiptHandles.get(Integer.parseInt(failure.id()));
-      // Not retried: the message is visible again or the handle expired, so it may be redelivered
-      visibleAgainNanosAwaitingDelete.remove(receiptHandle);
+    Map<String, BatchResultErrorEntry> failureById = new HashMap<>();
+    failed.forEach(failure -> failureById.put(failure.id(), failure));
+    for (int index = 0; index < receiptHandles.size(); index++) {
+      String receiptHandle = receiptHandles.get(index);
+      BatchResultErrorEntry failure = failureById.get(String.valueOf(index));
+      if (failure == null) {
+        visibleAgainNanosAwaitingDelete.put(receiptHandle, visibleAgainNanos);
+        continue;
+      }
       log.warn(
-          "Failed to extend the visibility of SQS message with receiptHandle {}: {}",
+          "Failed to extend the visibility of SQS message with receiptHandle {}: {} {}",
           receiptHandle,
+          failure.code(),
           failure.message());
+      // A rejected handle (expired, or the message is visible again) cannot be extended any more
+      if (Boolean.TRUE.equals(failure.senderFault())) {
+        visibleAgainNanosAwaitingDelete.remove(receiptHandle);
+      }
     }
   }
 

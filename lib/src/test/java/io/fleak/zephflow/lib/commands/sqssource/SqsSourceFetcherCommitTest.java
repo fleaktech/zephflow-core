@@ -224,11 +224,93 @@ class SqsSourceFetcherCommitTest {
         "extended once their visibility could lapse during the next receive, not after the delete");
   }
 
+  @Test
+  void anExtensionLastsAtLeastAsLongAsTheReceiveThatFollowsIt() throws Exception {
+    List<ChangeMessageVisibilityBatchRequest> extensions = recordExtensions();
+    when(sqsClient.receiveMessage(any(ReceiveMessageRequest.class)))
+        .thenReturn(received("r1"))
+        .thenReturn(received());
+    SqsSourceFetcher clockedFetcher =
+        new SqsSourceFetcher(sqsClient, QUEUE_URL, 10, 20, 10, () -> 0L);
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) clockedFetcher.committer();
+
+    clockedFetcher.fetch();
+    committer.positionThrough(1);
+    clockedFetcher.fetch();
+
+    assertEquals(
+        List.of(
+            ChangeMessageVisibilityBatchRequest.builder()
+                .queueUrl(QUEUE_URL)
+                .entries(visibility("0", "r1", 25))
+                .build()),
+        extensions,
+        "extended for the 20-second receive and margin, not the 10-second visibility timeout");
+  }
+
+  @Test
+  void anExtensionThatFailsOnTheServiceSideIsTriedAgain() throws Exception {
+    AtomicLong nanos = new AtomicLong();
+    List<ChangeMessageVisibilityBatchRequest> extensions = new ArrayList<>();
+    when(sqsClient.changeMessageVisibilityBatch(any(ChangeMessageVisibilityBatchRequest.class)))
+        .thenAnswer(
+            call -> {
+              extensions.add(call.getArgument(0));
+              return ChangeMessageVisibilityBatchResponse.builder()
+                  .failed(
+                      BatchResultErrorEntry.builder()
+                          .id("0")
+                          .senderFault(extensions.size() > 1)
+                          .code("error")
+                          .build())
+                  .build();
+            });
+    when(sqsClient.receiveMessage(any(ReceiveMessageRequest.class)))
+        .thenReturn(received("r1"))
+        .thenReturn(received());
+    SqsSourceFetcher clockedFetcher =
+        new SqsSourceFetcher(sqsClient, QUEUE_URL, 10, 20, 30, nanos::get);
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) clockedFetcher.committer();
+
+    clockedFetcher.fetch();
+    committer.positionThrough(1);
+    nanos.set(Duration.ofSeconds(6).toNanos());
+    clockedFetcher.fetch();
+    clockedFetcher.fetch();
+    clockedFetcher.fetch();
+
+    ChangeMessageVisibilityBatchRequest extension =
+        ChangeMessageVisibilityBatchRequest.builder()
+            .queueUrl(QUEUE_URL)
+            .entries(visibility("0", "r1"))
+            .build();
+    assertEquals(
+        List.of(extension, extension),
+        extensions,
+        "a service error is tried on the next receive; a rejected handle is dropped");
+  }
+
+  private List<ChangeMessageVisibilityBatchRequest> recordExtensions() {
+    List<ChangeMessageVisibilityBatchRequest> extensions = new ArrayList<>();
+    when(sqsClient.changeMessageVisibilityBatch(any(ChangeMessageVisibilityBatchRequest.class)))
+        .thenAnswer(
+            call -> {
+              extensions.add(call.getArgument(0));
+              return ChangeMessageVisibilityBatchResponse.builder().build();
+            });
+    return extensions;
+  }
+
   private static ChangeMessageVisibilityBatchRequestEntry visibility(String id, String handle) {
+    return visibility(id, handle, 30);
+  }
+
+  private static ChangeMessageVisibilityBatchRequestEntry visibility(
+      String id, String handle, int seconds) {
     return ChangeMessageVisibilityBatchRequestEntry.builder()
         .id(id)
         .receiptHandle(handle)
-        .visibilityTimeout(30)
+        .visibilityTimeout(seconds)
         .build();
   }
 

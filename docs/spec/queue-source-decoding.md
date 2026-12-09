@@ -201,7 +201,10 @@ As in the message-source spec 8, and:
   in memory (S3, Azure Blob, Databricks, Splunk HEC) delays the delete until it writes its batch;
   messages still held or being written when the job stops stay on the queue, and are received
   again after the visibility timeout. While a delete waits, the source extends the message's
-  visibility before each receive, so SQS does not hand it out again.
+  visibility before each receive, for at least the receive's wait plus five seconds, so SQS does
+  not hand it out again. The extension runs on the fetching thread, so a pause or a sink write
+  that blocks that thread past the visibility timeout can still let SQS deliver the message again
+  (a duplicate, not a loss).
 - SQS bodies are text: the fetcher re-encodes each body as UTF-8 before decoding, so compressed
   data and binary formats (avro, protobuf, parquet) cannot arrive intact, as on StdIn. A `decoding`
   with a codec other than `auto`, or with a binary format, passes validation and then fails on

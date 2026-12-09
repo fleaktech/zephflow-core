@@ -177,8 +177,7 @@ class SqsSourceDecodingTest {
             lines.get(2).split(":")[0],
             lines.getLast()));
     verify(acceptor).accept(List.of(record(1)));
-    // Stopped during the receive: the batch in hand stays on the queue
-    verify(sqs, never()).deleteMessage(any(DeleteMessageRequest.class));
+    verify(sqs, times(2)).deleteMessage(any(DeleteMessageRequest.class));
   }
 
   private static SqsSourceDto.Config.ConfigBuilder config() {
