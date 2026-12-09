@@ -17,14 +17,23 @@ import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.SourceEventAcceptor;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.function.BooleanSupplier;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
+/**
+ * Commits each read position once the sinks have delivered the records before it. Nothing is
+ * committed once the source is stopping: a write the sinks give up on at shutdown counts as
+ * delivered, so the records behind it are left to be read again.
+ */
 @Slf4j
+@RequiredArgsConstructor
 final class DeferredCommits {
 
   private record Pending(DeliveryCheck delivery, Fetcher.Position position) {}
 
   private final Deque<Pending> pending = new ArrayDeque<>();
+  private final BooleanSupplier stopping;
 
   void add(DeliveryCheck delivery, Fetcher.Position position) {
     pending.addLast(new Pending(delivery, position));
@@ -33,14 +42,16 @@ final class DeferredCommits {
 
   // Each position covers only the partitions read since the one before, so every one is committed
   void commitDelivered() {
-    while (!pending.isEmpty() && pending.peekFirst().delivery().isDelivered()) {
+    while (!stopping.getAsBoolean()
+        && !pending.isEmpty()
+        && pending.peekFirst().delivery().isDelivered()) {
       commit(pending.pollFirst().position());
     }
   }
 
   void commitAll(SourceEventAcceptor sourceEventAcceptor) throws Exception {
     sourceEventAcceptor.markDelivery().awaitDelivered();
-    while (!pending.isEmpty()) {
+    while (!stopping.getAsBoolean() && !pending.isEmpty()) {
       commit(pending.pollFirst().position());
     }
   }

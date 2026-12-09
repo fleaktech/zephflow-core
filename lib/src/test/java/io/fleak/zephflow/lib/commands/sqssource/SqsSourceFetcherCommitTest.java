@@ -22,9 +22,11 @@ import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.SourceLoopHarness;
 import io.fleak.zephflow.lib.commands.source.SourceLoopHarness.ProcessKilled;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.services.sqs.SqsClient;
@@ -181,6 +183,53 @@ class SqsSourceFetcherCommitTest {
         List.of(List.of(), List.of("r1"), List.of("r2", "r3", "r4")),
         deletedPerStep,
         "a position covers the messages handled since the one before");
+  }
+
+  @Test
+  void messagesAwaitingDeleteStayInvisibleWhileTheSourceWaitsForTheSinks() throws Exception {
+    AtomicLong nanos = new AtomicLong();
+    List<ChangeMessageVisibilityBatchRequest> extensions = new ArrayList<>();
+    when(sqsClient.changeMessageVisibilityBatch(any(ChangeMessageVisibilityBatchRequest.class)))
+        .thenAnswer(
+            call -> {
+              extensions.add(call.getArgument(0));
+              return ChangeMessageVisibilityBatchResponse.builder().build();
+            });
+    when(sqsClient.receiveMessage(any(ReceiveMessageRequest.class)))
+        .thenReturn(received("r1", "r2", "r3"))
+        .thenReturn(received());
+    SqsSourceFetcher clockedFetcher =
+        new SqsSourceFetcher(sqsClient, QUEUE_URL, 10, 20, 30, nanos::get);
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) clockedFetcher.committer();
+
+    clockedFetcher.fetch();
+    Fetcher.Position position = committer.positionThrough(2);
+    nanos.set(Duration.ofSeconds(4).toNanos());
+    clockedFetcher.fetch();
+    List<ChangeMessageVisibilityBatchRequest> beforeTheyCouldLapse = List.copyOf(extensions);
+    nanos.set(Duration.ofSeconds(6).toNanos());
+    clockedFetcher.fetch();
+    position.commit();
+    nanos.set(Duration.ofSeconds(60).toNanos());
+    clockedFetcher.fetch();
+
+    assertEquals(List.of(), beforeTheyCouldLapse);
+    assertEquals(
+        List.of(
+            ChangeMessageVisibilityBatchRequest.builder()
+                .queueUrl(QUEUE_URL)
+                .entries(visibility("0", "r1"), visibility("1", "r2"))
+                .build()),
+        extensions,
+        "extended once their visibility could lapse during the next receive, not after the delete");
+  }
+
+  private static ChangeMessageVisibilityBatchRequestEntry visibility(String id, String handle) {
+    return ChangeMessageVisibilityBatchRequestEntry.builder()
+        .id(id)
+        .receiptHandle(handle)
+        .visibilityTimeout(30)
+        .build();
   }
 
   private static ReceiveMessageResponse received(String... receiptHandles) {

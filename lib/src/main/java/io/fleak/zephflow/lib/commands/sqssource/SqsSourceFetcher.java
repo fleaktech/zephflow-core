@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.sqssource;
 
+import com.google.common.collect.Lists;
 import io.fleak.zephflow.lib.commands.source.CommitStrategy;
 import io.fleak.zephflow.lib.commands.source.FetchProgress;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
@@ -26,6 +27,9 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry;
+import software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityBatchRequest;
+import software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityBatchRequestEntry;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
 import software.amazon.awssdk.services.sqs.model.GetQueueAttributesRequest;
 import software.amazon.awssdk.services.sqs.model.Message;
@@ -37,14 +41,18 @@ import software.amazon.awssdk.services.sqs.model.ReceiveMessageResponse;
 public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
 
   private static final long BACKLOG_READ_INTERVAL_NANOS = Duration.ofSeconds(30).toNanos();
+  private static final long VISIBILITY_EXTENSION_MARGIN_NANOS = Duration.ofSeconds(5).toNanos();
+  private static final int MAX_BATCH_ENTRIES = 10;
 
   private final SqsClient sqsClient;
   private final String queueUrl;
   private final int maxNumberOfMessages;
   private final int waitTimeSeconds;
   private final int visibilityTimeoutSeconds;
-  private final ConcurrentLinkedQueue<String> pendingReceiptHandles = new ConcurrentLinkedQueue<>();
-  private final FetchProgress<String> progress = new FetchProgress<>();
+  private final ConcurrentLinkedQueue<Received> pendingReceived = new ConcurrentLinkedQueue<>();
+  private final FetchProgress<Received> progress = new FetchProgress<>();
+  // Messages whose delete waits for the sinks, by receipt handle, with when they turn visible again
+  private final Map<String, Long> visibleAgainNanosAwaitingDelete = new LinkedHashMap<>();
   private final LongSupplier nanoClock;
   private Long lastBacklogReadNanos;
   private volatile SourceBacklog backlog = SourceBacklog.UNKNOWN;
@@ -79,9 +87,12 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
     this.visibilityTimeoutSeconds = visibilityTimeoutSeconds;
   }
 
+  private record Received(String receiptHandle, long visibleAgainNanos) {}
+
   @Override
   public List<SqsReceivedMessage> fetch() {
     maybeReadBacklog();
+    extendVisibilityOfMessagesAwaitingDelete();
     ReceiveMessageRequest request =
         ReceiveMessageRequest.builder()
             .queueUrl(queueUrl)
@@ -95,23 +106,24 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
 
     if (messages == null || messages.isEmpty()) {
       log.debug("No messages received from SQS queue: {}", queueUrl);
-      pendingReceiptHandles.addAll(progress.next(List.of()));
+      pendingReceived.addAll(progress.next(List.of()));
       return List.of();
     }
 
+    long visibleAgainNanos = nanoClock.getAsLong() + visibilityTimeoutNanos();
     List<SqsReceivedMessage> result = new ArrayList<>(messages.size());
-    List<String> receiptHandles = new ArrayList<>(messages.size());
+    List<Received> received = new ArrayList<>(messages.size());
     for (Message message : messages) {
       SqsReceivedMessage receivedMessage =
           new SqsReceivedMessage(
               message.body().getBytes(StandardCharsets.UTF_8),
               message.messageId(),
               message.receiptHandle());
-      receiptHandles.add(message.receiptHandle());
+      received.add(new Received(message.receiptHandle(), visibleAgainNanos));
       result.add(receivedMessage);
     }
 
-    pendingReceiptHandles.addAll(progress.next(receiptHandles));
+    pendingReceived.addAll(progress.next(received));
 
     log.debug("Fetched {} messages from SQS queue: {}", result.size(), queueUrl);
     return result;
@@ -158,30 +170,101 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
     return new PositionCommitter() {
       @Override
       public void commit() {
-        pendingReceiptHandles.addAll(progress.rest());
+        pendingReceived.addAll(progress.rest());
         delete(takePending());
       }
 
       @Override
       public Position positionThrough(int handledRecords) {
-        pendingReceiptHandles.addAll(progress.through(handledRecords));
-        List<String> handled = takePending();
-        return () -> delete(handled);
+        pendingReceived.addAll(progress.through(handledRecords));
+        List<Received> handled = takePending();
+        handled.forEach(
+            message ->
+                visibleAgainNanosAwaitingDelete.put(
+                    message.receiptHandle(), message.visibleAgainNanos()));
+        return () -> {
+          handled.forEach(
+              message -> visibleAgainNanosAwaitingDelete.remove(message.receiptHandle()));
+          delete(handled);
+        };
       }
     };
   }
 
-  private List<String> takePending() {
-    List<String> taken = new ArrayList<>();
-    String receiptHandle;
-    while ((receiptHandle = pendingReceiptHandles.poll()) != null) {
-      taken.add(receiptHandle);
+  /**
+   * Keeps the messages whose delete waits for the sinks invisible through the coming receive, so
+   * SQS does not hand them out again with a new receipt handle that the delete would not match.
+   */
+  private void extendVisibilityOfMessagesAwaitingDelete() {
+    if (visibilityTimeoutSeconds <= 0 || visibleAgainNanosAwaitingDelete.isEmpty()) {
+      return;
+    }
+    long now = nanoClock.getAsLong();
+    long receiveEndsNanos =
+        now + Duration.ofSeconds(waitTimeSeconds).toNanos() + VISIBILITY_EXTENSION_MARGIN_NANOS;
+    List<String> lapsing =
+        visibleAgainNanosAwaitingDelete.entrySet().stream()
+            .filter(entry -> entry.getValue() <= receiveEndsNanos)
+            .map(Map.Entry::getKey)
+            .toList();
+    for (List<String> batch : Lists.partition(lapsing, MAX_BATCH_ENTRIES)) {
+      extendVisibility(batch, now + visibilityTimeoutNanos());
+    }
+  }
+
+  private void extendVisibility(List<String> receiptHandles, long visibleAgainNanos) {
+    List<ChangeMessageVisibilityBatchRequestEntry> entries = new ArrayList<>();
+    for (int index = 0; index < receiptHandles.size(); index++) {
+      entries.add(
+          ChangeMessageVisibilityBatchRequestEntry.builder()
+              .id(String.valueOf(index))
+              .receiptHandle(receiptHandles.get(index))
+              .visibilityTimeout(visibilityTimeoutSeconds)
+              .build());
+    }
+    List<BatchResultErrorEntry> failed;
+    try {
+      failed =
+          sqsClient
+              .changeMessageVisibilityBatch(
+                  ChangeMessageVisibilityBatchRequest.builder()
+                      .queueUrl(queueUrl)
+                      .entries(entries)
+                      .build())
+              .failed();
+    } catch (Exception e) {
+      log.warn("Failed to extend the visibility of SQS messages awaiting delete", e);
+      return;
+    }
+    receiptHandles.forEach(
+        handle -> visibleAgainNanosAwaitingDelete.put(handle, visibleAgainNanos));
+    for (BatchResultErrorEntry failure : failed) {
+      String receiptHandle = receiptHandles.get(Integer.parseInt(failure.id()));
+      // Not retried: the message is visible again or the handle expired, so it may be redelivered
+      visibleAgainNanosAwaitingDelete.remove(receiptHandle);
+      log.warn(
+          "Failed to extend the visibility of SQS message with receiptHandle {}: {}",
+          receiptHandle,
+          failure.message());
+    }
+  }
+
+  private long visibilityTimeoutNanos() {
+    return Duration.ofSeconds(visibilityTimeoutSeconds).toNanos();
+  }
+
+  private List<Received> takePending() {
+    List<Received> taken = new ArrayList<>();
+    Received received;
+    while ((received = pendingReceived.poll()) != null) {
+      taken.add(received);
     }
     return taken;
   }
 
-  private void delete(List<String> receiptHandles) {
-    for (String receiptHandle : receiptHandles) {
+  private void delete(List<Received> messages) {
+    for (Received message : messages) {
+      String receiptHandle = message.receiptHandle();
       try {
         DeleteMessageRequest deleteRequest =
             DeleteMessageRequest.builder().queueUrl(queueUrl).receiptHandle(receiptHandle).build();
