@@ -276,6 +276,28 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     countSinkErrors(sinkErrorCounter, errors, tags);
   }
 
+  /**
+   * Sends each record through {@link Flusher#flushNow} in a call of its own, for a batch the
+   * destination rejected as a whole because of what one of its records holds, so only that record
+   * fails.
+   */
+  public static <T> FlushResult flushEachAlone(
+      PreparedInputEvents<T> events, Flusher<T> flusher, Map<String, String> metricTags)
+      throws Exception {
+    int successCount = 0;
+    long flushedDataSize = 0;
+    List<ErrorOutput> errors = new ArrayList<>();
+    for (Pair<RecordFleakData, T> pair : events.rawAndPreparedList()) {
+      PreparedInputEvents<T> single = new PreparedInputEvents<>();
+      single.add(pair.getLeft(), pair.getRight());
+      FlushResult result = flusher.flushNow(single, metricTags);
+      successCount += result.successCount();
+      flushedDataSize += result.flushedDataSize();
+      errors.addAll(result.errorOutputList());
+    }
+    return new FlushResult(successCount, flushedDataSize, errors);
+  }
+
   /** Once termination starts, the close is waited for only until the termination deadline. */
   @Override
   public void terminate() throws IOException {

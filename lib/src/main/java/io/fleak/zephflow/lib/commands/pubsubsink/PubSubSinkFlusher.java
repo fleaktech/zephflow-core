@@ -67,16 +67,19 @@ public class PubSubSinkFlusher implements SimpleSinkCommand.Flusher<PubSubOutbou
   }
 
   /**
-   * Throws when Pub/Sub could not take the messages. A publish Pub/Sub rejects as {@code
-   * INVALID_ARGUMENT}, such as for a message over the size limit or an invalid ordering key, comes
-   * back as error results. Every other status ({@code UNAVAILABLE}, {@code DEADLINE_EXCEEDED},
-   * {@code RESOURCE_EXHAUSTED}, {@code PERMISSION_DENIED}, {@code NOT_FOUND}, ...) and any other
-   * failure is about the topic or the connection.
+   * Throws when Pub/Sub could not take the messages. Pub/Sub rejects a whole publish as {@code
+   * INVALID_ARGUMENT} for one message it cannot take, such as one over the size limit or failing
+   * the topic schema; the messages are then published one per call so only that message comes back
+   * as an error result. A topic whose schema is gone also answers {@code INVALID_ARGUMENT}, so its
+   * messages are dropped the same way. Every other status ({@code UNAVAILABLE}, {@code
+   * DEADLINE_EXCEEDED}, {@code RESOURCE_EXHAUSTED}, {@code PERMISSION_DENIED}, {@code NOT_FOUND},
+   * ...) and any other failure is about the topic or the connection.
    */
   @Override
   public SimpleSinkCommand.FlushResult flushNow(
       SimpleSinkCommand.PreparedInputEvents<PubSubOutboundMessage> preparedInputEvents,
-      Map<String, String> metricTags) {
+      Map<String, String> metricTags)
+      throws Exception {
     List<PubSubOutboundMessage> messages = preparedInputEvents.preparedList();
     if (messages.isEmpty()) {
       return new SimpleSinkCommand.FlushResult(0, 0, List.of());
@@ -88,6 +91,9 @@ public class PubSubSinkFlusher implements SimpleSinkCommand.Flusher<PubSubOutbou
     } catch (ApiException e) {
       if (e.getStatusCode().getCode() != StatusCode.Code.INVALID_ARGUMENT) {
         throw new DestinationFailureException(e, List.of());
+      }
+      if (messages.size() > 1) {
+        return SimpleSinkCommand.flushEachAlone(preparedInputEvents, this, metricTags);
       }
       return failedPublish(preparedInputEvents, e);
     } catch (Exception e) {

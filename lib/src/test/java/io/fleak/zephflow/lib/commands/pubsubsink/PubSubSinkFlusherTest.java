@@ -243,6 +243,27 @@ class PubSubSinkFlusherTest {
         result);
   }
 
+  @Test
+  void flushNowPublishesEachMessageAloneWhenPubSubRejectsTheBatchAsInvalid() throws Exception {
+    ApiException invalid = apiException(StatusCode.Code.INVALID_ARGUMENT);
+    when(publishCallable.call(any(PublishRequest.class)))
+        .thenThrow(invalid)
+        .thenReturn(PublishResponse.newBuilder().addMessageIds("m1").build())
+        .thenThrow(invalid);
+    SimpleSinkCommand.PreparedInputEvents<PubSubOutboundMessage> prepared = oneMessage();
+    RecordFleakData second = new RecordFleakData(Map.of("d", new StringPrimitiveFleakData("v2")));
+    prepared.add(second, new PubSubOutboundMessage("{\"d\":\"v2\"}", null));
+
+    SimpleSinkCommand.FlushResult result = flusher.flushNow(prepared, Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            1,
+            "{\"d\":\"v1\"}".length(),
+            List.of(new ErrorOutput(second, "Pub/Sub publish failed: " + invalid.getMessage()))),
+        result);
+  }
+
   private static ApiException apiException(StatusCode.Code code) {
     return ApiExceptionFactory.createException(
         new RuntimeException(code.name()),

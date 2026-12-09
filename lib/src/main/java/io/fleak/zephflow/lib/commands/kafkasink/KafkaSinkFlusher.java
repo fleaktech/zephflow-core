@@ -33,6 +33,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.clients.producer.Callback;
@@ -222,8 +223,11 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
    */
   private static boolean isSharedBatchWithInvalidRecord(Throwable failure) {
     return failure.getClass() == KafkaException.class
-        && failure.getMessage() != null
-        && failure.getMessage().startsWith(SHARED_BATCH_WITH_INVALID_RECORD_MESSAGE);
+        && isSharedBatchWithInvalidRecordMessage(failure.getMessage());
+  }
+
+  private static boolean isSharedBatchWithInvalidRecordMessage(String message) {
+    return message != null && message.startsWith(SHARED_BATCH_WITH_INVALID_RECORD_MESSAGE);
   }
 
   /**
@@ -303,8 +307,9 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
    * Sends and waits for the acks in every delivery mode, so the store keeps the records until a
    * broker has them. Throws when Kafka could not take a record for any reason other than the record
    * itself: an unreachable broker, a delivery timeout, a broker error. Records Kafka rejects for
-   * their content (too large, invalid, or batched with an invalid record) and records that fail
-   * encoding come back as error results.
+   * their content (too large, invalid) and records that fail encoding come back as error results.
+   * Records Kafka failed only because they were batched with an invalid one are sent once more, now
+   * without it.
    */
   @Override
   public SimpleSinkCommand.FlushResult flushNow(
@@ -323,14 +328,32 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
     } catch (RuntimeException unreachable) {
       throw new DestinationFailureException(unreachable, List.of());
     }
-    return sendAndAwaitAcks(
-        events,
-        metricTags,
+    Consumer<Throwable> throwUnlessAboutTheRecord =
         failure -> {
           if (!isPermanentRecordFailure(failure)) {
             throw new DestinationFailureException(failure, List.of());
           }
-        });
+        };
+    SimpleSinkCommand.FlushResult result =
+        sendAndAwaitAcks(events, metricTags, throwUnlessAboutTheRecord);
+    Map<Boolean, List<ErrorOutput>> errorsByInvalidNeighbor =
+        result.errorOutputList().stream()
+            .collect(
+                Collectors.partitioningBy(
+                    error -> isSharedBatchWithInvalidRecordMessage(error.errorMessage())));
+    List<RecordFleakData> batchedWithInvalidRecord =
+        errorsByInvalidNeighbor.get(true).stream().map(ErrorOutput::inputEvent).toList();
+    if (batchedWithInvalidRecord.isEmpty()) {
+      return result;
+    }
+    SimpleSinkCommand.FlushResult resent =
+        sendAndAwaitAcks(batchedWithInvalidRecord, metricTags, throwUnlessAboutTheRecord);
+    List<ErrorOutput> errors = new ArrayList<>(errorsByInvalidNeighbor.get(false));
+    errors.addAll(resent.errorOutputList());
+    return new SimpleSinkCommand.FlushResult(
+        result.successCount() + resent.successCount(),
+        result.flushedDataSize() + resent.flushedDataSize(),
+        errors);
   }
 
   /**

@@ -86,10 +86,11 @@ public class ElasticsearchSinkFlusher
 
   /**
    * Throws when Elasticsearch could not take the documents: the request failed, its response was
-   * unreadable, or the request or a document got a status that is not about the document (401, 403,
-   * 404, 408, 429 or 5xx). Documents with any other error status, such as 400 for a document the
-   * mapping cannot take or 409, come back as error results, as does a whole request rejected with
-   * such a status (400, 413).
+   * unreadable or did not hold one result per document, or the request or a document got a status
+   * that is not about the document (401, 403, 404, 408, 429 or 5xx). Documents with any other error
+   * status, such as 400 for a document the mapping cannot take or 409, come back as error results,
+   * as does a whole request rejected with such a status (400, 413). A missing ingest pipeline is
+   * also reported per document as 400, so its documents are dropped the same way.
    */
   @Override
   public SimpleSinkCommand.FlushResult flushNow(
@@ -125,7 +126,18 @@ public class ElasticsearchSinkFlusher
     } catch (IOException unreadable) {
       throw new DestinationFailureException(unreadable, List.of());
     }
-    for (JsonNode item : bulkResponse.path("items")) {
+    JsonNode items = bulkResponse.path("items");
+    if (items.size() != docs.size()) {
+      throw new DestinationFailureException(
+          new IllegalStateException(
+              "Elasticsearch returned "
+                  + items.size()
+                  + " results for "
+                  + docs.size()
+                  + " documents"),
+          List.of());
+    }
+    for (JsonNode item : items) {
       JsonNode indexResult = item.path("index");
       if (isDestinationStatus(indexResult.path("status").asInt(200))) {
         throw new DestinationFailureException(

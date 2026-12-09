@@ -68,19 +68,24 @@ public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData
   /**
    * Throws when Kinesis could not take the records: a failed call, or any entry it failed. Every
    * entry error code Kinesis returns (shard throughput, internal failure, KMS throttling or access)
-   * is about the stream, not the record. A call Kinesis rejects as invalid ({@link
-   * InvalidArgumentException}, {@link ValidationException}), such as for a record over the size
-   * limit, and records that fail encoding come back as error results.
+   * is about the stream, not the record. Kinesis rejects a whole call as invalid ({@link
+   * InvalidArgumentException}, {@link ValidationException}) for one record over a limit, such as
+   * its size or partition key length; the records are then sent one per call so only that record
+   * comes back as an error result, as do records that fail encoding.
    */
   @Override
   public SimpleSinkCommand.FlushResult flushNow(
       SimpleSinkCommand.PreparedInputEvents<RecordFleakData> preparedInputEvents,
-      Map<String, String> metricTags) {
+      Map<String, String> metricTags)
+      throws Exception {
     SendOutcome outcome = send(preparedInputEvents);
-    if (outcome.destinationFailure() == null) {
-      return outcome.result();
+    if (outcome.destinationFailure() != null) {
+      throw new DestinationFailureException(outcome.destinationFailure(), outcome.recordErrors());
     }
-    throw new DestinationFailureException(outcome.destinationFailure(), outcome.recordErrors());
+    if (outcome.requestRejected() && preparedInputEvents.preparedList().size() > 1) {
+      return SimpleSinkCommand.flushEachAlone(preparedInputEvents, this, metricTags);
+    }
+    return outcome.result();
   }
 
   private SendOutcome send(
@@ -125,7 +130,7 @@ public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData
 
     if (records.isEmpty()) {
       return new SendOutcome(
-          new SimpleSinkCommand.FlushResult(0, 0, errorOutputs), recordErrors, null);
+          new SimpleSinkCommand.FlushResult(0, 0, errorOutputs), recordErrors, null, false);
     }
 
     PutRecordsRequest putRecordsRequest =
@@ -148,7 +153,8 @@ public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData
       return new SendOutcome(
           new SimpleSinkCommand.FlushResult(0, 0, errorOutputs),
           invalidRequest ? errorOutputs : recordErrors,
-          invalidRequest ? null : e);
+          invalidRequest ? null : e,
+          invalidRequest);
     }
 
     int successCount = 0;
@@ -173,17 +179,20 @@ public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData
     return new SendOutcome(
         new SimpleSinkCommand.FlushResult(successCount, flushedDataSize, errorOutputs),
         recordErrors,
-        destinationFailure);
+        destinationFailure,
+        false);
   }
 
   /**
    * @param recordErrors errors of records that fail on their own content
    * @param destinationFailure why Kinesis could not take records, or null when it could
+   * @param requestRejected whether Kinesis rejected the whole call as invalid
    */
   private record SendOutcome(
       SimpleSinkCommand.FlushResult result,
       List<ErrorOutput> recordErrors,
-      Exception destinationFailure) {}
+      Exception destinationFailure,
+      boolean requestRejected) {}
 
   @Override
   public SimpleSinkCommand.FlushResult flushBounded(

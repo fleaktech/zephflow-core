@@ -69,10 +69,11 @@ public class SmtpSinkFlusher implements SimpleSinkCommand.Flusher<PreparedEmail>
 
   /**
    * Stops at the first email the server could not take for a reason other than the email and
-   * throws: it cannot be reached, it refuses the login, or it replies with a temporary 4xx code (or
-   * 530/535, which are about the login). Emails it rejects with another permanent 5xx reply, such
-   * as an unknown recipient or a message too large, and emails that cannot be built, such as one
-   * with an invalid address, come back as error results.
+   * throws: it cannot be reached, it refuses the login or the configured sender, or it replies with
+   * a temporary 4xx code (or 530/535, which are about the login). Emails it rejects with another
+   * permanent 5xx reply, such as an unknown recipient or a message too large, or with 4.5.3 (too
+   * many recipients, which fails again on every retry), and emails that cannot be built, such as
+   * one with an invalid address, come back as error results.
    */
   @Override
   public SimpleSinkCommand.FlushResult flushNow(
@@ -85,6 +86,9 @@ public class SmtpSinkFlusher implements SimpleSinkCommand.Flusher<PreparedEmail>
     int sentCount = 0;
     long totalSize = 0;
     for (Pair<RecordFleakData, PreparedEmail> pair : preparedInputEvents.rawAndPreparedList()) {
+      if (closed) {
+        throw new IllegalStateException("SmtpSinkFlusher is closed");
+      }
       PreparedEmail email = pair.getValue();
       MimeMessage message;
       try {
@@ -111,30 +115,44 @@ public class SmtpSinkFlusher implements SimpleSinkCommand.Flusher<PreparedEmail>
     if (failure instanceof AuthenticationFailedException) {
       return false;
     }
-    List<Integer> replyCodes = replyCodes(failure);
-    if (replyCodes.isEmpty()) {
+    List<Exception> chain = chain(failure);
+    if (chain.stream().anyMatch(SMTPSenderFailedException.class::isInstance)) {
+      return false;
+    }
+    List<Exception> replies =
+        chain.stream()
+            .filter(
+                reply ->
+                    reply instanceof SMTPSendFailedException
+                        || reply instanceof SMTPAddressFailedException)
+            .toList();
+    if (replies.isEmpty()) {
       return failure instanceof SendFailedException;
     }
-    return replyCodes.stream().allMatch(code -> code >= 500 && code != 530 && code != 535);
+    return replies.stream().allMatch(SmtpSinkFlusher::rejectsTheEmail);
   }
 
-  /** The SMTP reply codes in {@code failure} and the exceptions chained to it. */
-  private static List<Integer> replyCodes(MessagingException failure) {
-    List<Integer> replyCodes = new ArrayList<>();
+  private static boolean rejectsTheEmail(Exception reply) {
+    int code =
+        reply instanceof SMTPSendFailedException sendFailure
+            ? sendFailure.getReturnCode()
+            : ((SMTPAddressFailedException) reply).getReturnCode();
+    if (code == 530 || code == 535) {
+      return false;
+    }
+    return code >= 500 || (reply.getMessage() != null && reply.getMessage().contains("4.5.3"));
+  }
+
+  /** {@code failure} and the exceptions chained to it. */
+  private static List<Exception> chain(MessagingException failure) {
+    List<Exception> chain = new ArrayList<>();
     for (Exception current = failure;
         current != null;
         current =
             current instanceof MessagingException chained ? chained.getNextException() : null) {
-      switch (current) {
-        case SMTPSendFailedException sendFailure -> replyCodes.add(sendFailure.getReturnCode());
-        case SMTPAddressFailedException addressFailure ->
-            replyCodes.add(addressFailure.getReturnCode());
-        case SMTPSenderFailedException senderFailure ->
-            replyCodes.add(senderFailure.getReturnCode());
-        default -> {}
-      }
+      chain.add(current);
     }
-    return replyCodes;
+    return chain;
   }
 
   private SimpleSinkCommand.FlushResult flushInternal(

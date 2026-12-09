@@ -214,16 +214,35 @@ class ElasticsearchSinkFlusherTest {
       ElasticsearchSinkFlusher flusher =
           new ElasticsearchSinkFlusher(es.host(), "idx", null, null, Map.of());
 
-      SimpleSinkCommand.FlushResult result = flusher.flushNow(twoDocs(), Map.of());
+      RecordFleakData first = (RecordFleakData) FleakData.wrap(Map.of("doc", "a"));
+      RecordFleakData second = (RecordFleakData) FleakData.wrap(Map.of("doc", "b"));
+      SimpleSinkCommand.PreparedInputEvents<ElasticsearchOutboundDoc> docs =
+          new SimpleSinkCommand.PreparedInputEvents<>();
+      docs.add(first, new ElasticsearchOutboundDoc(DOC_A));
+      docs.add(second, new ElasticsearchOutboundDoc(DOC_B));
 
-      SimpleSinkCommand.PreparedInputEvents<ElasticsearchOutboundDoc> docs = twoDocs();
+      SimpleSinkCommand.FlushResult result = flusher.flushNow(docs, Map.of());
+
       assertEquals(
           new SimpleSinkCommand.FlushResult(
               1,
               ("{\"index\":{\"_index\":\"idx\"}}\n" + DOC_A + "\n").length(),
-              List.of(
-                  new ErrorOutput(docs.rawAndPreparedList().get(1).getLeft(), "failed to parse"))),
+              List.of(new ErrorOutput(second, "failed to parse"))),
           result);
+    }
+  }
+
+  @Test
+  void flushNowThrowsWhenElasticsearchReturnsNoResultForADocument() throws Exception {
+    try (FakeEs es = FakeEs.serving("{\"errors\":false,\"items\":[]}")) {
+      ElasticsearchSinkFlusher flusher =
+          new ElasticsearchSinkFlusher(es.host(), "idx", null, null, Map.of());
+
+      DestinationFailureException failure =
+          assertThrows(
+              DestinationFailureException.class, () -> flusher.flushNow(twoDocs(), Map.of()));
+
+      assertEquals("Elasticsearch returned 0 results for 2 documents", failure.getMessage());
     }
   }
 

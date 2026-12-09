@@ -256,6 +256,57 @@ class KinesisFlusherTest {
         result);
   }
 
+  @Test
+  void flushNowSendsEachRecordAloneWhenKinesisRejectsTheBatchAsInvalid() throws Exception {
+    long sizeOfA = serializer.encode(event("a")).length;
+    when(kinesisClient.putRecords(any(PutRecordsRequest.class)))
+        .thenThrow(ValidationException.builder().message("partition key too long").build())
+        .thenReturn(
+            PutRecordsResponse.builder()
+                .records(PutRecordsResultEntry.builder().shardId("s").sequenceNumber("1").build())
+                .build())
+        .thenThrow(ValidationException.builder().message("partition key too long").build());
+
+    SimpleSinkCommand.FlushResult result =
+        flusher.flushNow(events(event("a"), event("b")), Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            1,
+            sizeOfA,
+            List.of(new ErrorOutput(event("b"), "Kinesis client error: partition key too long"))),
+        result);
+  }
+
+  @Test
+  void flushReportsAnEntryErrorForTheRecordSentAfterOneThatFailedEncoding() throws Exception {
+    RecordEncoder encoder = mock(RecordEncoder.class);
+    when(encoder.encode(event("a"))).thenThrow(new IllegalArgumentException("bad data"));
+    when(encoder.encode(event("b"))).thenReturn(new byte[] {1});
+    when(kinesisClient.putRecords(any(PutRecordsRequest.class)))
+        .thenReturn(
+            PutRecordsResponse.builder()
+                .failedRecordCount(1)
+                .records(
+                    PutRecordsResultEntry.builder()
+                        .errorCode("InternalFailure")
+                        .errorMessage("internal failure")
+                        .build())
+                .build());
+    KinesisFlusher kinesis = new KinesisFlusher(kinesisClient, STREAM_NAME, null, encoder);
+
+    SimpleSinkCommand.FlushResult result = kinesis.flush(events(event("a"), event("b")), Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0,
+            0,
+            List.of(
+                new ErrorOutput(event("a"), "Failed to process record: bad data"),
+                new ErrorOutput(event("b"), "internal failure"))),
+        result);
+  }
+
   private static SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events(
       RecordFleakData... records) {
     SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events =

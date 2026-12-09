@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Properties;
 import org.eclipse.angus.mail.smtp.SMTPAddressFailedException;
 import org.eclipse.angus.mail.smtp.SMTPSendFailedException;
+import org.eclipse.angus.mail.smtp.SMTPSenderFailedException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -269,6 +270,56 @@ class SmtpSinkFlusherTest {
               List.of(
                   new ErrorOutput(
                       events.rawAndPreparedList().get(1).getLeft(), noSuchUser.getMessage()))),
+          result);
+    }
+  }
+
+  @Test
+  void flushNowThrowsWhenTheServerRefusesTheSender() {
+    SendFailedException senderRefused =
+        new SendFailedException(
+            "Sender refused",
+            new SMTPSenderFailedException(
+                new InternetAddress(), "MAIL FROM", 550, "550 5.7.1 sender not allowed"));
+    try (MockedStatic<Transport> transport = mockStatic(Transport.class)) {
+      transport
+          .when(() -> Transport.send(any(Message.class), anyString(), anyString()))
+          .thenThrow(senderRefused);
+
+      DestinationFailureException failure =
+          assertThrows(
+              DestinationFailureException.class,
+              () -> flusher.flushNow(emails("a@test.com"), Map.of()));
+
+      assertSame(senderRefused, failure.getCause());
+    }
+  }
+
+  @Test
+  void flushNowReturnsAnEmailWithTooManyRecipients() throws Exception {
+    SendFailedException tooMany =
+        new SendFailedException(
+            "Invalid Addresses",
+            new SMTPAddressFailedException(
+                new InternetAddress("a@test.com"),
+                "RCPT TO",
+                452,
+                "452 4.5.3 Too many recipients"));
+    SimpleSinkCommand.PreparedInputEvents<PreparedEmail> events = emails("a@test.com");
+    try (MockedStatic<Transport> transport = mockStatic(Transport.class)) {
+      transport
+          .when(() -> Transport.send(any(Message.class), anyString(), anyString()))
+          .thenThrow(tooMany);
+
+      SimpleSinkCommand.FlushResult result = flusher.flushNow(events, Map.of());
+
+      assertEquals(
+          new SimpleSinkCommand.FlushResult(
+              0,
+              0,
+              List.of(
+                  new ErrorOutput(
+                      events.rawAndPreparedList().getFirst().getLeft(), tooMany.getMessage()))),
           result);
     }
   }

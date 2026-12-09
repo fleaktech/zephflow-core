@@ -33,6 +33,8 @@ import org.apache.kafka.clients.producer.Callback;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
+import org.apache.kafka.common.InvalidRecordException;
+import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.junit.jupiter.api.BeforeEach;
@@ -528,6 +530,26 @@ class KafkaSinkFlusherTest {
     assertEquals(
         new SimpleSinkCommand.FlushResult(
             1, TEST_DATA.length, List.of(new ErrorOutput(testEvents.get(1), "too large"))),
+        result);
+  }
+
+  @Test
+  void flushNowResendsRecordsKafkaFailedOnlyForAnInvalidNeighbor() throws Exception {
+    when(mockProducer.send(any(ProducerRecord.class)))
+        .thenReturn(CompletableFuture.failedFuture(new InvalidRecordException("invalid")))
+        .thenReturn(
+            CompletableFuture.failedFuture(
+                new KafkaException(
+                    "Failed to append record because it was part of a batch which had one more"
+                        + " more invalid records")))
+        .thenReturn(CompletableFuture.completedFuture(mock(RecordMetadata.class)));
+
+    SimpleSinkCommand.FlushResult result =
+        flusher.flushNow(createPreparedEvents(testEvents.subList(0, 2)), Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            1, TEST_DATA.length, List.of(new ErrorOutput(testEvents.getFirst(), "invalid"))),
         result);
   }
 
