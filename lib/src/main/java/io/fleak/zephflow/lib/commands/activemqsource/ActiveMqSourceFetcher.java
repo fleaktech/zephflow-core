@@ -14,6 +14,7 @@
 package io.fleak.zephflow.lib.commands.activemqsource;
 
 import io.fleak.zephflow.lib.commands.source.CommitStrategy;
+import io.fleak.zephflow.lib.commands.source.FetchProgress;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import jakarta.jms.*;
@@ -25,8 +26,9 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * Reads from a transacted session. A session commit acknowledges every message received so far, so
- * the fetcher commits only once the whole latest fetch has been handled.
+ * Reads from a session that acknowledges each message on its own, so a message is acknowledged only
+ * once the sinks have delivered it, whatever was received after it. The broker delivers again the
+ * messages left unacknowledged when the session closes.
  */
 @Slf4j
 @RequiredArgsConstructor
@@ -39,55 +41,78 @@ public final class ActiveMqSourceFetcher implements Fetcher<SerializedEvent> {
   private final int maxBatchSize;
   private final CommitStrategy commitStrategy;
 
-  private int fetchedCount;
+  private final FetchProgress<Message> progress = new FetchProgress<>();
+  private final List<Message> pending = new ArrayList<>();
 
   @Override
   public List<SerializedEvent> fetch() {
     List<SerializedEvent> events = new ArrayList<>();
-    fetchedCount = 0;
+    List<Message> received = new ArrayList<>();
     try {
       // Block on first receive to wait for messages
       Message message = consumer.receive(receiveTimeoutMs);
-      if (message == null) {
-        return events;
-      }
-      events.add(new SerializedEvent(null, extractBody(message), null));
-
-      // Drain remaining available messages without blocking
-      for (int i = 1; i < maxBatchSize; i++) {
-        message = consumer.receiveNoWait();
-        if (message == null) {
+      while (message != null) {
+        received.add(message);
+        events.add(new SerializedEvent(null, extractBody(message), null));
+        if (events.size() >= maxBatchSize) {
           break;
         }
-        events.add(new SerializedEvent(null, extractBody(message), null));
+        // Drain remaining available messages without blocking
+        message = consumer.receiveNoWait();
       }
     } catch (JMSException e) {
       log.error("Error fetching from ActiveMQ", e);
     }
-    fetchedCount = events.size();
     log.debug("Fetched {} messages from ActiveMQ", events.size());
+    if (commitStrategy.getCommitMode() == CommitStrategy.CommitMode.NONE) {
+      return events;
+    }
+    pending.addAll(progress.next(received.subList(0, events.size())));
+    // A message whose body could not be read is acknowledged with the next position, unread
+    pending.addAll(received.subList(events.size(), received.size()));
     return events;
   }
 
   @Override
   public Committer committer() {
-    return new Committer() {
+    return new PositionCommitter() {
       @Override
       public void commit() throws IOException {
-        try {
-          session.commit();
-        } catch (JMSException e) {
-          throw new IOException("Failed to commit JMS session", e);
-        }
+        pending.addAll(progress.rest());
+        acknowledge(takePending());
       }
 
       @Override
-      public void commitThrough(int handledRecords) throws IOException {
-        if (handledRecords >= fetchedCount) {
-          commit();
-        }
+      public Position positionThrough(int handledRecords) {
+        pending.addAll(progress.through(handledRecords));
+        List<Message> handled = takePending();
+        return () -> acknowledge(handled);
       }
     };
+  }
+
+  private List<Message> takePending() {
+    List<Message> taken = List.copyOf(pending);
+    pending.clear();
+    return taken;
+  }
+
+  private static void acknowledge(List<Message> messages) throws IOException {
+    IOException failure = null;
+    for (Message message : messages) {
+      try {
+        message.acknowledge();
+      } catch (JMSException e) {
+        if (failure == null) {
+          failure = new IOException("Failed to acknowledge JMS messages", e);
+        } else {
+          failure.addSuppressed(e);
+        }
+      }
+    }
+    if (failure != null) {
+      throw failure;
+    }
   }
 
   @Override

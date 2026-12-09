@@ -168,7 +168,8 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
   /**
    * Hands each fetched record to a {@link BatchEmittingConverter}, one at a time. A record is done
    * when {@code emit} returns, or when it throws and the record is dead-lettered (or there is no
-   * DLQ); then it is acknowledged and committed, before the next one starts. After a stop, the
+   * DLQ); then it is acknowledged and committed (or, for a position committer, its position is
+   * taken and committed once the sinks deliver it), before the next one starts. After a stop, the
    * current record is neither acknowledged nor committed and the rest are left for redelivery. A
    * failed DLQ write ends the source, as a downstream failure's does on the other path. This path
    * commits after every record, whatever the fetcher's commit strategy.
@@ -196,7 +197,8 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
             return stopping.get();
           }
         };
-    for (T sourceRecord : fetchedData) {
+    for (int index = 0; index < fetchedData.size(); index++) {
+      T sourceRecord = fetchedData.get(index);
       if (stopping.get()) {
         return;
       }
@@ -215,13 +217,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       }
       converter.acknowledge(sourceRecord);
       if (committer != null) {
-        sourceEventAcceptor.beforeCommit();
-        flushDeadLetters(context.dlqWriter());
-        try {
-          committer.commit();
-        } catch (Exception e) {
-          log.error("failed to commit", e);
-        }
+        commitOrDefer(committer, sourceEventAcceptor, context.dlqWriter(), index + 1);
       }
     }
   }

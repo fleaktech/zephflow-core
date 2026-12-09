@@ -30,6 +30,7 @@ import com.google.pubsub.v1.PubsubMessage;
 import com.google.pubsub.v1.PullRequest;
 import com.google.pubsub.v1.PullResponse;
 import com.google.pubsub.v1.ReceivedMessage;
+import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.SourceEventAcceptor;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
@@ -153,6 +154,7 @@ class PubSubSourceDecodingTest {
             config().decoding(JSON_OBJECT).build(), new TypeReference<>() {}));
     DlqWriter dlqWriter = mock();
     SourceEventAcceptor acceptor = mock();
+    when(acceptor.markDelivery()).thenReturn(DeliveryCheck.DELIVERED);
     List<String> errors;
     try (var dlqFactory = mockStatic(DlqWriterFactory.class)) {
       dlqFactory

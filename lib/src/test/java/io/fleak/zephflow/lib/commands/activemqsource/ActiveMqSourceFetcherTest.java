@@ -19,7 +19,9 @@ import static org.mockito.Mockito.*;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.commands.source.BatchCommitStrategy;
+import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.MessageDecodingConverter;
+import io.fleak.zephflow.lib.commands.source.NoCommitStrategy;
 import io.fleak.zephflow.lib.commands.source.PerRecordCommitStrategy;
 import io.fleak.zephflow.lib.commands.source.SourceExecutionContext;
 import io.fleak.zephflow.lib.commands.source.SourceLoopHarness;
@@ -27,6 +29,7 @@ import io.fleak.zephflow.lib.commands.source.SourceLoopHarness.ProcessKilled;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import jakarta.jms.*;
+import java.io.IOException;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -217,21 +220,6 @@ class ActiveMqSourceFetcherTest {
   }
 
   @Test
-  void testCommitter_callsSessionCommit() throws Exception {
-    Session mockSession = mock(Session.class);
-    Connection mockConnection = mock(Connection.class);
-    MessageConsumer mockConsumer = mock(MessageConsumer.class);
-
-    ActiveMqSourceFetcher fetcher =
-        new ActiveMqSourceFetcher(
-            mockConnection, mockSession, mockConsumer, 1000L, 500, BatchCommitStrategy.forKafka());
-
-    fetcher.committer().commit();
-
-    verify(mockSession).commit();
-  }
-
-  @Test
   void testClose_closesAllResources() throws Exception {
     Session mockSession = mock(Session.class);
     Connection mockConnection = mock(Connection.class);
@@ -249,36 +237,132 @@ class ActiveMqSourceFetcherTest {
   }
 
   @Test
-  void commitThroughCommitsTheSessionOnlyOnceTheWholeFetchIsHandled() throws Exception {
+  void aPositionAcknowledgesOnlyTheMessagesHandledSinceThePreviousOne() throws Exception {
     MessageConsumer consumer = mock(MessageConsumer.class);
-    Session session = mock(Session.class);
-    TextMessage message = mock(TextMessage.class);
-    when(message.getText()).thenReturn("{}");
-    when(consumer.receive(1000L)).thenReturn(message);
-    when(consumer.receiveNoWait()).thenReturn(message, message, null);
+    TextMessage first = textMessage();
+    TextMessage second = textMessage();
+    TextMessage third = textMessage();
+    when(consumer.receive(1000L)).thenReturn(first);
+    when(consumer.receiveNoWait()).thenReturn(second, third, null);
     ActiveMqSourceFetcher fetcher =
         new ActiveMqSourceFetcher(
             mock(Connection.class),
-            session,
+            mock(Session.class),
             consumer,
             1000L,
             500,
             BatchCommitStrategy.ofBatchSize(1));
-    var committer = fetcher.committer();
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) fetcher.committer();
 
     assertEquals(3, fetcher.fetch().size());
-    committer.commitThrough(1);
-    committer.commitThrough(2);
-    verify(session, never()).commit();
+    Fetcher.Position throughFirst = committer.positionThrough(1);
+    Fetcher.Position throughThird = committer.positionThrough(3);
+    verify(first, never()).acknowledge();
 
-    committer.commitThrough(3);
-    verify(session).commit();
+    throughFirst.commit();
+    verify(first).acknowledge();
+    verify(second, never()).acknowledge();
+
+    throughThird.commit();
+    verify(second).acknowledge();
+    verify(third).acknowledge();
+  }
+
+  @Test
+  void commitAcknowledgesEveryFetchedMessage() throws Exception {
+    MessageConsumer consumer = mock(MessageConsumer.class);
+    TextMessage first = textMessage();
+    TextMessage second = textMessage();
+    when(consumer.receive(1000L)).thenReturn(first);
+    when(consumer.receiveNoWait()).thenReturn(second, null);
+    Session session = mock(Session.class);
+    ActiveMqSourceFetcher fetcher =
+        new ActiveMqSourceFetcher(
+            mock(Connection.class), session, consumer, 1000L, 500, BatchCommitStrategy.forKafka());
+
+    fetcher.fetch();
+    fetcher.committer().commit();
+
+    verify(first).acknowledge();
+    verify(second).acknowledge();
+    verify(session, never()).commit();
+  }
+
+  @Test
+  void aFailedAcknowledgementDoesNotStopTheRestOfThePosition() throws Exception {
+    MessageConsumer consumer = mock(MessageConsumer.class);
+    TextMessage first = textMessage();
+    TextMessage second = textMessage();
+    doThrow(new JMSException("connection lost")).when(first).acknowledge();
+    when(consumer.receive(1000L)).thenReturn(first);
+    when(consumer.receiveNoWait()).thenReturn(second, null);
+    ActiveMqSourceFetcher fetcher =
+        new ActiveMqSourceFetcher(
+            mock(Connection.class),
+            mock(Session.class),
+            consumer,
+            1000L,
+            500,
+            BatchCommitStrategy.forKafka());
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) fetcher.committer();
+
+    fetcher.fetch();
+    Fetcher.Position position = committer.positionThrough(2);
+
+    assertThrows(IOException.class, position::commit);
+    verify(second).acknowledge();
+  }
+
+  @Test
+  void withoutCommitsNoMessageIsKeptForAcknowledgement() throws Exception {
+    MessageConsumer consumer = mock(MessageConsumer.class);
+    TextMessage message = textMessage();
+    when(consumer.receive(1000L)).thenReturn(message);
+    when(consumer.receiveNoWait()).thenReturn(null);
+    ActiveMqSourceFetcher fetcher =
+        new ActiveMqSourceFetcher(
+            mock(Connection.class),
+            mock(Session.class),
+            consumer,
+            1000L,
+            500,
+            NoCommitStrategy.INSTANCE);
+
+    fetcher.fetch();
+    fetcher.fetch();
+    fetcher.committer().commit();
+
+    verify(message, never()).acknowledge();
+  }
+
+  @Test
+  void aMessageWhoseBodyCannotBeReadIsAcknowledgedWithTheNextPosition() throws Exception {
+    MessageConsumer consumer = mock(MessageConsumer.class);
+    TextMessage readable = textMessage();
+    MapMessage unreadable = mock(MapMessage.class);
+    when(consumer.receive(1000L)).thenReturn(readable);
+    when(consumer.receiveNoWait()).thenReturn(unreadable);
+    ActiveMqSourceFetcher fetcher =
+        new ActiveMqSourceFetcher(
+            mock(Connection.class),
+            mock(Session.class),
+            consumer,
+            1000L,
+            500,
+            BatchCommitStrategy.forKafka());
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) fetcher.committer();
+
+    assertEquals(1, fetcher.fetch().size());
+    committer.positionThrough(1).commit();
+
+    verify(readable).acknowledge();
+    verify(unreadable).acknowledge();
   }
 
   @Test
   void theLoopCommitsAFetchWhoseRecordsAfterASkippedCommitPointAllFail() throws Exception {
-    Session session = mock(Session.class);
-    ActiveMqSourceFetcher fetcher = threeMessageFetcher(session);
+    TextMessage message = textMessage();
+    ActiveMqSourceFetcher fetcher = threeMessageFetcher(message);
 
     SourceLoopHarness.run(
         fetcher,
@@ -286,13 +370,26 @@ class ActiveMqSourceFetcherTest {
         SourceLoopHarness.failing(record -> record > 1),
         mock(DlqWriter.class));
 
-    verify(session).commit();
+    verify(message, times(3)).acknowledge();
   }
 
   @Test
-  void theLoopDoesNotCommitAFetchCutShortByAKilledProcess() throws Exception {
-    Session session = mock(Session.class);
-    ActiveMqSourceFetcher fetcher = threeMessageFetcher(session);
+  void theLoopAcknowledgesOnlyTheHandledMessagesOfAFetchCutShortByAKilledProcess()
+      throws Exception {
+    MessageConsumer consumer = mock(MessageConsumer.class);
+    TextMessage first = textMessage();
+    TextMessage second = textMessage();
+    TextMessage third = textMessage();
+    when(consumer.receive(1000L)).thenReturn(first);
+    when(consumer.receiveNoWait()).thenReturn(second, third, null);
+    ActiveMqSourceFetcher fetcher =
+        new ActiveMqSourceFetcher(
+            mock(Connection.class),
+            mock(Session.class),
+            consumer,
+            1000L,
+            500,
+            BatchCommitStrategy.ofBatchSize(1));
 
     assertThrows(
         ProcessKilled.class,
@@ -303,42 +400,56 @@ class ActiveMqSourceFetcherTest {
                 SourceLoopHarness.killedAt(2),
                 null));
 
-    verify(session, never()).commit();
-  }
-
-  private static ActiveMqSourceFetcher threeMessageFetcher(Session session) throws Exception {
-    MessageConsumer consumer = mock(MessageConsumer.class);
-    TextMessage message = mock(TextMessage.class);
-    when(message.getText()).thenReturn("{}");
-    when(consumer.receive(1000L)).thenReturn(message);
-    when(consumer.receiveNoWait()).thenReturn(message, message, null);
-    return new ActiveMqSourceFetcher(
-        mock(Connection.class), session, consumer, 1000L, 500, BatchCommitStrategy.ofBatchSize(1));
+    verify(first).acknowledge();
+    verify(second, never()).acknowledge();
+    verify(third, never()).acknowledge();
   }
 
   @Test
-  void perRecordCommitsTheSessionOnlyAtTheLastRecordOfTheFetch() throws Exception {
-    Session session = mock(Session.class);
+  void perRecordAcknowledgesEachRecordAsItIsHandled() throws Exception {
     MessageConsumer consumer = mock(MessageConsumer.class);
-    TextMessage message = mock(TextMessage.class);
-    when(message.getText()).thenReturn("{}");
-    when(consumer.receive(1000L)).thenReturn(message);
-    when(consumer.receiveNoWait()).thenReturn(message, message, null);
+    TextMessage first = textMessage();
+    TextMessage second = textMessage();
+    when(consumer.receive(1000L)).thenReturn(first);
+    when(consumer.receiveNoWait()).thenReturn(second, null);
     ActiveMqSourceFetcher fetcher =
         new ActiveMqSourceFetcher(
             mock(Connection.class),
-            session,
+            mock(Session.class),
             consumer,
             1000L,
             500,
             PerRecordCommitStrategy.INSTANCE);
 
-    SourceLoopHarness.run(
-        fetcher,
-        SourceLoopHarness.oneEventPerRecord(),
-        SourceLoopHarness.failing(record -> false),
-        null);
+    assertThrows(
+        ProcessKilled.class,
+        () ->
+            SourceLoopHarness.run(
+                fetcher,
+                SourceLoopHarness.oneEventPerRecord(),
+                SourceLoopHarness.killedAt(2),
+                null));
 
-    verify(session, times(1)).commit();
+    verify(first).acknowledge();
+    verify(second, never()).acknowledge();
+  }
+
+  private static ActiveMqSourceFetcher threeMessageFetcher(TextMessage message) throws Exception {
+    MessageConsumer consumer = mock(MessageConsumer.class);
+    when(consumer.receive(1000L)).thenReturn(message);
+    when(consumer.receiveNoWait()).thenReturn(message, message, null);
+    return new ActiveMqSourceFetcher(
+        mock(Connection.class),
+        mock(Session.class),
+        consumer,
+        1000L,
+        500,
+        BatchCommitStrategy.ofBatchSize(1));
+  }
+
+  private static TextMessage textMessage() throws Exception {
+    TextMessage message = mock(TextMessage.class);
+    when(message.getText()).thenReturn("{}");
+    return message;
   }
 }

@@ -30,8 +30,10 @@ import com.google.pubsub.v1.ReceivedMessage;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.SourceLoopHarness;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -42,6 +44,7 @@ class PubSubSourceFetcherCommitTest {
   private SubscriberStub stub;
   private UnaryCallable<PullRequest, PullResponse> pullCallable;
   private UnaryCallable<AcknowledgeRequest, Empty> ackCallable;
+  private UnaryCallable<ModifyAckDeadlineRequest, Empty> modifyAckDeadlineCallable;
 
   @BeforeEach
   @SuppressWarnings("unchecked")
@@ -51,9 +54,9 @@ class PubSubSourceFetcherCommitTest {
     ackCallable = (UnaryCallable<AcknowledgeRequest, Empty>) mock(UnaryCallable.class);
     when(stub.pullCallable()).thenReturn(pullCallable);
     when(stub.acknowledgeCallable()).thenReturn(ackCallable);
-    UnaryCallable<ModifyAckDeadlineRequest, Empty> modAck =
+    modifyAckDeadlineCallable =
         (UnaryCallable<ModifyAckDeadlineRequest, Empty>) mock(UnaryCallable.class);
-    when(stub.modifyAckDeadlineCallable()).thenReturn(modAck);
+    when(stub.modifyAckDeadlineCallable()).thenReturn(modifyAckDeadlineCallable);
   }
 
   private static ReceivedMessage rm(String ackId, String id) {
@@ -65,6 +68,132 @@ class PubSubSourceFetcherCommitTest {
                 .setData(ByteString.copyFromUtf8("body"))
                 .build())
         .build();
+  }
+
+  @Test
+  void messagesAwaitingAckStayLeasedWhileTheSourceWaitsForTheSinks() throws Exception {
+    AtomicLong nanos = new AtomicLong();
+    List<ModifyAckDeadlineRequest> modifications = recordModifications();
+    when(pullCallable.call(any(PullRequest.class)))
+        .thenReturn(pulled("a1", "a2", "a3"))
+        .thenReturn(PullResponse.getDefaultInstance());
+    PubSubSourceFetcher fetcher =
+        new PubSubSourceFetcher(stub, SUBSCRIPTION_PATH, 10, false, 30, nanos::get);
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) fetcher.committer();
+
+    fetcher.fetch();
+    Fetcher.Position position = committer.positionThrough(2);
+    nanos.set(Duration.ofSeconds(1).toNanos());
+    fetcher.fetch();
+    nanos.set(Duration.ofSeconds(2).toNanos());
+    fetcher.fetch();
+    position.commit();
+    nanos.set(Duration.ofSeconds(200).toNanos());
+    fetcher.fetch();
+
+    assertEquals(
+        List.of(modification(30, "a1", "a2", "a3"), modification(125, "a1", "a2")),
+        modifications,
+        "extended for the 60-second pull, its margin and a minute to handle what it returns; once,"
+            + " and not after the ack");
+  }
+
+  @Test
+  void withoutAnExtensionConfiguredTheLeaseIsStillExtendedBeforeTheNextPull() throws Exception {
+    List<ModifyAckDeadlineRequest> modifications = recordModifications();
+    when(pullCallable.call(any(PullRequest.class)))
+        .thenReturn(pulled("a1"))
+        .thenReturn(PullResponse.getDefaultInstance());
+    PubSubSourceFetcher fetcher =
+        new PubSubSourceFetcher(stub, SUBSCRIPTION_PATH, 10, true, 0, () -> 0L);
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) fetcher.committer();
+
+    fetcher.fetch();
+    committer.positionThrough(1);
+    fetcher.fetch();
+
+    assertEquals(List.of(modification(125, "a1")), modifications);
+  }
+
+  @Test
+  void aLeaseThatHasEndedIsNoLongerExtended() throws Exception {
+    AtomicLong nanos = new AtomicLong();
+    List<ModifyAckDeadlineRequest> modifications = new ArrayList<>();
+    when(modifyAckDeadlineCallable.call(any(ModifyAckDeadlineRequest.class)))
+        .thenAnswer(
+            call -> {
+              modifications.add(call.getArgument(0));
+              throw new RuntimeException("unavailable");
+            });
+    when(pullCallable.call(any(PullRequest.class)))
+        .thenReturn(pulled("a1"))
+        .thenReturn(PullResponse.getDefaultInstance());
+    PubSubSourceFetcher fetcher =
+        new PubSubSourceFetcher(stub, SUBSCRIPTION_PATH, 10, true, 0, nanos::get);
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) fetcher.committer();
+
+    fetcher.fetch();
+    committer.positionThrough(1);
+    fetcher.fetch();
+    nanos.set(Duration.ofSeconds(10).toNanos());
+    fetcher.fetch();
+
+    assertEquals(List.of(modification(125, "a1")), modifications);
+  }
+
+  @Test
+  void aFailedLeaseExtensionIsTriedAgainBeforeTheNextPull() throws Exception {
+    List<ModifyAckDeadlineRequest> modifications = new ArrayList<>();
+    when(modifyAckDeadlineCallable.call(any(ModifyAckDeadlineRequest.class)))
+        .thenAnswer(
+            call -> {
+              modifications.add(call.getArgument(0));
+              if (modifications.size() == 1) {
+                throw new RuntimeException("unavailable");
+              }
+              return Empty.getDefaultInstance();
+            });
+    when(pullCallable.call(any(PullRequest.class)))
+        .thenReturn(pulled("a1"))
+        .thenReturn(PullResponse.getDefaultInstance());
+    PubSubSourceFetcher fetcher =
+        new PubSubSourceFetcher(stub, SUBSCRIPTION_PATH, 10, true, 0, () -> 0L);
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) fetcher.committer();
+
+    fetcher.fetch();
+    committer.positionThrough(1);
+    fetcher.fetch();
+    fetcher.fetch();
+    fetcher.fetch();
+
+    assertEquals(List.of(modification(125, "a1"), modification(125, "a1")), modifications);
+  }
+
+  private List<ModifyAckDeadlineRequest> recordModifications() {
+    List<ModifyAckDeadlineRequest> modifications = new ArrayList<>();
+    when(modifyAckDeadlineCallable.call(any(ModifyAckDeadlineRequest.class)))
+        .thenAnswer(
+            call -> {
+              modifications.add(call.getArgument(0));
+              return Empty.getDefaultInstance();
+            });
+    return modifications;
+  }
+
+  private static ModifyAckDeadlineRequest modification(int seconds, String... ackIds) {
+    return ModifyAckDeadlineRequest.newBuilder()
+        .setSubscription(SUBSCRIPTION_PATH)
+        .addAllAckIds(List.of(ackIds))
+        .setAckDeadlineSeconds(seconds)
+        .build();
+  }
+
+  private static PullResponse pulled(String... ackIds) {
+    PullResponse.Builder response = PullResponse.newBuilder();
+    for (String ackId : ackIds) {
+      response.addReceivedMessages(rm(ackId, ackId));
+    }
+    return response.build();
   }
 
   @Test
