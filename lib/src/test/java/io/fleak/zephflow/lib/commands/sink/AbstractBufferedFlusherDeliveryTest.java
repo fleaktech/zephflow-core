@@ -164,6 +164,22 @@ class AbstractBufferedFlusherDeliveryTest {
         new CutShortDelivery(delivery.isDelivered(), flusher.undeliveredRecords(), awaitFailure));
   }
 
+  record StoreOutcome(boolean delivered, int undeliveredRecords) {}
+
+  @Test
+  void recordsTheStoreCouldNotKeepAtTerminationAreNeverDelivered() throws Exception {
+    flusher.enableStoreForward(new FullStore(), failure -> true);
+    flusher.flush(events(2), Map.of());
+    DeliveryCheck delivery = flusher.markDelivery();
+    flusher.prepareForTermination(Instant.now().plusSeconds(5));
+
+    flusher.moveBufferedToStore();
+
+    assertEquals(
+        new StoreOutcome(false, 2),
+        new StoreOutcome(delivery.isDelivered(), flusher.undeliveredRecords()));
+  }
+
   private static SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events(int count) {
     SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events =
         new SimpleSinkCommand.PreparedInputEvents<>();
@@ -172,6 +188,29 @@ class AbstractBufferedFlusherDeliveryTest {
       events.add(record, record);
     }
     return events;
+  }
+
+  private static final class FullStore implements SinkStoreForward {
+    @Override
+    public boolean isBuffering() {
+      return true;
+    }
+
+    @Override
+    public boolean shouldBuffer(Throwable failure) {
+      return true;
+    }
+
+    @Override
+    public int offer(List<RecordFleakData> records) {
+      return 0;
+    }
+
+    @Override
+    public void start(ReplayTarget target) {}
+
+    @Override
+    public void close() {}
   }
 
   private static final class TestFlusher extends AbstractBufferedFlusher<RecordFleakData> {

@@ -61,14 +61,17 @@ class SimpleSourceCommandAbandonedWriteTest {
               }
             });
     loop.start();
-    awaitMarks(1);
+    try {
+      awaitMarks(1);
 
-    sink.giveUpHeldWriteAtShutdown();
-    Thread.sleep(300);
-    source.requestPause();
-    loop.join(TIMEOUT.toMillis());
-    source.requestStop();
-    loop.join(TIMEOUT.toMillis());
+      sink.giveUpHeldWriteAtShutdown();
+      Thread.sleep(300);
+      source.requestPause();
+      loop.join(TIMEOUT.toMillis());
+    } finally {
+      source.requestStop();
+      loop.join(TIMEOUT.toMillis());
+    }
 
     assertEquals(
         new Outcome(List.of(), "DeliveryNotConfirmedException"),

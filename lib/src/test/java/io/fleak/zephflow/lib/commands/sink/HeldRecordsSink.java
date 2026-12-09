@@ -51,8 +51,8 @@ public class HeldRecordsSink implements SourceEventAcceptor {
   }
 
   /**
-   * The pipeline is told to stop and the timer then sends the held records; the destination is
-   * down, so the sink gives up on the write instead of retrying it.
+   * The pipeline is told to stop and the scheduled flush then sends the held records; the
+   * destination is down, so the sink gives up on the write instead of retrying it.
    */
   public void giveUpHeldWriteAtShutdown() {
     flusher.prepareForTermination(Instant.now().plus(Duration.ofSeconds(5)));

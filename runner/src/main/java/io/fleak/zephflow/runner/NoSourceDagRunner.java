@@ -383,16 +383,27 @@ public class NoSourceDagRunner {
     void apply(CommitBarrierSink sink) throws Exception;
   }
 
+  /**
+   * Fails once the commands are closed: a closed sink no longer tracks what it was given, so it
+   * would confirm records it gave up on. Checked after the action, since closing sets the flag
+   * before it closes any sink.
+   */
   private void forEachInitializedBarrierSink(BarrierSinkAction action) {
     for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
       OperatorCommand command = node.getNodeContent();
-      if (!(command instanceof CommitBarrierSink sink) || !command.isInitialized()) {
+      if (!(command instanceof CommitBarrierSink sink)) {
         continue;
       }
-      try {
-        action.apply(sink);
-      } catch (Exception e) {
-        throw new DeliveryNotConfirmedException(node.getId(), e);
+      if (command.isInitialized()) {
+        try {
+          action.apply(sink);
+        } catch (Exception e) {
+          throw new DeliveryNotConfirmedException(node.getId(), e);
+        }
+      }
+      if (commandsClosed) {
+        throw new DeliveryNotConfirmedException(
+            node.getId(), new IllegalStateException("The sink was closed"));
       }
     }
   }
