@@ -424,6 +424,112 @@ class SqsSinkFlusherTest {
         new Sent(failure.result(), calls));
   }
 
+  @Test
+  void flushNowContinuesAfterABatchRejectedForItsContent() {
+    when(sqsClient.sendMessageBatch(any(SendMessageBatchRequest.class)))
+        .thenThrow(BatchRequestTooLongException.builder().message("batch too long").build())
+        .thenReturn(
+            SendMessageBatchResponse.builder()
+                .successful(SendMessageBatchResultEntry.builder().id("1").messageId("m1").build())
+                .build());
+
+    SimpleSinkCommand.FlushResult result =
+        flusher.flushNow(withBodies(Map.of("a", 600_000, "b", 600_000), "a", "b"), Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            1, 600_000, List.of(new ErrorOutput(event("a"), "SQS client error: batch too long"))),
+        result);
+  }
+
+  @Test
+  void flushNowStopsOnceSqsFailsAnEntryOnItsOwnSide() {
+    when(sqsClient.sendMessageBatch(any(SendMessageBatchRequest.class)))
+        .thenReturn(
+            SendMessageBatchResponse.builder()
+                .failed(entryFailure("0", "InternalError", false))
+                .build())
+        .thenReturn(
+            SendMessageBatchResponse.builder()
+                .successful(SendMessageBatchResultEntry.builder().id("1").messageId("m1").build())
+                .build());
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class,
+            () ->
+                flusher.flushNow(
+                    withBodies(Map.of("a", 600_000, "b", 600_000), "a", "b"), Map.of()));
+
+    assertEquals(
+        new Failure("SQS batch send failed: InternalError - failed", List.of()),
+        new Failure(failure.getMessage(), failure.getRecordErrors()));
+    verify(sqsClient, times(1)).sendMessageBatch(any(SendMessageBatchRequest.class));
+  }
+
+  @Test
+  void boundedFlushContinuesAfterABatchRejectedForItsContent() {
+    when(sqsClient.sendMessageBatch(any(SendMessageBatchRequest.class)))
+        .thenThrow(BatchRequestTooLongException.builder().message("batch too long").build())
+        .thenReturn(
+            SendMessageBatchResponse.builder()
+                .successful(SendMessageBatchResultEntry.builder().id("1").messageId("m1").build())
+                .build());
+
+    SimpleSinkCommand.FlushResult result =
+        flusher.flushBounded(
+            withBodies(Map.of("a", 600_000, "b", 600_000), "a", "b"), Map.of(), hooks());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            1,
+            600_000,
+            List.of(new ErrorOutput(event("a"), "SQS client error: batch too long")),
+            new EffectOutcome(
+                2L,
+                1L,
+                1L,
+                0L,
+                0L,
+                "sqs_send_message_batch_receipt",
+                EffectOutcome.Delivery.PARTIAL)),
+        result);
+  }
+
+  @Test
+  void boundedTransportFailureLeavesItsBatchUnknownAndLaterBatchesNotAttempted() {
+    when(sqsClient.sendMessageBatch(any(SendMessageBatchRequest.class)))
+        .thenReturn(
+            SendMessageBatchResponse.builder()
+                .successful(SendMessageBatchResultEntry.builder().id("0").messageId("m0").build())
+                .build())
+        .thenThrow(new RuntimeException("response lost"));
+
+    SimpleSinkCommand.FlushResult result =
+        flusher.flushBounded(
+            withBodies(Map.of("a", 600_000, "b", 600_000, "c", 600_000), "a", "b", "c"),
+            Map.of(),
+            hooks());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            1,
+            600_000,
+            List.of(
+                new ErrorOutput(event("b"), "SQS client error: response lost"),
+                new ErrorOutput(event("c"), "SQS client error: response lost")),
+            new EffectOutcome(
+                2L,
+                1L,
+                0L,
+                1L,
+                1L,
+                "sqs_send_message_batch_receipt",
+                EffectOutcome.Delivery.PARTIAL)),
+        result);
+    verify(sqsClient, times(2)).sendMessageBatch(any(SendMessageBatchRequest.class));
+  }
+
   private record Sent(SimpleSinkCommand.FlushResult result, List<List<String>> callEntryIds) {}
 
   /** Answers like SQS: refuses more than ten entries or 1 MiB in one call, takes the rest. */
@@ -461,13 +567,15 @@ class SqsSinkFlusherTest {
     return calls;
   }
 
+  /** Bodies of two-byte characters, so a limit counted in characters would let them through. */
   private static SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> withBodies(
-      Map<String, Integer> bodySizes, String... values) {
+      Map<String, Integer> bodyBytes, String... values) {
     SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> events =
         new SimpleSinkCommand.PreparedInputEvents<>();
     for (String value : values) {
-      events.add(
-          event(value), new SqsOutboundMessage(value.repeat(bodySizes.get(value)), null, null));
+      int bytes = bodyBytes.get(value);
+      String body = "\u00e9".repeat(bytes / 2) + "a".repeat(bytes % 2);
+      events.add(event(value), new SqsOutboundMessage(body, null, null));
     }
     return events;
   }

@@ -78,7 +78,10 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
     throw new DestinationFailureException(outcome.destinationFailure(), outcome.recordErrors());
   }
 
-  /** Sends the messages in calls within the SQS limits and stops at the first call that fails. */
+  /**
+   * Sends the messages in calls within the SQS limits. Stops at the first failure on the SQS side,
+   * so a retry cannot put a later message of a FIFO group ahead of an earlier one.
+   */
   private SendOutcome send(
       SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> preparedInputEvents) {
     PreparedEntries prepared = prepare(preparedInputEvents);
@@ -130,6 +133,11 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
           "SQS batch sent: {} successful, {} failed",
           response.successful().size(),
           response.failed().size());
+      if (destinationFailure != null) {
+        errorOutputs.addAll(
+            errorsFor(unsent(batches, position + 1), destinationFailure.getMessage()));
+        break;
+      }
     }
 
     return new SendOutcome(
@@ -301,6 +309,11 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
         }
       } catch (Exception failure) {
         String message = "SQS client error: " + failure.getMessage();
+        if (rejectsTheBatchContent(failure)) {
+          rejected.addAll(submitted.keySet());
+          errors.addAll(errorsFor(batch, message));
+          continue;
+        }
         for (var item : submitted.entrySet()) {
           if (!acknowledged.contains(item.getKey()) && !rejected.contains(item.getKey()))
             errors.add(new ErrorOutput(item.getValue().event(), message));
