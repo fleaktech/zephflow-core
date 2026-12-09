@@ -15,8 +15,12 @@ package io.fleak.zephflow.lib.commands.smtpsink;
 
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import jakarta.mail.AuthenticationFailedException;
 import jakarta.mail.Message;
+import jakarta.mail.MessagingException;
+import jakarta.mail.SendFailedException;
 import jakarta.mail.Session;
 import jakarta.mail.Transport;
 import jakarta.mail.internet.InternetAddress;
@@ -27,6 +31,9 @@ import java.util.List;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.tuple.Pair;
+import org.eclipse.angus.mail.smtp.SMTPAddressFailedException;
+import org.eclipse.angus.mail.smtp.SMTPSendFailedException;
+import org.eclipse.angus.mail.smtp.SMTPSenderFailedException;
 
 @Slf4j
 public class SmtpSinkFlusher implements SimpleSinkCommand.Flusher<PreparedEmail> {
@@ -58,6 +65,94 @@ public class SmtpSinkFlusher implements SimpleSinkCommand.Flusher<PreparedEmail>
       throws Exception {
     SimpleSinkCommand.requireBoundedWriteAllowed(preparedInputEvents.preparedList().size(), hooks);
     return flushInternal(preparedInputEvents, true);
+  }
+
+  /**
+   * Stops at the first email the server could not take for a reason other than the email and
+   * throws: it cannot be reached, it refuses the login or the configured sender, or it replies with
+   * a temporary 4xx code (or 530/535, which are about the login). Emails it rejects with another
+   * permanent 5xx reply, such as an unknown recipient or a message too large, or with 4.5.3 (too
+   * many recipients, which fails again on every retry), and emails that cannot be built, such as
+   * one with an invalid address, come back as error results.
+   */
+  @Override
+  public SimpleSinkCommand.FlushResult flushNow(
+      SimpleSinkCommand.PreparedInputEvents<PreparedEmail> preparedInputEvents,
+      Map<String, String> metricTags) {
+    if (closed) {
+      throw new IllegalStateException("SmtpSinkFlusher is closed");
+    }
+    List<ErrorOutput> errorOutputs = new ArrayList<>();
+    int sentCount = 0;
+    long totalSize = 0;
+    for (Pair<RecordFleakData, PreparedEmail> pair : preparedInputEvents.rawAndPreparedList()) {
+      if (closed) {
+        throw new IllegalStateException("SmtpSinkFlusher is closed");
+      }
+      PreparedEmail email = pair.getValue();
+      MimeMessage message;
+      try {
+        message = createMimeMessage(email);
+      } catch (Exception e) {
+        errorOutputs.add(new ErrorOutput(pair.getKey(), e.getMessage()));
+        continue;
+      }
+      try {
+        Transport.send(message, username, password);
+        sentCount++;
+        totalSize += messageSizeBytes(email);
+      } catch (Exception e) {
+        if (!(e instanceof MessagingException rejection) || !isAboutTheEmail(rejection)) {
+          throw new DestinationFailureException(e, errorOutputs);
+        }
+        errorOutputs.add(new ErrorOutput(pair.getKey(), e.getMessage()));
+      }
+    }
+    return new SimpleSinkCommand.FlushResult(sentCount, totalSize, errorOutputs);
+  }
+
+  private static boolean isAboutTheEmail(MessagingException failure) {
+    if (failure instanceof AuthenticationFailedException) {
+      return false;
+    }
+    List<Exception> chain = chain(failure);
+    if (chain.stream().anyMatch(SMTPSenderFailedException.class::isInstance)) {
+      return false;
+    }
+    List<Exception> replies =
+        chain.stream()
+            .filter(
+                reply ->
+                    reply instanceof SMTPSendFailedException
+                        || reply instanceof SMTPAddressFailedException)
+            .toList();
+    if (replies.isEmpty()) {
+      return failure instanceof SendFailedException;
+    }
+    return replies.stream().allMatch(SmtpSinkFlusher::rejectsTheEmail);
+  }
+
+  private static boolean rejectsTheEmail(Exception reply) {
+    int code =
+        reply instanceof SMTPSendFailedException sendFailure
+            ? sendFailure.getReturnCode()
+            : ((SMTPAddressFailedException) reply).getReturnCode();
+    if (code == 530 || code == 535) {
+      return false;
+    }
+    return code >= 500 || (reply.getMessage() != null && reply.getMessage().contains("4.5.3"));
+  }
+
+  /** {@code failure} and the exceptions chained to it. */
+  private static List<Exception> chain(MessagingException failure) {
+    List<Exception> chain = new ArrayList<>();
+    for (Exception current = failure;
+        current != null;
+        current =
+            current instanceof MessagingException chained ? chained.getNextException() : null) {
+      chain.add(current);
+    }
+    return chain;
   }
 
   private SimpleSinkCommand.FlushResult flushInternal(

@@ -17,6 +17,7 @@ import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.lib.commands.source.CommitStrategy;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.PerRecordCommitStrategy;
+import io.fleak.zephflow.lib.commands.sqssource.SqsMessagesAwaitingDelete;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import java.nio.charset.StandardCharsets;
@@ -24,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
+import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
@@ -56,6 +58,8 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
   // adds to this queue on success; the committer drains it. Failed messages are never added, so
   // they are left undeleted for SQS redelivery.
   private final Queue<String> confirmedReceiptHandles;
+  private final SqsMessagesAwaitingDelete awaitingDelete;
+  private long visibleAgainNanosOfLatestReceive;
 
   public S3RealtimeSourceFetcher(
       SqsClient sqsClient,
@@ -69,6 +73,34 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
       String nodeId,
       FleakCounter deserializeFailureCounter,
       Queue<String> confirmedReceiptHandles) {
+    this(
+        sqsClient,
+        s3Clients,
+        queueUrl,
+        maxNumberOfMessages,
+        waitTimeSeconds,
+        visibilityTimeoutSeconds,
+        maxRetries,
+        dlqWriter,
+        nodeId,
+        deserializeFailureCounter,
+        confirmedReceiptHandles,
+        System::nanoTime);
+  }
+
+  S3RealtimeSourceFetcher(
+      SqsClient sqsClient,
+      S3RegionalClientProvider s3Clients,
+      String queueUrl,
+      int maxNumberOfMessages,
+      int waitTimeSeconds,
+      int visibilityTimeoutSeconds,
+      int maxRetries,
+      DlqWriter dlqWriter,
+      String nodeId,
+      FleakCounter deserializeFailureCounter,
+      Queue<String> confirmedReceiptHandles,
+      LongSupplier nanoClock) {
     this.sqsClient = sqsClient;
     this.s3Clients = s3Clients;
     this.queueUrl = queueUrl;
@@ -80,10 +112,14 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
     this.nodeId = nodeId;
     this.deserializeFailureCounter = deserializeFailureCounter;
     this.confirmedReceiptHandles = confirmedReceiptHandles;
+    this.awaitingDelete =
+        new SqsMessagesAwaitingDelete(
+            sqsClient, queueUrl, waitTimeSeconds, visibilityTimeoutSeconds, nanoClock);
   }
 
   @Override
   public List<S3EventMessage> fetch() {
+    awaitingDelete.extendVisibilityThroughReceive();
     ReceiveMessageRequest request =
         ReceiveMessageRequest.builder()
             .queueUrl(queueUrl)
@@ -94,6 +130,7 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
             .build();
 
     ReceiveMessageResponse response = sqsClient.receiveMessage(request);
+    visibleAgainNanosOfLatestReceive = awaitingDelete.visibleAgainNanosOfReceiveNow();
     List<Message> messages = response.messages();
     if (messages == null || messages.isEmpty()) {
       return List.of();
@@ -174,14 +211,40 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
     return false;
   }
 
+  /**
+   * The source commits after each acknowledged message, before the next receive, so the confirmed
+   * receipt handles all belong to the latest receive.
+   */
   @Override
   public Committer committer() {
-    return () -> {
-      String receiptHandle;
-      while ((receiptHandle = confirmedReceiptHandles.poll()) != null) {
-        deleteMessage(receiptHandle);
+    return new PositionCommitter() {
+      @Override
+      public void commit() {
+        takeConfirmed().forEach(S3RealtimeSourceFetcher.this::deleteMessage);
+      }
+
+      @Override
+      public Position positionThrough(int handledRecords) {
+        List<String> confirmed = takeConfirmed();
+        confirmed.forEach(
+            receiptHandle -> awaitingDelete.add(receiptHandle, visibleAgainNanosOfLatestReceive));
+        return () ->
+            confirmed.forEach(
+                receiptHandle -> {
+                  awaitingDelete.remove(receiptHandle);
+                  deleteMessage(receiptHandle);
+                });
       }
     };
+  }
+
+  private List<String> takeConfirmed() {
+    List<String> confirmed = new ArrayList<>();
+    String receiptHandle;
+    while ((receiptHandle = confirmedReceiptHandles.poll()) != null) {
+      confirmed.add(receiptHandle);
+    }
+    return confirmed;
   }
 
   @Override

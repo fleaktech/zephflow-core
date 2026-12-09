@@ -29,6 +29,8 @@ import jakarta.jms.*;
 import java.util.Map;
 import java.util.Optional;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.activemq.ActiveMQSession;
+import org.apache.activemq.artemis.api.jms.ActiveMQJMSConstants;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 
@@ -109,7 +111,7 @@ public class ActiveMqSourceCommand extends SimpleSourceCommand<SerializedEvent> 
       }
       connection.start();
 
-      session = connection.createSession(true, Session.SESSION_TRANSACTED);
+      session = connection.createSession(false, individualAcknowledgeMode(config.getBrokerType()));
 
       if (config.getDestinationType() == ActiveMqSourceDto.DestinationType.TOPIC) {
         Topic topic = session.createTopic(config.getDestination());
@@ -152,6 +154,14 @@ public class ActiveMqSourceCommand extends SimpleSourceCommand<SerializedEvent> 
               + ExceptionUtils.getRootCause(e).getClass().getName()
               + ")");
     }
+  }
+
+  /** Neither client's standard modes acknowledge one message without those received before it. */
+  private static int individualAcknowledgeMode(ActiveMqSourceDto.BrokerType brokerType) {
+    return switch (brokerType) {
+      case CLASSIC -> ActiveMQSession.INDIVIDUAL_ACKNOWLEDGE;
+      case ARTEMIS -> ActiveMQJMSConstants.INDIVIDUAL_ACKNOWLEDGE;
+    };
   }
 
   private CommitStrategy createCommitStrategy(ActiveMqSourceDto.Config config) {

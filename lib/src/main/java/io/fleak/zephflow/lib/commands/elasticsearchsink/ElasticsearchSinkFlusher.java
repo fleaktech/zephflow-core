@@ -19,7 +19,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.execution.*;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -80,6 +82,81 @@ public class ElasticsearchSinkFlusher
       ExecutionHooks hooks)
       throws Exception {
     return flushInternal(events, hooks);
+  }
+
+  /**
+   * Throws when Elasticsearch could not take the documents: the request failed, its response was
+   * unreadable or did not hold one result per document, or the request or a document got a status
+   * that is not about the document (401, 403, 404, 408, 429 or 5xx). Documents with any other error
+   * status, such as 400 for a document the mapping cannot take or 409, come back as error results,
+   * as does a whole request rejected with such a status (400, 413). A missing ingest pipeline is
+   * also reported per document as 400, so its documents are dropped the same way.
+   */
+  @Override
+  public SimpleSinkCommand.FlushResult flushNow(
+      SimpleSinkCommand.PreparedInputEvents<ElasticsearchOutboundDoc> preparedInputEvents,
+      Map<String, String> metricTags)
+      throws Exception {
+    List<ElasticsearchOutboundDoc> docs = preparedInputEvents.preparedList();
+    if (docs.isEmpty()) {
+      return new SimpleSinkCommand.FlushResult(0, 0, List.of());
+    }
+    BulkPayload payload = prepareBulkPayload(docs);
+    HttpResponse<String> response;
+    try {
+      response =
+          httpClient.send(
+              buildBulkRequest(payload.bodyBytes()).build(), HttpResponse.BodyHandlers.ofString());
+    } catch (IOException unreachable) {
+      throw new DestinationFailureException(unreachable, List.of());
+    }
+    int status = response.statusCode();
+    if (status != 200) {
+      if (isDestinationStatus(status)) {
+        throw new DestinationFailureException(
+            new IllegalStateException(
+                "Elasticsearch bulk error " + status + ": " + response.body()),
+            List.of());
+      }
+      return failedBulkResponse(preparedInputEvents, response, false);
+    }
+    JsonNode bulkResponse;
+    try {
+      bulkResponse = OBJECT_MAPPER.readTree(response.body());
+    } catch (IOException unreadable) {
+      throw new DestinationFailureException(unreadable, List.of());
+    }
+    JsonNode items = bulkResponse.path("items");
+    if (items.size() != docs.size()) {
+      throw new DestinationFailureException(
+          new IllegalStateException(
+              "Elasticsearch returned "
+                  + items.size()
+                  + " results for "
+                  + docs.size()
+                  + " documents"),
+          List.of());
+    }
+    for (JsonNode item : items) {
+      JsonNode indexResult = item.path("index");
+      if (isDestinationStatus(indexResult.path("status").asInt(200))) {
+        throw new DestinationFailureException(
+            new IllegalStateException(
+                "Elasticsearch could not index a document: "
+                    + indexResult.path("error").path("reason").asText("unknown error")),
+            List.of());
+      }
+    }
+    return ordinaryBulkResult(preparedInputEvents, bulkResponse, payload);
+  }
+
+  private static boolean isDestinationStatus(int status) {
+    return status == 401
+        || status == 403
+        || status == 404
+        || status == 408
+        || status == 429
+        || status >= 500;
   }
 
   private SimpleSinkCommand.FlushResult flushInternal(

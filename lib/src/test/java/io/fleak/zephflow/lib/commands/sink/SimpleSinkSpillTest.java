@@ -13,19 +13,26 @@
  */
 package io.fleak.zephflow.lib.commands.sink;
 
+import static io.fleak.zephflow.lib.utils.JsonUtils.toJsonString;
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_ENV;
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_SERVICE;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.fleak.zephflow.api.CommandConfig;
+import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.ExecutionContext;
 import io.fleak.zephflow.api.JobContext;
+import io.fleak.zephflow.api.ScalarSinkCommand.SinkResult;
 import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.sqssink.SqsOutboundMessage;
+import io.fleak.zephflow.lib.commands.sqssink.SqsSinkFlusher;
 import java.io.IOException;
 import java.io.Serializable;
 import java.io.UncheckedIOException;
@@ -51,6 +58,12 @@ import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import software.amazon.awssdk.core.exception.SdkClientException;
+import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry;
+import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest;
+import software.amazon.awssdk.services.sqs.model.SendMessageBatchResponse;
+import software.amazon.awssdk.services.sqs.model.SendMessageBatchResultEntry;
 
 class SimpleSinkSpillTest {
 
@@ -282,6 +295,95 @@ class SimpleSinkSpillTest {
   }
 
   @Test
+  void spilledRecordsStayQueuedWhileTheSqsDestinationIsDown(@TempDir Path dir) throws Exception {
+    ScriptedSqsClient sqs = new ScriptedSqsClient();
+    sqs.failures.set(5);
+    SpillSink sink = new SpillSink(jobContext(dir, "20"), sqs.flusher(), null, null);
+    sink.initialize(new MetricClientProvider.NoopMetricClientProvider());
+    ExecutionContext context = sink.getExecutionContext();
+
+    sink.writeToSink(List.of(record(0)), "user", context);
+    SinkResult spilled = sink.writeToSink(List.of(record(1)), "user", context);
+
+    await(() -> !storeForward(sink).isBuffering());
+    assertEquals(
+        new SqsReplay(List.of(), List.of(body(0), body(1)), 5, 0),
+        new SqsReplay(
+            spilled.getFailureEvents(),
+            sqs.delivered,
+            sqs.sends.get() - 2,
+            sink.sinkErrorCounter.total()));
+    sink.terminate();
+  }
+
+  @Test
+  void aSpilledRecordSqsRejectsIsDroppedAfterOneAttempt(@TempDir Path dir) throws Exception {
+    ScriptedSqsClient sqs = new ScriptedSqsClient();
+    sqs.rejectsLaterSends = true;
+    SpillSink sink = new SpillSink(jobContext(dir, "20"), sqs.flusher(), null, null);
+    sink.initialize(new MetricClientProvider.NoopMetricClientProvider());
+    ExecutionContext context = sink.getExecutionContext();
+
+    sink.writeToSink(List.of(record(0)), "user", context);
+    SinkResult spilled = sink.writeToSink(List.of(record(1)), "user", context);
+
+    await(() -> !storeForward(sink).isBuffering());
+    assertEquals(
+        new SqsReplay(List.of(), List.of(body(0)), 0, 1),
+        new SqsReplay(
+            spilled.getFailureEvents(),
+            sqs.delivered,
+            sqs.sends.get() - 2,
+            sink.sinkErrorCounter.total()));
+    sink.terminate();
+  }
+
+  @Test
+  void spilledRecordsAFlusherRejectsAsAWholeAreRetried(@TempDir Path dir) throws Exception {
+    ErrorResultFlusher flusher = new ErrorResultFlusher();
+    flusher.wholeRejections.set(2);
+    SpillSink sink = new SpillSink(jobContext(dir, "20"), flusher, null, null);
+    sink.initialize(new MetricClientProvider.NoopMetricClientProvider());
+    ExecutionContext context = sink.getExecutionContext();
+
+    sink.writeToSink(List.of(record(0)), "user", context);
+    SinkResult spilled = sink.writeToSink(List.of(record(1), record(2)), "user", context);
+
+    await(() -> !storeForward(sink).isBuffering());
+    assertEquals(
+        new Rejections(List.of(), List.of(record(0), record(1), record(2)), 2, 0),
+        new Rejections(
+            spilled.getFailureEvents(),
+            flusher.delivered,
+            flusher.rejectedCalls.get(),
+            sink.sinkErrorCounter.total()));
+    sink.terminate();
+  }
+
+  @Test
+  void aRecordAFlusherRejectsAlongsideAcceptedOnesIsDroppedOnReplay(@TempDir Path dir)
+      throws Exception {
+    ErrorResultFlusher flusher = new ErrorResultFlusher();
+    flusher.rejected.add(record(2));
+    SpillSink sink = new SpillSink(jobContext(dir, "20"), flusher, null, null);
+    sink.initialize(new MetricClientProvider.NoopMetricClientProvider());
+    ExecutionContext context = sink.getExecutionContext();
+
+    sink.writeToSink(List.of(record(0)), "user", context);
+    SinkResult spilled = sink.writeToSink(List.of(record(1), record(2)), "user", context);
+
+    await(() -> !storeForward(sink).isBuffering());
+    assertEquals(
+        new Rejections(List.of(), List.of(record(0), record(1)), 1, 1),
+        new Rejections(
+            spilled.getFailureEvents(),
+            flusher.delivered,
+            flusher.rejectedCalls.get(),
+            sink.sinkErrorCounter.total()));
+    sink.terminate();
+  }
+
+  @Test
   void flushNowOfAPlainFlusherIsItsFlush() throws Exception {
     RecordingFlusher flusher = new RecordingFlusher(0);
     flusher.laterFlushes.countDown();
@@ -362,6 +464,10 @@ class SimpleSinkSpillTest {
 
   private static RecordFleakData record(int val) {
     return (RecordFleakData) FleakData.wrap(Map.of("val", val));
+  }
+
+  private static String body(int val) {
+    return toJsonString(record(val));
   }
 
   private static void await(BooleanSupplier condition) throws InterruptedException {
@@ -468,11 +574,21 @@ class SimpleSinkSpillTest {
 
   private record Replayed(List<RecordFleakData> delivered, int failedSends, long sinkOutput) {}
 
+  private record SqsReplay(
+      List<ErrorOutput> writeFailures, List<String> delivered, int retries, long sinkErrors) {}
+
+  private record Rejections(
+      List<ErrorOutput> writeFailures,
+      List<RecordFleakData> delivered,
+      int rejectedCalls,
+      long sinkErrors) {}
+
   private static final class SpillSink extends SimpleSinkCommand<RecordFleakData> {
     private final Flusher<RecordFleakData> flusher;
     private final SinkStoreForward ownStoreForward;
     private final FleakCounter sinkOutputCounter;
     final CountingCounter errorCounter = new CountingCounter();
+    final CountingCounter sinkErrorCounter = new CountingCounter();
     SinkMessagePreProcessor<RecordFleakData> preProcessor = (event, ts) -> event;
     Runnable beforeBatchSize = () -> {};
 
@@ -518,7 +634,7 @@ class SimpleSinkSpillTest {
           errorCounter,
           sinkOutputCounter == null ? noop : sinkOutputCounter,
           noop,
-          noop);
+          sinkErrorCounter);
     }
   }
 
@@ -620,6 +736,136 @@ class SimpleSinkSpillTest {
     public void close() {
       stopFlushTimer();
     }
+  }
+
+  /** Accepts the first write slowly so the next one spills; later sends follow the script. */
+  private static final class ScriptedSqsClient {
+    final SqsClient client = mock(SqsClient.class);
+    final List<String> delivered = new CopyOnWriteArrayList<>();
+    final AtomicInteger sends = new AtomicInteger();
+    final AtomicInteger failures = new AtomicInteger();
+    volatile boolean rejectsLaterSends;
+
+    ScriptedSqsClient() {
+      when(client.sendMessageBatch(any(SendMessageBatchRequest.class)))
+          .thenAnswer(invocation -> send(invocation.getArgument(0)));
+    }
+
+    private SendMessageBatchResponse send(SendMessageBatchRequest request)
+        throws InterruptedException {
+      if (sends.getAndIncrement() == 0) {
+        Thread.sleep(50);
+      } else if (failures.getAndDecrement() > 0) {
+        throw SdkClientException.create("Unable to execute HTTP request: Connection refused");
+      } else if (rejectsLaterSends) {
+        return SendMessageBatchResponse.builder()
+            .failed(
+                request.entries().stream()
+                    .map(
+                        entry ->
+                            BatchResultErrorEntry.builder()
+                                .id(entry.id())
+                                .code("InvalidMessageContents")
+                                .message("invalid characters")
+                                .senderFault(true)
+                                .build())
+                    .toList())
+            .build();
+      }
+      request.entries().forEach(entry -> delivered.add(entry.messageBody()));
+      return SendMessageBatchResponse.builder()
+          .successful(
+              request.entries().stream()
+                  .map(
+                      entry ->
+                          SendMessageBatchResultEntry.builder()
+                              .id(entry.id())
+                              .messageId("m" + entry.id())
+                              .build())
+                  .toList())
+          .build();
+    }
+
+    SimpleSinkCommand.Flusher<RecordFleakData> flusher() {
+      SqsSinkFlusher sqsFlusher = new SqsSinkFlusher(client, "queue");
+      return new SimpleSinkCommand.Flusher<>() {
+        @Override
+        public SimpleSinkCommand.FlushResult flush(
+            SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events,
+            Map<String, String> metricTags)
+            throws Exception {
+          return sqsFlusher.flush(asSqsMessages(events), metricTags);
+        }
+
+        @Override
+        public SimpleSinkCommand.FlushResult flushNow(
+            SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events,
+            Map<String, String> metricTags)
+            throws Exception {
+          return sqsFlusher.flushNow(asSqsMessages(events), metricTags);
+        }
+
+        @Override
+        public void close() {}
+      };
+    }
+
+    private static SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> asSqsMessages(
+        SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events) {
+      SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> messages =
+          new SimpleSinkCommand.PreparedInputEvents<>();
+      events
+          .rawAndPreparedList()
+          .forEach(
+              pair ->
+                  messages.add(
+                      pair.getLeft(),
+                      new SqsOutboundMessage(toJsonString(pair.getRight()), null, null)));
+      return messages;
+    }
+  }
+
+  /** Reports failures as error results, as flushers that do not buffer often do. */
+  private static final class ErrorResultFlusher
+      implements SimpleSinkCommand.Flusher<RecordFleakData> {
+    final List<RecordFleakData> delivered = new CopyOnWriteArrayList<>();
+    final List<RecordFleakData> rejected = new CopyOnWriteArrayList<>();
+    final AtomicInteger wholeRejections = new AtomicInteger();
+    final AtomicInteger rejectedCalls = new AtomicInteger();
+
+    @Override
+    public SimpleSinkCommand.FlushResult flush(
+        SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events,
+        Map<String, String> metricTags)
+        throws InterruptedException {
+      if (delivered.isEmpty()) {
+        Thread.sleep(50);
+      } else if (wholeRejections.getAndDecrement() > 0) {
+        rejectedCalls.incrementAndGet();
+        return new SimpleSinkCommand.FlushResult(
+            0,
+            0,
+            events.preparedList().stream()
+                .map(record -> new ErrorOutput(record, "destination unavailable"))
+                .toList());
+      }
+      List<ErrorOutput> errors = new ArrayList<>();
+      for (RecordFleakData record : events.preparedList()) {
+        if (rejected.contains(record)) {
+          errors.add(new ErrorOutput(record, "record rejected"));
+        } else {
+          delivered.add(record);
+        }
+      }
+      if (!errors.isEmpty()) {
+        rejectedCalls.incrementAndGet();
+      }
+      return new SimpleSinkCommand.FlushResult(
+          events.preparedList().size() - errors.size(), 0, errors);
+    }
+
+    @Override
+    public void close() {}
   }
 
   private static final class CountingCounter implements FleakCounter {

@@ -116,7 +116,18 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
         closeSpillBuffer(spilling.storeForward());
         return;
       }
-      spilling.storeForward().start(records -> replaySpilled(records, context));
+      spilling
+          .storeForward()
+          .start(
+              storedRecordReplay(
+                  context.flusher(),
+                  context.messagePreProcessor(),
+                  new SinkCounters(
+                      context.inputMessageCounter(),
+                      context.errorCounter(),
+                      context.sinkOutputCounter(),
+                      context.outputSizeCounter(),
+                      context.sinkErrorCounter())));
       log.info("sink {} spills to disk after a flush slower than {} ms", nodeId, spillAfterMillis);
     }
   }
@@ -213,21 +224,26 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     return SPILL_RETRY_INTERVAL_MS;
   }
 
-  private void replaySpilled(List<RecordFleakData> records, SinkExecutionContext<T> context)
-      throws Exception {
-    boundedByTermination(
-        context.flusher(),
-        () -> {
-          replay(
-              records,
-              context.flusher(),
-              context.messagePreProcessor(),
-              context.errorCounter(),
-              context.sinkOutputCounter(),
-              context.outputSizeCounter(),
-              context.sinkErrorCounter());
-          return null;
-        });
+  /**
+   * Replays records a store holds through {@link #replay}, ending the call at the termination
+   * deadline once termination starts.
+   */
+  protected final SinkStoreForward.ReplayTarget storedRecordReplay(
+      Flusher<T> flusher, SinkMessagePreProcessor<T> preprocessor, SinkCounters counters) {
+    return records ->
+        boundedByTermination(
+            flusher,
+            () -> {
+              replay(
+                  records,
+                  flusher,
+                  preprocessor,
+                  counters.errorCounter(),
+                  counters.sinkOutputCounter(),
+                  counters.outputSizeCounter(),
+                  counters.sinkErrorCounter());
+              return null;
+            });
   }
 
   /**
@@ -243,8 +259,8 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
 
   /**
    * Delivers stored records through {@link Flusher#flushNow}. Records that fail preprocessing or
-   * that the flusher reports as errors are counted and dropped; an exception is passed on so the
-   * store keeps the records for a retry.
+   * that the destination rejected on their own content are counted and dropped; an exception, such
+   * as a destination failure, is passed on so the store keeps the records for a retry.
    */
   static <T> void replay(
       List<RecordFleakData> records,
@@ -274,6 +290,28 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
       errors.addAll(flushResult.errorOutputList());
     }
     countSinkErrors(sinkErrorCounter, errors, tags);
+  }
+
+  /**
+   * Sends each record through {@link Flusher#flushNow} in a call of its own, for a batch the
+   * destination rejected as a whole because of what one of its records holds, so only that record
+   * fails.
+   */
+  public static <T> FlushResult flushEachAlone(
+      PreparedInputEvents<T> events, Flusher<T> flusher, Map<String, String> metricTags)
+      throws Exception {
+    int successCount = 0;
+    long flushedDataSize = 0;
+    List<ErrorOutput> errors = new ArrayList<>();
+    for (Pair<RecordFleakData, T> pair : events.rawAndPreparedList()) {
+      PreparedInputEvents<T> single = new PreparedInputEvents<>();
+      single.add(pair.getLeft(), pair.getRight());
+      FlushResult result = flusher.flushNow(single, metricTags);
+      successCount += result.successCount();
+      flushedDataSize += result.flushedDataSize();
+      errors.addAll(result.errorOutputList());
+    }
+    return new FlushResult(successCount, flushedDataSize, errors);
   }
 
   /** Once termination starts, the close is waited for only until the termination deadline. */
@@ -489,7 +527,7 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   }
 
   /** Helper record to hold sink counters */
-  protected record SinkCounters(
+  public record SinkCounters(
       @NonNull FleakCounter inputMessageCounter,
       @NonNull FleakCounter errorCounter,
       @NonNull FleakCounter sinkOutputCounter,
@@ -666,11 +704,25 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
 
     /**
      * Sends the events now, without holding any in memory. Throws when the destination cannot take
-     * them, so a caller replaying stored records keeps them for a retry.
+     * them, so a caller replaying stored records keeps them for a retry; error results are records
+     * the destination rejected on their own content, which the caller drops. Throw a {@link
+     * DestinationFailureException} to have a store retry the records until they are delivered.
+     *
+     * <p>This default cannot tell why {@link #flush} reported an error, so it treats a flush that
+     * delivered none of the records as a destination failure and throws. When some records were
+     * delivered the destination is up, so the error results are rejected records.
      */
     default FlushResult flushNow(PreparedInputEvents<T> events, Map<String, String> metricTags)
         throws Exception {
-      return flush(events, metricTags);
+      FlushResult result = flush(events, metricTags);
+      if (result.successCount() > 0 || result.errorOutputList().isEmpty()) {
+        return result;
+      }
+      throw new IllegalStateException(
+          "the destination took none of "
+              + events.preparedList().size()
+              + " records: "
+              + result.errorOutputList().getFirst().errorMessage());
     }
 
     /** See {@link ScalarSinkCommand#prepareForTermination}. */

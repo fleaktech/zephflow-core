@@ -192,11 +192,34 @@ As in the message-source spec 8, and:
 
 - The DLQ entry of an SQS or Pub/Sub message has no message id, as today, so an entry cannot be
   matched to its message except by content.
-- On SQS and Pub/Sub one commit deletes or acknowledges every message fetched so far, so a failed
+- On SQS and Pub/Sub one commit deletes or acknowledges every message handled so far, so a failed
   message is committed with the first good message of its fetch, wherever it stands. A fetch in
   which every message fails stays uncommitted until a later fetch has a good message. If that comes
   after the visibility timeout (SQS) or the ack deadline (Pub/Sub), the failed messages are
   delivered and dead-lettered again, as today.
+- SQS deletes, and Pub/Sub acknowledges, a message only once the sinks have delivered its records.
+  A sink that holds records in memory (S3, Azure Blob, Databricks, Splunk HEC, Snowflake) delays
+  the delete or ack until it writes its batch; messages still held or being written when the job
+  stops stay on the queue or subscription, and are delivered again after the visibility timeout or
+  ack deadline. While a delete or ack waits, the source keeps the message from being delivered
+  again before each receive or pull, so it is not handed out with a new receipt handle or ack id:
+  - SQS extends the message's visibility for at least the receive's wait plus five seconds. This
+    needs `sqs:ChangeMessageVisibility`; without it the source logs a warning on each receive and a
+    message whose delete waits that long can be delivered again.
+  - Pub/Sub extends the message's ack deadline (`modifyAckDeadline`) once it could end during the
+    coming pull, which can take up to the client's 60-second timeout, even with
+    `returnImmediately`, plus five seconds. The new deadline is 125 seconds (the pull's time plus a
+    minute), or `ackDeadlineExtensionSeconds` if that is longer, at most 600 seconds. Without
+    `ackDeadlineExtensionSeconds` the source does not know the subscription's ack deadline and
+    assumes Pub/Sub's shortest, 10 seconds. A message whose deadline has already ended is no longer
+    extended, since Pub/Sub may have delivered it again. `modifyAckDeadline` needs
+    `pubsub.subscriptions.consume`, the permission pull and acknowledge already need (in
+    `roles/pubsub.subscriber`), so nothing new is required.
+
+  The extension runs on the fetching thread, so a pause or a sink write that blocks that thread
+  past the visibility timeout or ack deadline can still let the message be delivered again (a
+  duplicate, not a loss). Pausing writes the held records and deletes or acknowledges their
+  messages first.
 - SQS bodies are text: the fetcher re-encodes each body as UTF-8 before decoding, so compressed
   data and binary formats (avro, protobuf, parquet) cannot arrive intact, as on StdIn. A `decoding`
   with a codec other than `auto`, or with a binary format, passes validation and then fails on

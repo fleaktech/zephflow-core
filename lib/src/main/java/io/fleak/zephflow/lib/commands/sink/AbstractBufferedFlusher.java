@@ -406,13 +406,16 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
       return;
     }
     List<Pair<RecordFleakData, T>> pending = swapBufferIfNotEmpty();
-    if (!pending.isEmpty()) {
-      try {
-        handleOutOfBandFlushErrors(storeBatch(pending, List.of()));
-      } finally {
-        deliveryTracker.finished(pending);
-      }
+    if (pending.isEmpty()) {
+      return;
     }
+    SimpleSinkCommand.FlushResult result = null;
+    try {
+      result = storeBatch(pending, List.of());
+    } finally {
+      settleDelivery(pending, result);
+    }
+    handleOutOfBandFlushErrors(result);
   }
 
   @Override
@@ -435,7 +438,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
         }
         if (!deliveryTracker.awaitDeliveredThrough(mark)) {
           throw new DeliveryNotConfirmedException(
-              nodeId, new IllegalStateException("A write failed after termination started"));
+              nodeId, new IllegalStateException("A write was given up on at termination or close"));
         }
       }
     };
@@ -600,14 +603,23 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
       result = writeOrStore(batch);
       return result;
     } finally {
-      // Records that fail once termination starts were not processed: the source reads them again
-      if (terminationBound.terminationStarted()
-          && (result == null || !result.errorOutputList().isEmpty())) {
-        deliveryTracker.undeliverable(batch);
-      } else {
-        deliveryTracker.finished(batch);
-      }
+      settleDelivery(batch, result);
     }
+  }
+
+  /**
+   * Records that fail once the flusher stops retrying, at termination or close, were given up on,
+   * not processed: they are never delivered, so the source reads them again. A null result means
+   * the write threw.
+   */
+  private void settleDelivery(
+      List<Pair<RecordFleakData, T>> batch, SimpleSinkCommand.FlushResult result) {
+    boolean failed = result == null || !result.errorOutputList().isEmpty();
+    if (failed && (closing || terminationBound.terminationStarted())) {
+      deliveryTracker.undeliverable(batch);
+      return;
+    }
+    deliveryTracker.finished(batch);
   }
 
   private SimpleSinkCommand.FlushResult writeOrStore(List<Pair<RecordFleakData, T>> batch) {

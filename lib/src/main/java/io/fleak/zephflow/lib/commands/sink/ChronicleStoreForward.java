@@ -59,13 +59,20 @@ import net.openhft.chronicle.wire.DocumentContext;
  * </ul>
  *
  * <p>Durability across restarts uses an explicit <i>delivered watermark</i> written to a small ack
- * file, advanced only after a chunk is successfully delivered (or permanently dropped). We do not
- * use a named Chronicle tailer, whose auto-persisted read position would advance past records that
- * were read but not yet delivered — losing them on a mid-outage restart.
+ * file, advanced only after a chunk is successfully delivered (or permanently dropped). Once every
+ * record is delivered it names the last one, so a restart resumes right after it and still replays
+ * records appended later. We do not use a named Chronicle tailer, whose auto-persisted read
+ * position would advance past records that were read but not yet delivered — losing them on a
+ * mid-outage restart.
  */
 @Slf4j
 public class ChronicleStoreForward implements SinkStoreForward {
 
+  /**
+   * @param maxRetries how often a failed chunk is retried before it is dropped. A {@link
+   *     DestinationFailureException} the classifier accepts is retried until the chunk is
+   *     delivered.
+   */
   public record Config(
       Path storePath,
       long maxBytes,
@@ -84,6 +91,7 @@ public class ChronicleStoreForward implements SinkStoreForward {
   private static final String PAYLOAD_KEY = "r";
   static final String ACK_FILE_NAME = "sf-ack.idx";
   private static final String ACK_CAUGHT_UP = "END";
+  private static final String ACK_AFTER_PREFIX = "after:";
   static final String LOCK_FILE_NAME = "sf.lock";
 
   // Cross-repo contract: written once the buffer is fully drained and its queue files are gone,
@@ -580,7 +588,7 @@ public class ChronicleStoreForward implements SinkStoreForward {
       replayTarget.deliver(chunk.records);
       clearInterruptIfStopping();
       retriesOfCurrentChunk = 0;
-      if (!ackUnlessReleased()) {
+      if (!ackUnlessReleased(chunk)) {
         return DrainOutcome.CONN_FAILURE;
       }
       releaseSpace(chunk.bytes);
@@ -594,7 +602,9 @@ public class ChronicleStoreForward implements SinkStoreForward {
         return keepForTheNextRun(chunk);
       }
       boolean retriesLeft =
-          maxRetries == Config.UNLIMITED_RETRIES || retriesOfCurrentChunk < maxRetries;
+          maxRetries == Config.UNLIMITED_RETRIES
+              || retriesOfCurrentChunk < maxRetries
+              || e instanceof DestinationFailureException;
       if (classifier.isConnectionFailure(e) && retriesLeft) {
         retriesOfCurrentChunk++;
         tailer.moveToIndex(chunk.startIndex); // rewind; keep the records for the next attempt
@@ -608,7 +618,7 @@ public class ChronicleStoreForward implements SinkStoreForward {
       // Permanent failure: these records can never be delivered. The tailer has already advanced
       // past them, so account for the drop and advance the watermark so we don't re-read them.
       retriesOfCurrentChunk = 0;
-      if (!ackUnlessReleased()) {
+      if (!ackUnlessReleased(chunk)) {
         return DrainOutcome.CONN_FAILURE;
       }
       releaseSpace(chunk.bytes);
@@ -642,12 +652,12 @@ public class ChronicleStoreForward implements SinkStoreForward {
   }
 
   /** A worker that outlived {@link #stopReplay} must not touch a dir another instance may own. */
-  private boolean ackUnlessReleased() {
+  private boolean ackUnlessReleased(Chunk chunk) {
     synchronized (stateLock) {
       if (released) {
         return false;
       }
-      advanceAck();
+      advanceAck(chunk);
       return true;
     }
   }
@@ -663,6 +673,7 @@ public class ChronicleStoreForward implements SinkStoreForward {
     List<RecordFleakData> records = new ArrayList<>();
     long bytes = 0;
     long startIndex = -1;
+    long lastIndex = -1;
     for (int i = 0; i < drainChunkSize; i++) {
       try (DocumentContext dc = tailer.readingDocument()) {
         if (!dc.isPresent()) {
@@ -671,12 +682,13 @@ public class ChronicleStoreForward implements SinkStoreForward {
         if (startIndex == -1) {
           startIndex = dc.index();
         }
+        lastIndex = dc.index();
         byte[] arr = dc.wire().read(PAYLOAD_KEY).bytes();
         records.add(decode(arr));
         bytes += arr.length + (long) Integer.BYTES;
       }
     }
-    return new Chunk(records, bytes, startIndex);
+    return new Chunk(records, bytes, startIndex, lastIndex);
   }
 
   /** Pre-worker only: counts the excerpts from the tailer's position on, without moving it. */
@@ -726,19 +738,33 @@ public class ChronicleStoreForward implements SinkStoreForward {
       tailer.toEnd();
       return;
     }
+    boolean afterDelivered = token.startsWith(ACK_AFTER_PREFIX);
+    String index = afterDelivered ? token.substring(ACK_AFTER_PREFIX.length()) : token;
     try {
-      if (!tailer.moveToIndex(Long.parseLong(token))) {
-        log.warn("store-and-forward [{}] could not seek to ack index {}", nodeId, token);
+      if (!tailer.moveToIndex(Long.parseLong(index))) {
+        log.warn(
+            "store-and-forward [{}] could not seek to ack index {}; replaying from the start",
+            nodeId,
+            token);
+        tailer.toStart(); // a failed seek can leave the tailer past records still on disk
+        return;
       }
     } catch (NumberFormatException e) {
       log.warn("store-and-forward [{}] ignoring malformed ack token: {}", nodeId, token);
+      return;
+    }
+    if (afterDelivered) {
+      tailer.readingDocument().close(); // moves the tailer past the delivered record
     }
   }
 
-  /** Records the next undelivered index (or caught-up) as the durable watermark after a chunk. */
-  private void advanceAck() {
+  /**
+   * Records the next undelivered index as the durable watermark after a chunk, or the chunk's last
+   * index once nothing is left to read: a record appended after that is still replayed on restart.
+   */
+  private void advanceAck(Chunk chunk) {
     long next = peekNextIndex();
-    writeAck(next >= 0 ? Long.toString(next) : ACK_CAUGHT_UP);
+    writeAck(next >= 0 ? Long.toString(next) : ACK_AFTER_PREFIX + chunk.lastIndex());
   }
 
   private String readAck() {
@@ -812,5 +838,6 @@ public class ChronicleStoreForward implements SinkStoreForward {
     }
   }
 
-  private record Chunk(List<RecordFleakData> records, long bytes, long startIndex) {}
+  private record Chunk(
+      List<RecordFleakData> records, long bytes, long startIndex, long lastIndex) {}
 }

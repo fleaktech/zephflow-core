@@ -306,8 +306,18 @@ PR 4, with approval.
   `TextMessage` is re-encoded as UTF-8 too, so it cannot carry binary formats, compression or another
   charset; a `BytesMessage` can.
 - A fetch in which every message fails is not committed until a later message succeeds, as today:
-  after a restart or rebalance in between, those messages are delivered and dead-lettered again,
-  and on ActiveMQ the transaction is rolled back.
+  after a restart or rebalance in between, those messages are delivered and dead-lettered again;
+  on ActiveMQ they stay unacknowledged and the broker delivers them again when the session closes.
+- ActiveMQ acknowledges each message on its own (Classic's and Artemis's `INDIVIDUAL_ACKNOWLEDGE`
+  session mode, since the standard modes acknowledge everything received before the message too),
+  and only once the sinks have delivered its records. A sink that holds records in memory (S3,
+  Azure Blob, Databricks, Splunk HEC, Snowflake) delays the ack until it writes its batch; messages
+  still held or being written when the job stops are delivered again once the session closes. The
+  broker keeps unacknowledged messages assigned to the consumer, so a queue's other consumers do
+  not get them meanwhile. Pausing writes the held records and acknowledges their messages first. A
+  message whose body cannot be read (not a `TextMessage` or `BytesMessage`) is logged and
+  acknowledged unread with the next position, as the transaction's commit did before. The ack needs
+  no broker permission beyond consuming.
 - A Kinesis record without an explicit hash key has a null metadata value, which the DLQ's Avro
   schema cannot hold, so its DLQ entry (and the others written in the same flush) is dropped with a
   log line, as today.

@@ -87,7 +87,7 @@ class ZerobusStoreForwardE2ETest {
             null,
             null,
             null)) {
-      // ReplayTarget mirrors ZerobusSinkCommand: preprocess raw records, then flush.
+      // ReplayTarget mirrors ZerobusSinkCommand: preprocess raw records, then flushNow.
       storeForward.start(
           records -> {
             SimpleSinkCommand.PreparedInputEvents<Map<String, Object>> prepared =
@@ -95,7 +95,7 @@ class ZerobusStoreForwardE2ETest {
             for (RecordFleakData r : records) {
               prepared.add(r, preprocessor.preprocess(r, 0L));
             }
-            flusher.flush(prepared, Map.of());
+            flusher.flushNow(prepared, Map.of());
           });
 
       FleakCounter noop = new NoopCounter();
