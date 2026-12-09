@@ -204,7 +204,9 @@ As in the message-source spec 8, and:
   visibility before each receive, for at least the receive's wait plus five seconds, so SQS does
   not hand it out again. The extension runs on the fetching thread, so a pause or a sink write
   that blocks that thread past the visibility timeout can still let SQS deliver the message again
-  (a duplicate, not a loss).
+  (a duplicate, not a loss). The extension needs `sqs:ChangeMessageVisibility`; without it the
+  source logs a warning on each receive and a message whose delete waits that long can be
+  delivered again.
 - SQS bodies are text: the fetcher re-encodes each body as UTF-8 before decoding, so compressed
   data and binary formats (avro, protobuf, parquet) cannot arrive intact, as on StdIn. A `decoding`
   with a codec other than `auto`, or with a binary format, passes validation and then fails on
