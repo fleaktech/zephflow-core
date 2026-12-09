@@ -155,24 +155,33 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
 
   @Override
   public Committer committer() {
-    return new Committer() {
+    return new PositionCommitter() {
       @Override
       public void commit() {
         pendingReceiptHandles.addAll(progress.rest());
-        deletePending();
+        delete(takePending());
       }
 
       @Override
-      public void commitThrough(int handledRecords) {
+      public Position positionThrough(int handledRecords) {
         pendingReceiptHandles.addAll(progress.through(handledRecords));
-        deletePending();
+        List<String> handled = takePending();
+        return () -> delete(handled);
       }
     };
   }
 
-  private void deletePending() {
+  private List<String> takePending() {
+    List<String> taken = new ArrayList<>();
     String receiptHandle;
     while ((receiptHandle = pendingReceiptHandles.poll()) != null) {
+      taken.add(receiptHandle);
+    }
+    return taken;
+  }
+
+  private void delete(List<String> receiptHandles) {
+    for (String receiptHandle : receiptHandles) {
       try {
         DeleteMessageRequest deleteRequest =
             DeleteMessageRequest.builder().queueUrl(queueUrl).receiptHandle(receiptHandle).build();

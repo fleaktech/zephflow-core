@@ -197,6 +197,10 @@ As in the message-source spec 8, and:
   which every message fails stays uncommitted until a later fetch has a good message. If that comes
   after the visibility timeout (SQS) or the ack deadline (Pub/Sub), the failed messages are
   delivered and dead-lettered again, as today.
+- SQS deletes a message only once the sinks have delivered its records. A sink that holds records
+  in memory (S3, Azure Blob, Databricks, Splunk HEC) delays the delete until it writes its batch;
+  messages still held or being written when the job stops stay on the queue. A message whose
+  delete waits longer than the visibility timeout is received again, so it can reach the sink twice.
 - SQS bodies are text: the fetcher re-encodes each body as UTF-8 before decoding, so compressed
   data and binary formats (avro, protobuf, parquet) cannot arrive intact, as on StdIn. A `decoding`
   with a codec other than `auto`, or with a binary format, passes validation and then fails on

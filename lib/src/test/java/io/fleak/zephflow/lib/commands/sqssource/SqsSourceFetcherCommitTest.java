@@ -158,6 +158,31 @@ class SqsSourceFetcherCommitTest {
         deletedPerCommit);
   }
 
+  @Test
+  void aPositionDeletesItsHandledMessagesOnlyWhenCommitted() throws Exception {
+    List<String> deleted = recordDeletes();
+    when(sqsClient.receiveMessage(any(ReceiveMessageRequest.class)))
+        .thenReturn(received("r1", "r2", "r3"))
+        .thenReturn(received("r4"));
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) fetcher.committer();
+    List<List<String>> deletedPerStep = new ArrayList<>();
+
+    fetcher.fetch();
+    Fetcher.Position first = committer.positionThrough(1);
+    fetcher.fetch();
+    Fetcher.Position second = committer.positionThrough(1);
+    deletedPerStep.add(drain(deleted));
+    first.commit();
+    deletedPerStep.add(drain(deleted));
+    second.commit();
+    deletedPerStep.add(drain(deleted));
+
+    assertEquals(
+        List.of(List.of(), List.of("r1"), List.of("r2", "r3", "r4")),
+        deletedPerStep,
+        "a position covers the messages handled since the one before");
+  }
+
   private static ReceiveMessageResponse received(String... receiptHandles) {
     return ReceiveMessageResponse.builder()
         .messages(
