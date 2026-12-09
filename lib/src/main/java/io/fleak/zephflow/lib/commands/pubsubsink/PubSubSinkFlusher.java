@@ -13,12 +13,15 @@
  */
 package io.fleak.zephflow.lib.commands.pubsubsink;
 
+import com.google.api.gax.rpc.ApiException;
+import com.google.api.gax.rpc.StatusCode;
 import com.google.cloud.pubsub.v1.stub.PublisherStub;
 import com.google.protobuf.ByteString;
 import com.google.pubsub.v1.PublishRequest;
 import com.google.pubsub.v1.PubsubMessage;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -63,18 +66,55 @@ public class PubSubSinkFlusher implements SimpleSinkCommand.Flusher<PubSubOutbou
     return flushInternal(preparedInputEvents, true);
   }
 
-  private SimpleSinkCommand.FlushResult flushInternal(
+  /**
+   * Throws when Pub/Sub could not take the messages. A publish Pub/Sub rejects as {@code
+   * INVALID_ARGUMENT}, such as for a message over the size limit or an invalid ordering key, comes
+   * back as error results. Every other status ({@code UNAVAILABLE}, {@code DEADLINE_EXCEEDED},
+   * {@code RESOURCE_EXHAUSTED}, {@code PERMISSION_DENIED}, {@code NOT_FOUND}, ...) and any other
+   * failure is about the topic or the connection.
+   */
+  @Override
+  public SimpleSinkCommand.FlushResult flushNow(
       SimpleSinkCommand.PreparedInputEvents<PubSubOutboundMessage> preparedInputEvents,
-      boolean bounded)
-      throws Exception {
-
+      Map<String, String> metricTags) {
     List<PubSubOutboundMessage> messages = preparedInputEvents.preparedList();
     if (messages.isEmpty()) {
       return new SimpleSinkCommand.FlushResult(0, 0, List.of());
     }
+    PublishRequest request = publishRequest(messages);
+    try {
+      publisherStub.publishCallable().call(request);
+      return new SimpleSinkCommand.FlushResult(messages.size(), bodyBytes(messages), List.of());
+    } catch (ApiException e) {
+      if (e.getStatusCode().getCode() != StatusCode.Code.INVALID_ARGUMENT) {
+        throw new DestinationFailureException(e, List.of());
+      }
+      return failedPublish(preparedInputEvents, e);
+    } catch (Exception e) {
+      throw new DestinationFailureException(e, List.of());
+    }
+  }
 
+  private SimpleSinkCommand.FlushResult flushInternal(
+      SimpleSinkCommand.PreparedInputEvents<PubSubOutboundMessage> preparedInputEvents,
+      boolean bounded) {
+    List<PubSubOutboundMessage> messages = preparedInputEvents.preparedList();
+    if (messages.isEmpty()) {
+      return new SimpleSinkCommand.FlushResult(0, 0, List.of());
+    }
+    PublishRequest request = publishRequest(messages);
+    try {
+      publisherStub.publishCallable().call(request);
+      log.debug("Pub/Sub flush completed: {} messages to {}", messages.size(), topicPath);
+      return new SimpleSinkCommand.FlushResult(messages.size(), bodyBytes(messages), List.of());
+    } catch (Exception e) {
+      if (!bounded) log.error("Pub/Sub publish failed for topic {}", topicPath, e);
+      return failedPublish(preparedInputEvents, e);
+    }
+  }
+
+  private PublishRequest publishRequest(List<PubSubOutboundMessage> messages) {
     List<PubsubMessage> pubsubMessages = new ArrayList<>(messages.size());
-    long flushedDataSize = 0;
     for (PubSubOutboundMessage message : messages) {
       PubsubMessage.Builder builder =
           PubsubMessage.newBuilder().setData(ByteString.copyFromUtf8(message.body()));
@@ -85,26 +125,26 @@ public class PubSubSinkFlusher implements SimpleSinkCommand.Flusher<PubSubOutbou
         builder.putAllAttributes(additionalProperties);
       }
       pubsubMessages.add(builder.build());
-      flushedDataSize += message.body().getBytes(StandardCharsets.UTF_8).length;
     }
+    return PublishRequest.newBuilder().setTopic(topicPath).addAllMessages(pubsubMessages).build();
+  }
 
-    PublishRequest request =
-        PublishRequest.newBuilder().setTopic(topicPath).addAllMessages(pubsubMessages).build();
+  private static long bodyBytes(List<PubSubOutboundMessage> messages) {
+    return messages.stream()
+        .mapToLong(message -> message.body().getBytes(StandardCharsets.UTF_8).length)
+        .sum();
+  }
 
-    try {
-      publisherStub.publishCallable().call(request);
-      log.debug("Pub/Sub flush completed: {} messages to {}", messages.size(), topicPath);
-      return new SimpleSinkCommand.FlushResult(messages.size(), flushedDataSize, List.of());
-    } catch (Exception e) {
-      if (!bounded) log.error("Pub/Sub publish failed for topic {}", topicPath, e);
-      List<ErrorOutput> errorOutputs = new ArrayList<>(messages.size());
-      for (Pair<RecordFleakData, PubSubOutboundMessage> pair :
-          preparedInputEvents.rawAndPreparedList()) {
-        errorOutputs.add(
-            new ErrorOutput(pair.getLeft(), "Pub/Sub publish failed: " + e.getMessage()));
-      }
-      return new SimpleSinkCommand.FlushResult(0, 0, errorOutputs);
+  private static SimpleSinkCommand.FlushResult failedPublish(
+      SimpleSinkCommand.PreparedInputEvents<PubSubOutboundMessage> preparedInputEvents,
+      Exception failure) {
+    List<ErrorOutput> errorOutputs = new ArrayList<>();
+    for (Pair<RecordFleakData, PubSubOutboundMessage> pair :
+        preparedInputEvents.rawAndPreparedList()) {
+      errorOutputs.add(
+          new ErrorOutput(pair.getLeft(), "Pub/Sub publish failed: " + failure.getMessage()));
     }
+    return new SimpleSinkCommand.FlushResult(0, 0, errorOutputs);
   }
 
   @Override

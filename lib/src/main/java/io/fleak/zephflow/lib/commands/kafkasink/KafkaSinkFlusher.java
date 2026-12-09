@@ -19,6 +19,7 @@ import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sink.ConnectionFailureClassifier;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.pathselect.PathExpression;
 import io.fleak.zephflow.lib.serdes.encode.RecordEncoder;
@@ -31,6 +32,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.clients.producer.Callback;
@@ -206,7 +208,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
   }
 
   /** Failures caused by the record itself, which no retry can fix. */
-  private static boolean isPermanentRecordFailure(Exception failure) {
+  private static boolean isPermanentRecordFailure(Throwable failure) {
     return failure instanceof RecordTooLargeException
         || failure instanceof RecordBatchTooLargeException
         || failure instanceof InvalidRecordException
@@ -218,7 +220,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
    * plain KafkaException; sending them again in the same batch would fail the same way on every
    * retry.
    */
-  private static boolean isSharedBatchWithInvalidRecord(Exception failure) {
+  private static boolean isSharedBatchWithInvalidRecord(Throwable failure) {
     return failure.getClass() == KafkaException.class
         && failure.getMessage() != null
         && failure.getMessage().startsWith(SHARED_BATCH_WITH_INVALID_RECORD_MESSAGE);
@@ -287,24 +289,82 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
     // failure after a single wait, buffering the whole batch at once. Without it, on a cold start
     // each send() below would separately block max.block.ms waiting for metadata (N x the cost).
     ensureBrokerReachable();
+    return sendAndAwaitAcks(
+        events,
+        metricTags,
+        failure -> {
+          if (bufferBatchOnConnectivityFailure) {
+            rethrowIfConnectivity(failure);
+          }
+        });
+  }
 
+  /**
+   * Sends and waits for the acks in every delivery mode, so the store keeps the records until a
+   * broker has them. Throws when Kafka could not take a record for any reason other than the record
+   * itself: an unreachable broker, a delivery timeout, a broker error. Records Kafka rejects for
+   * their content (too large, invalid, or batched with an invalid record) and records that fail
+   * encoding come back as error results.
+   */
+  @Override
+  public SimpleSinkCommand.FlushResult flushNow(
+      SimpleSinkCommand.PreparedInputEvents<RecordFleakData> preparedInputEvents,
+      Map<String, String> metricTags)
+      throws Exception {
+    if (closed) {
+      throw new IllegalStateException("KafkaSinkFlusher is closed");
+    }
+    List<RecordFleakData> events = preparedInputEvents.preparedList();
+    if (events.isEmpty()) {
+      return new SimpleSinkCommand.FlushResult(0, 0, List.of());
+    }
+    try {
+      ensureBrokerReachable();
+    } catch (RuntimeException unreachable) {
+      throw new DestinationFailureException(unreachable, List.of());
+    }
+    return sendAndAwaitAcks(
+        events,
+        metricTags,
+        failure -> {
+          if (!isPermanentRecordFailure(failure)) {
+            throw new DestinationFailureException(failure, List.of());
+          }
+        });
+  }
+
+  /**
+   * @param onSendFailure called with each send or ack failure before it becomes an error result; it
+   *     may throw to fail the whole flush instead
+   */
+  private SimpleSinkCommand.FlushResult sendAndAwaitAcks(
+      List<RecordFleakData> events,
+      Map<String, String> metricTags,
+      Consumer<Throwable> onSendFailure)
+      throws InterruptedException {
     List<ErrorOutput> errorOutputs = new ArrayList<>();
     List<Inflight> inflight = new ArrayList<>();
 
     for (RecordFleakData event : events) {
+      byte[] eventValue;
+      byte[] eventKey;
       try {
-        byte[] eventValue = serializeValue(event);
-        if (eventValue == null) {
-          errorOutputs.add(new ErrorOutput(event, NO_RECORD_ERROR));
-          continue;
-        }
+        eventValue = serializeValue(event);
+        eventKey = keyBytes(event);
+      } catch (Exception e) {
+        errorOutputs.add(new ErrorOutput(event, e.getMessage()));
+        continue;
+      }
+      if (eventValue == null) {
+        errorOutputs.add(new ErrorOutput(event, NO_RECORD_ERROR));
+        continue;
+      }
+      try {
         Future<RecordMetadata> future =
-            producer.send(new ProducerRecord<>(topic, keyBytes(event), eventValue));
+            producer.send(new ProducerRecord<>(topic, eventKey, eventValue));
         inflight.add(new Inflight(event, eventValue.length, future));
       } catch (Exception e) {
-        if (bufferBatchOnConnectivityFailure) {
-          rethrowIfConnectivity(e);
-        }
+        onSendFailure.accept(e);
         errorOutputs.add(new ErrorOutput(event, e.getMessage()));
       }
     }
@@ -321,9 +381,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         asyncDeliveredCountCounter.increase(metricTags);
         asyncDeliveredSizeCounter.increase(item.size, metricTags);
       } catch (ExecutionException e) {
-        if (bufferBatchOnConnectivityFailure) {
-          rethrowIfConnectivity(e.getCause());
-        }
+        onSendFailure.accept(e.getCause());
         errorOutputs.add(new ErrorOutput(item.event, e.getCause().getMessage()));
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();

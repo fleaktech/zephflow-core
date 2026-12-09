@@ -16,26 +16,31 @@ package io.fleak.zephflow.lib.commands.kinesis;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.execution.EffectOutcome;
 import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.execution.ExecutionStoppedException;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.api.structure.StringPrimitiveFleakData;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkEncoding;
 import io.fleak.zephflow.lib.pathselect.PathExpression;
 import io.fleak.zephflow.lib.serdes.encode.RecordEncoder;
+import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.services.kinesis.KinesisClient;
 import software.amazon.awssdk.services.kinesis.model.PutRecordsRequest;
 import software.amazon.awssdk.services.kinesis.model.PutRecordsResponse;
 import software.amazon.awssdk.services.kinesis.model.PutRecordsResultEntry;
+import software.amazon.awssdk.services.kinesis.model.ValidationException;
 
 class KinesisFlusherTest {
 
@@ -201,6 +206,64 @@ class KinesisFlusherTest {
     assertEquals(0, result.successCount());
     assertTrue(result.errorOutputList().isEmpty());
     verify(kinesisClient, never()).putRecords(any(PutRecordsRequest.class));
+  }
+
+  @Test
+  void flushNowThrowsWhenKinesisThrottlesAnEntry() {
+    when(kinesisClient.putRecords(any(PutRecordsRequest.class)))
+        .thenReturn(
+            PutRecordsResponse.builder()
+                .failedRecordCount(1)
+                .records(
+                    PutRecordsResultEntry.builder().shardId("s").sequenceNumber("1").build(),
+                    PutRecordsResultEntry.builder()
+                        .errorCode("ProvisionedThroughputExceededException")
+                        .errorMessage("Rate exceeded for shard")
+                        .build())
+                .build());
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class,
+            () -> flusher.flushNow(events(event("a"), event("b")), Map.of()));
+
+    assertEquals("Rate exceeded for shard", failure.getMessage());
+  }
+
+  @Test
+  void flushNowThrowsWhenTheKinesisCallFails() {
+    when(kinesisClient.putRecords(any(PutRecordsRequest.class)))
+        .thenThrow(SdkClientException.create("Unable to execute HTTP request"));
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class,
+            () -> flusher.flushNow(events(event("a")), Map.of()));
+
+    assertEquals("Unable to execute HTTP request", failure.getMessage());
+  }
+
+  @Test
+  void flushNowReturnsABatchKinesisRejectsAsInvalid() throws Exception {
+    when(kinesisClient.putRecords(any(PutRecordsRequest.class)))
+        .thenThrow(ValidationException.builder().message("record too large").build());
+
+    SimpleSinkCommand.FlushResult result = flusher.flushNow(events(event("a")), Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0, 0, List.of(new ErrorOutput(event("a"), "Kinesis client error: record too large"))),
+        result);
+  }
+
+  private static SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events(
+      RecordFleakData... records) {
+    SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events =
+        new SimpleSinkCommand.PreparedInputEvents<>();
+    for (RecordFleakData record : records) {
+      events.add(record, record);
+    }
+    return events;
   }
 
   private static RecordFleakData event(String value) {

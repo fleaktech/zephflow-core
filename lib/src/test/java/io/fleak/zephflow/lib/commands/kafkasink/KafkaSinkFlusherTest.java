@@ -21,16 +21,20 @@ import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.pathselect.PathExpression;
 import io.fleak.zephflow.lib.serdes.encode.RecordEncoder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import org.apache.kafka.clients.producer.Callback;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
+import org.apache.kafka.common.errors.RecordTooLargeException;
+import org.apache.kafka.common.errors.TimeoutException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mock;
@@ -496,6 +500,35 @@ class KafkaSinkFlusherTest {
     verify(mockAsyncErrorCounter, never()).increase(any());
 
     errorKeyFlusher.close();
+  }
+
+  @Test
+  void flushNowThrowsWhenABrokerDoesNotAcknowledgeARecord() {
+    when(mockProducer.send(any(ProducerRecord.class)))
+        .thenReturn(CompletableFuture.completedFuture(mock(RecordMetadata.class)))
+        .thenReturn(CompletableFuture.failedFuture(new TimeoutException("Expiring 1 record(s)")));
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class,
+            () -> flusher.flushNow(createPreparedEvents(testEvents.subList(0, 2)), Map.of()));
+
+    assertEquals("Expiring 1 record(s)", failure.getMessage());
+  }
+
+  @Test
+  void flushNowReturnsARecordTheBrokerRejectsAsTooLarge() throws Exception {
+    when(mockProducer.send(any(ProducerRecord.class)))
+        .thenReturn(CompletableFuture.completedFuture(mock(RecordMetadata.class)))
+        .thenReturn(CompletableFuture.failedFuture(new RecordTooLargeException("too large")));
+
+    SimpleSinkCommand.FlushResult result =
+        flusher.flushNow(createPreparedEvents(testEvents.subList(0, 2)), Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            1, TEST_DATA.length, List.of(new ErrorOutput(testEvents.get(1), "too large"))),
+        result);
   }
 
   private SimpleSinkCommand.PreparedInputEvents<RecordFleakData> createPreparedEvents(

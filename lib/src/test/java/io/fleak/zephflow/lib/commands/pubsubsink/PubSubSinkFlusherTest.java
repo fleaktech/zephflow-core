@@ -17,13 +17,21 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
+import com.google.api.gax.grpc.GrpcStatusCode;
+import com.google.api.gax.rpc.ApiException;
+import com.google.api.gax.rpc.ApiExceptionFactory;
+import com.google.api.gax.rpc.StatusCode;
 import com.google.api.gax.rpc.UnaryCallable;
 import com.google.cloud.pubsub.v1.stub.PublisherStub;
 import com.google.pubsub.v1.PublishRequest;
 import com.google.pubsub.v1.PublishResponse;
+import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.api.structure.StringPrimitiveFleakData;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import io.grpc.Status;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -202,5 +210,52 @@ class PubSubSinkFlusherTest {
     assertEquals(0, result.successCount());
     assertEquals(2, result.errorOutputList().size());
     assertTrue(result.errorOutputList().get(0).errorMessage().contains("Pub/Sub publish failed"));
+  }
+
+  @Test
+  void flushNowThrowsWhenPubSubIsUnavailable() {
+    ApiException unavailable = apiException(StatusCode.Code.UNAVAILABLE);
+    when(publishCallable.call(any(PublishRequest.class))).thenThrow(unavailable);
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class, () -> flusher.flushNow(oneMessage(), Map.of()));
+
+    assertSame(unavailable, failure.getCause());
+  }
+
+  @Test
+  void flushNowReturnsMessagesPubSubRejectsAsInvalid() throws Exception {
+    ApiException invalid = apiException(StatusCode.Code.INVALID_ARGUMENT);
+    when(publishCallable.call(any(PublishRequest.class))).thenThrow(invalid);
+    SimpleSinkCommand.PreparedInputEvents<PubSubOutboundMessage> prepared = oneMessage();
+
+    SimpleSinkCommand.FlushResult result = flusher.flushNow(prepared, Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0,
+            0,
+            List.of(
+                new ErrorOutput(
+                    prepared.rawAndPreparedList().getFirst().getLeft(),
+                    "Pub/Sub publish failed: " + invalid.getMessage()))),
+        result);
+  }
+
+  private static ApiException apiException(StatusCode.Code code) {
+    return ApiExceptionFactory.createException(
+        new RuntimeException(code.name()),
+        GrpcStatusCode.of(Status.Code.valueOf(code.name())),
+        false);
+  }
+
+  private static SimpleSinkCommand.PreparedInputEvents<PubSubOutboundMessage> oneMessage() {
+    SimpleSinkCommand.PreparedInputEvents<PubSubOutboundMessage> prepared =
+        new SimpleSinkCommand.PreparedInputEvents<>();
+    prepared.add(
+        new RecordFleakData(Map.of("d", new StringPrimitiveFleakData("v1"))),
+        new PubSubOutboundMessage("{\"d\":\"v1\"}", null));
+    return prepared;
   }
 }

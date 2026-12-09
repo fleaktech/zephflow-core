@@ -14,19 +14,32 @@
 package io.fleak.zephflow.lib.commands.smtpsink;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mockStatic;
 
+import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import jakarta.mail.AuthenticationFailedException;
 import jakarta.mail.Message;
+import jakarta.mail.MessagingException;
+import jakarta.mail.SendFailedException;
 import jakarta.mail.Session;
+import jakarta.mail.Transport;
 import jakarta.mail.internet.InternetAddress;
 import jakarta.mail.internet.MimeMessage;
+import java.net.ConnectException;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import org.eclipse.angus.mail.smtp.SMTPAddressFailedException;
+import org.eclipse.angus.mail.smtp.SMTPSendFailedException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 
 class SmtpSinkFlusherTest {
 
@@ -176,5 +189,99 @@ class SmtpSinkFlusherTest {
 
     assertEquals(1, result.errorOutputList().size());
     assertEquals(0, result.successCount());
+  }
+
+  @Test
+  void flushNowThrowsWhenTheServerCannotBeReachedMidBatch() {
+    MessagingException refused =
+        new MessagingException("Could not connect to SMTP host", new ConnectException("refused"));
+    try (MockedStatic<Transport> transport = mockStatic(Transport.class)) {
+      transport
+          .when(() -> Transport.send(any(Message.class), anyString(), anyString()))
+          .thenAnswer(invocation -> null)
+          .thenThrow(refused);
+
+      DestinationFailureException failure =
+          assertThrows(
+              DestinationFailureException.class,
+              () -> flusher.flushNow(emails("a@test.com", "b@test.com"), Map.of()));
+
+      assertSame(refused, failure.getCause());
+    }
+  }
+
+  @Test
+  void flushNowThrowsOnATemporaryRejection() {
+    SMTPSendFailedException later =
+        new SMTPSendFailedException("DATA", 451, "451 try again later", null, null, null, null);
+    try (MockedStatic<Transport> transport = mockStatic(Transport.class)) {
+      transport
+          .when(() -> Transport.send(any(Message.class), anyString(), anyString()))
+          .thenThrow(later);
+
+      DestinationFailureException failure =
+          assertThrows(
+              DestinationFailureException.class,
+              () -> flusher.flushNow(emails("a@test.com"), Map.of()));
+
+      assertSame(later, failure.getCause());
+    }
+  }
+
+  @Test
+  void flushNowThrowsWhenTheServerRefusesTheLogin() {
+    AuthenticationFailedException denied = new AuthenticationFailedException("535 bad credentials");
+    try (MockedStatic<Transport> transport = mockStatic(Transport.class)) {
+      transport
+          .when(() -> Transport.send(any(Message.class), anyString(), anyString()))
+          .thenThrow(denied);
+
+      DestinationFailureException failure =
+          assertThrows(
+              DestinationFailureException.class,
+              () -> flusher.flushNow(emails("a@test.com"), Map.of()));
+
+      assertSame(denied, failure.getCause());
+    }
+  }
+
+  @Test
+  void flushNowReturnsAnEmailTheServerRejectsPermanently() throws Exception {
+    SendFailedException noSuchUser =
+        new SendFailedException(
+            "Invalid Addresses",
+            new SMTPAddressFailedException(
+                new InternetAddress("b@test.com"), "RCPT TO", 550, "550 no such user"));
+    SimpleSinkCommand.PreparedInputEvents<PreparedEmail> events =
+        emails("a@test.com", "b@test.com");
+    try (MockedStatic<Transport> transport = mockStatic(Transport.class)) {
+      transport
+          .when(() -> Transport.send(any(Message.class), anyString(), anyString()))
+          .thenAnswer(invocation -> null)
+          .thenThrow(noSuchUser);
+
+      SimpleSinkCommand.FlushResult result = flusher.flushNow(events, Map.of());
+
+      assertEquals(
+          new SimpleSinkCommand.FlushResult(
+              1,
+              SmtpSinkFlusher.messageSizeBytes(events.preparedList().getFirst()),
+              List.of(
+                  new ErrorOutput(
+                      events.rawAndPreparedList().get(1).getLeft(), noSuchUser.getMessage()))),
+          result);
+    }
+  }
+
+  private static SimpleSinkCommand.PreparedInputEvents<PreparedEmail> emails(String... recipients) {
+    SimpleSinkCommand.PreparedInputEvents<PreparedEmail> events =
+        new SimpleSinkCommand.PreparedInputEvents<>();
+    for (String recipient : recipients) {
+      events.add(
+          (RecordFleakData) FleakData.wrap(Map.of("to", recipient)),
+          new PreparedEmail(
+              "from@test.com", List.of(recipient), List.of(), "Subject", "Body", "text/plain"));
+    }
+    return events;
   }
 }
