@@ -43,8 +43,13 @@ import org.jetbrains.annotations.NotNull;
  *
  * <p>Created by bolei on 2/1/25
  */
-public record WindowsMultilineExtractionRule(TimestampExtractor timestampExtractor, ZoneId zoneId)
+public record WindowsMultilineExtractionRule(
+    TimestampExtractor timestampExtractor, ZoneId zoneId, boolean preserveExistingRaw)
     implements ExtractionRule {
+
+  public WindowsMultilineExtractionRule(TimestampExtractor timestampExtractor, ZoneId zoneId) {
+    this(timestampExtractor, zoneId, false);
+  }
 
   // Event Viewer text carries the collecting host's local time with one- or two-digit M, d and h
   private static final DateTimeFormatter TIMESTAMP_FORMAT =

@@ -31,6 +31,17 @@ import org.junit.jupiter.api.Test;
 /** Created by bolei on 2/1/25 */
 class WindowsMultilineExtractionRuleTest {
   @Test
+  void legacyConstructorsRetainDefaultRawBehavior() throws Exception {
+    var config =
+        new WindowsMultilineExtractionConfig(
+            WindowsMultilineExtractionConfig.TimestampLocationType.NO_TIMESTAMP, null, null);
+    assertNull(config.getPreserveExistingRaw());
+    var rule = new WindowsMultilineExtractionRule(null, ZoneOffset.UTC);
+    assertFalse(rule.preserveExistingRaw());
+    assertEquals("Computer: host", rule.extract("Computer: host").unwrap().get("__raw__"));
+  }
+
+  @Test
   public void testExtract_tsFirstLine() throws Exception {
     String rawLog = loadStringFromResource("/parser/windows_multiline_4624.txt");
 

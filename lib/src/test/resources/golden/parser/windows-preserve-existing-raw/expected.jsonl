@@ -1,0 +1,5 @@
+{"Computer":"host","__raw__":null,"kept":{"key":"value"},"message":"Computer: host"}
+{"Computer":"host","__raw__":"","kept":{"key":"value"},"message":"Computer: host"}
+{"Computer":"host","__raw__":42,"kept":{"key":"value"},"message":"Computer: host"}
+{"Computer":"host","__raw__":{"source":"original"},"kept":{"key":"value"},"message":"Computer: host"}
+{"Computer":"host","__raw__":"Computer: host","message":"Computer: host"}

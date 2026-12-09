@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.parser.extractions;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.util.Map;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -37,4 +38,12 @@ public class WindowsMultilineExtractionConfig implements ExtractionConfig {
   Map<String, Object> config;
 
   String timezone;
+
+  @JsonInclude(JsonInclude.Include.NON_NULL)
+  Boolean preserveExistingRaw;
+
+  public WindowsMultilineExtractionConfig(
+      TimestampLocationType timestampLocationType, Map<String, Object> config, String timezone) {
+    this(timestampLocationType, config, timezone, null);
+  }
 }
