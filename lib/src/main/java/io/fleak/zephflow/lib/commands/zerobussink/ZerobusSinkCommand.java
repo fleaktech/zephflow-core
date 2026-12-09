@@ -107,7 +107,7 @@ public class ZerobusSinkCommand extends SimpleSinkCommand<Map<String, Object>> {
           for (RecordFleakData record : records) {
             prepared.add(record, preprocessor.preprocess(record, ts));
           }
-          flusher.flush(prepared, Map.of());
+          boundedByTermination(flusher, () -> flusher.flush(prepared, Map.of()));
         });
     return storeForward;
   }

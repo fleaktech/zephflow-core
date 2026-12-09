@@ -52,7 +52,7 @@ public abstract class ScalarSinkCommand extends OperatorCommand {
    * Called when the pipeline starts terminating, before it waits for the running batch and before
    * its final flush, possibly from a thread other than the writing one. From then on a write fails
    * instead of retrying or waiting for a destination that is down or stops answering, as a write at
-   * close does, and does not outlast {@code deadline}.
+   * close does, and does not outlast {@code deadline}. A later call may bring the deadline earlier.
    */
   public void prepareForTermination(Instant deadline) {
     // A sink whose writes already end on their own needs nothing here.

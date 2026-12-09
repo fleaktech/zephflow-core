@@ -240,6 +240,30 @@ class ChronicleStoreForwardTest {
     sf.close();
   }
 
+  record Replayed(List<String> delivered, long dropped) {}
+
+  @Test
+  void aReplayCutShortAtTheTerminationDeadlineKeepsItsRecords(@TempDir Path dir) throws Exception {
+    CountingCounter dropped = new CountingCounter();
+    List<String> delivered = new CopyOnWriteArrayList<>();
+    AtomicBoolean cutShort = new AtomicBoolean();
+    ChronicleStoreForward sf =
+        new ChronicleStoreForward(
+            config(dir, 1_000_000, 10), IO_IS_CONNECTION, null, null, dropped);
+    sf.start(
+        records -> {
+          if (cutShort.compareAndSet(false, true)) {
+            throw new TerminationBound.TerminationDeadlineException("cut short");
+          }
+          delivered.addAll(values(records));
+        });
+    sf.offer(List.of(record("x"), record("y")));
+
+    await(() -> !sf.isBuffering());
+    assertEquals(new Replayed(List.of("x", "y"), 0), new Replayed(delivered, dropped.total()));
+    sf.close();
+  }
+
   @Test
   void droppedRecordsAreNoLongerPending(@TempDir Path dir) throws Exception {
     ChronicleStoreForward sf =
