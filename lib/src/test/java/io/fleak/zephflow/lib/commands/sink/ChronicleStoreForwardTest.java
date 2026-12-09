@@ -39,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 import net.openhft.chronicle.core.io.SingleThreadedChecked;
@@ -730,6 +731,79 @@ class ChronicleStoreForwardTest {
     await(() -> !b.isBuffering());
     assertEquals(List.of("x", "y"), values(delivered));
     b.close();
+  }
+
+  @Test
+  void aSpillRightAfterTheReplayCatchesUpIsReplayedAfterARestart(@TempDir Path dir)
+      throws Exception {
+    AtomicReference<ChronicleStoreForward> store = new AtomicReference<>();
+    AtomicBoolean spilledLate = new AtomicBoolean(false);
+    FleakCounter spillOnFirstReplay =
+        new FleakCounter() {
+          @Override
+          public void increase(Map<String, String> additionalTags) {
+            increase(1, additionalTags);
+          }
+
+          @Override
+          public void increase(long n, Map<String, String> additionalTags) {
+            if (spilledLate.compareAndSet(false, true)) {
+              store.get().spill(List.of(record("late")));
+            }
+          }
+        };
+    CountDownLatch deliveringLate = new CountDownLatch(1);
+    AtomicBoolean deliveredFirst = new AtomicBoolean(false);
+    try (ChronicleStoreForward first =
+        new ChronicleStoreForward(
+            config(dir, 1_000_000, 10), IO_IS_CONNECTION, null, spillOnFirstReplay, null)) {
+      store.set(first);
+      first.start(
+          records -> {
+            if (deliveredFirst.compareAndSet(false, true)) {
+              return;
+            }
+            deliveringLate.countDown();
+            new CountDownLatch(1).await();
+          });
+      first.offer(List.of(record("a")));
+      assertTrue(deliveringLate.await(10, TimeUnit.SECONDS));
+    }
+
+    List<RecordFleakData> delivered = new CopyOnWriteArrayList<>();
+    try (ChronicleStoreForward second =
+        new ChronicleStoreForward(config(dir, 1_000_000, 10), IO_IS_CONNECTION, null, null, null)) {
+      second.start(delivered::addAll);
+      await(() -> !second.isBuffering());
+      assertEquals(List.of("late"), values(delivered));
+    }
+  }
+
+  @Test
+  void anAckThatCannotBeFoundReplaysTheQueueFromItsStart(@TempDir Path dir) throws Exception {
+    try (ChronicleStoreForward first =
+        new ChronicleStoreForward(config(dir, 1_000_000, 1), IO_IS_CONNECTION, null, null, null)) {
+      AtomicBoolean deliveredFirst = new AtomicBoolean(false);
+      first.start(
+          records -> {
+            if (!deliveredFirst.compareAndSet(false, true)) {
+              throw new IOException("down for the rest of the first run");
+            }
+          });
+      first.offer(List.of(record("a"), record("b")));
+      await(() -> first.pendingRecords() == 1);
+    }
+    Path ackFile = dir.resolve(ChronicleStoreForward.ACK_FILE_NAME);
+    long undeliveredIndex = Long.parseLong(Files.readString(ackFile).trim());
+    Files.writeString(ackFile, "after:" + (undeliveredIndex + 100));
+
+    List<RecordFleakData> delivered = new CopyOnWriteArrayList<>();
+    try (ChronicleStoreForward second =
+        new ChronicleStoreForward(config(dir, 1_000_000, 10), IO_IS_CONNECTION, null, null, null)) {
+      second.start(delivered::addAll);
+      await(() -> !second.isBuffering());
+      assertEquals(List.of("a", "b"), values(delivered));
+    }
   }
 
   @Test
