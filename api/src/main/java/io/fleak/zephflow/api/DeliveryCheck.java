@@ -18,7 +18,8 @@ import java.util.List;
 /**
  * Covers the writes a sink had taken when a commit barrier marked them, and reports when all of
  * them have been delivered: sent to the destination, kept in a local store, or rejected as errors.
- * A write that fails once termination starts is never delivered, so the source reads it again.
+ * A write that fails once termination starts or the sink closes is given up on and never delivered,
+ * so the source reads it again.
  */
 public interface DeliveryCheck {
 

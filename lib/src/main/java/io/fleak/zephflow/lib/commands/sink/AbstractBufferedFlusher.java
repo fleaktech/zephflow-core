@@ -435,7 +435,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
         }
         if (!deliveryTracker.awaitDeliveredThrough(mark)) {
           throw new DeliveryNotConfirmedException(
-              nodeId, new IllegalStateException("A write failed after termination started"));
+              nodeId, new IllegalStateException("A write was given up on at termination or close"));
         }
       }
     };
@@ -600,8 +600,9 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
       result = writeOrStore(batch);
       return result;
     } finally {
-      // Records that fail once termination starts were not processed: the source reads them again
-      if (terminationBound.terminationStarted()
+      // Records that fail once the flusher stops retrying, at termination or close, were given up
+      // on, not processed: the source reads them again
+      if ((closing || terminationBound.terminationStarted())
           && (result == null || !result.errorOutputList().isEmpty())) {
         deliveryTracker.undeliverable(batch);
       } else {

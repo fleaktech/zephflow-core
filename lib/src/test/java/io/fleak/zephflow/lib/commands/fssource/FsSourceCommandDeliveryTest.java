@@ -24,6 +24,7 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.commands.fssource.api.FsBackendRegistry;
 import io.fleak.zephflow.lib.commands.fssource.backend.local.LocalFsBackend;
+import io.fleak.zephflow.lib.commands.sink.HeldRecordsSink;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
@@ -120,6 +121,36 @@ class FsSourceCommandDeliveryTest {
     assertTrue(isCheckpointed(3));
   }
 
+  record AbandonedWriteOutcome(List<Boolean> checkpointed, String runFailure) {}
+
+  @Test
+  void aFileWhoseWriteTheSinkGaveUpAtShutdownIsNeverCheckpointed(@TempDir Path dir)
+      throws Exception {
+    writeFiles(dir, "a", "b", "c");
+    HeldRecordsSink sink =
+        new HeldRecordsSink() {
+          @Override
+          public void accept(List<RecordFleakData> records) {
+            if (records.getFirst().unwrap().get("v").equals("b")) {
+              giveUpHeldWriteAtShutdown();
+            }
+            super.accept(records);
+          }
+        };
+
+    String runFailure = "none";
+    try {
+      run(dir, sink);
+    } catch (Exception e) {
+      runFailure = e.getClass().getSimpleName();
+    }
+
+    assertEquals(
+        new AbandonedWriteOutcome(List.of(false, false, false), "DeliveryNotConfirmedException"),
+        new AbandonedWriteOutcome(
+            List.of(isCheckpointed(1), isCheckpointed(2), isCheckpointed(3)), runFailure));
+  }
+
   @Test
   void theSinkKeepsBatchingAcrossFiles(@TempDir Path dir) throws Exception {
     writeFiles(dir, "a", "b", "c");
@@ -203,7 +234,7 @@ class FsSourceCommandDeliveryTest {
     return command;
   }
 
-  private void run(Path dir, BufferingSink sink) throws Exception {
+  private void run(Path dir, SourceEventAcceptor sink) throws Exception {
     newCommand(dir).execute("u", sink);
   }
 

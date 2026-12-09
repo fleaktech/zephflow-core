@@ -145,6 +145,25 @@ class AbstractBufferedFlusherDeliveryTest {
         new CutShortDelivery(delivery.isDelivered(), flusher.undeliveredRecords(), awaitFailure));
   }
 
+  @Test
+  void aBatchThatFailsWhileTheFlusherClosesIsNeverDelivered() throws Exception {
+    flusher.flush(events(2), Map.of());
+    DeliveryCheck delivery = flusher.markDelivery();
+    flusher.sendFailure = new IllegalStateException("destination down");
+
+    flusher.close();
+
+    String awaitFailure = "none";
+    try {
+      delivery.awaitDelivered();
+    } catch (Exception e) {
+      awaitFailure = e.getClass().getSimpleName();
+    }
+    assertEquals(
+        new CutShortDelivery(false, 2, "DeliveryNotConfirmedException"),
+        new CutShortDelivery(delivery.isDelivered(), flusher.undeliveredRecords(), awaitFailure));
+  }
+
   private static SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events(int count) {
     SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events =
         new SimpleSinkCommand.PreparedInputEvents<>();
