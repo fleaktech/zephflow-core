@@ -42,6 +42,11 @@ import org.apache.commons.lang3.tuple.Pair;
 public class SimpleHttpClient {
 
   public static final int MAX_RESPONSE_SIZE_BYTES = 10 * 1024 * 1024;
+
+  /** The refusal names no URL: an error message reaches the user, and a URL can name a host. */
+  public static final String DISALLOWED_URL =
+      "The URL is not valid or its host is not an allowed address";
+
   private static final Duration DEFAULT_HTTP_TIMEOUT =
       Duration.of(1, MINUTES); // TODO make it configurable
   private static SimpleHttpClient instance;
@@ -94,7 +99,7 @@ public class SimpleHttpClient {
       String requestBody,
       @NonNull List<String> headerEntries) {
     if (!SecurityUtils.isUrlAllowed(url, trustedAddress)) {
-      throw new SecurityException("Unauthorized URL access: " + url);
+      throw new SecurityException(DISALLOWED_URL);
     }
     return callHttpEndpointNoSecureCheck(url, method, requestBody, headerEntries);
   }
@@ -155,7 +160,7 @@ public class SimpleHttpClient {
       List<String> headerEntries,
       HttpClient.Version version) {
     if (!SecurityUtils.isUrlAllowed(url, trustedAddress)) {
-      throw new SecurityException("Unauthorized URL access: " + url);
+      throw new SecurityException(DISALLOWED_URL);
     }
     HttpRequest.Builder requestBuilder =
         HttpRequest.newBuilder()
@@ -176,7 +181,7 @@ public class SimpleHttpClient {
       ExecutionHooks hooks) {
     if (hooks == null) return callHttpEndpoint(url, method, requestBody, headerEntries);
     if (!SecurityUtils.isUrlAllowed(url, trustedAddress)) {
-      throw new SecurityException("Unauthorized URL access: " + url);
+      throw new SecurityException(DISALLOWED_URL);
     }
     HttpRequest request =
         buildRequest(
