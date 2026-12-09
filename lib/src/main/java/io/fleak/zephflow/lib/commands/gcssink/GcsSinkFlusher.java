@@ -17,6 +17,7 @@ import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.BlobInfo;
 import com.google.cloud.storage.Storage;
 import io.fleak.zephflow.api.ErrorOutput;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
@@ -61,43 +62,71 @@ public class GcsSinkFlusher implements SimpleSinkCommand.Flusher<GcsOutboundMess
     return flushInternal(preparedInputEvents, true);
   }
 
+  /**
+   * Throws for every failed upload: the object holds the records as opaque lines, so a failure is
+   * about the bucket, its permissions or the connection, never about a record.
+   */
+  @Override
+  public SimpleSinkCommand.FlushResult flushNow(
+      SimpleSinkCommand.PreparedInputEvents<GcsOutboundMessage> preparedInputEvents,
+      Map<String, String> metricTags) {
+    List<GcsOutboundMessage> messages = preparedInputEvents.preparedList();
+    if (messages.isEmpty()) {
+      return new SimpleSinkCommand.FlushResult(0, 0, List.of());
+    }
+    byte[] bytes = combine(messages);
+    try {
+      upload(bytes);
+    } catch (Exception e) {
+      throw new DestinationFailureException(e, List.of());
+    }
+    return new SimpleSinkCommand.FlushResult(messages.size(), bytes.length, List.of());
+  }
+
   private SimpleSinkCommand.FlushResult flushInternal(
       SimpleSinkCommand.PreparedInputEvents<GcsOutboundMessage> preparedInputEvents,
-      boolean bounded)
-      throws Exception {
+      boolean bounded) {
     List<GcsOutboundMessage> messages = preparedInputEvents.preparedList();
     if (messages.isEmpty()) {
       return new SimpleSinkCommand.FlushResult(0, 0, List.of());
     }
 
-    String combined =
-        messages.stream().map(GcsOutboundMessage::content).collect(Collectors.joining("\n"));
-    byte[] bytes = combined.getBytes(StandardCharsets.UTF_8);
-
-    String objectName =
-        objectPrefix
-            + LocalDateTime.now().format(OBJECT_NAME_FORMATTER)
-            + "-"
-            + UUID.randomUUID()
-            + ".jsonl";
-
+    byte[] bytes = combine(messages);
     try {
-      BlobInfo blobInfo =
-          BlobInfo.newBuilder(BlobId.of(bucketName, objectName))
-              .setContentType("application/x-ndjson")
-              .build();
-      storage.create(blobInfo, bytes);
-
+      String objectName = upload(bytes);
       log.debug("Uploaded {} events to GCS as: {}", messages.size(), objectName);
       return new SimpleSinkCommand.FlushResult(messages.size(), bytes.length, List.of());
     } catch (Exception e) {
-      if (!bounded) log.error("Failed to upload to GCS: {}", objectName, e);
+      if (!bounded) log.error("Failed to upload to GCS bucket {}", bucketName, e);
       List<ErrorOutput> errors =
           preparedInputEvents.rawAndPreparedList().stream()
               .map(p -> new ErrorOutput(p.getLeft(), "GCS upload failed: " + e.getMessage()))
               .collect(Collectors.toList());
       return new SimpleSinkCommand.FlushResult(0, 0, errors);
     }
+  }
+
+  private static byte[] combine(List<GcsOutboundMessage> messages) {
+    return messages.stream()
+        .map(GcsOutboundMessage::content)
+        .collect(Collectors.joining("\n"))
+        .getBytes(StandardCharsets.UTF_8);
+  }
+
+  /** Uploads {@code bytes} as a new object and returns its name. */
+  private String upload(byte[] bytes) {
+    String objectName =
+        objectPrefix
+            + LocalDateTime.now().format(OBJECT_NAME_FORMATTER)
+            + "-"
+            + UUID.randomUUID()
+            + ".jsonl";
+    BlobInfo blobInfo =
+        BlobInfo.newBuilder(BlobId.of(bucketName, objectName))
+            .setContentType("application/x-ndjson")
+            .build();
+    storage.create(blobInfo, bytes);
+    return objectName;
   }
 
   @Override
