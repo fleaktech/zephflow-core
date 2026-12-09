@@ -22,6 +22,7 @@ import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.metric.MetricClientProvider.NoopMetricClientProvider.NoopFleakCounter;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sink.ChronicleStoreForward;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.PassThroughMessagePreProcessor;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
@@ -114,7 +115,8 @@ public class KafkaSinkCommand extends SimpleSinkCommand<RecordFleakData> {
             nodeId,
             flusher,
             messagePreProcessor,
-            connectionFailureClassifier);
+            connectionFailureClassifier,
+            counters);
 
     return new SinkExecutionContext<>(
         flusher,
@@ -185,7 +187,8 @@ public class KafkaSinkCommand extends SimpleSinkCommand<RecordFleakData> {
       String nodeId,
       SimpleSinkCommand.Flusher<RecordFleakData> flusher,
       SimpleSinkCommand.SinkMessagePreProcessor<RecordFleakData> preprocessor,
-      KafkaConnectionFailureClassifier classifier) {
+      KafkaConnectionFailureClassifier classifier,
+      SinkCounters counters) {
     if (!storeAndForwardEnabled) {
       return SinkStoreForward.noop();
     }
@@ -203,21 +206,25 @@ public class KafkaSinkCommand extends SimpleSinkCommand<RecordFleakData> {
                 config.getForwardRetryIntervalMillis(),
                 STORE_FORWARD_DRAIN_CHUNK,
                 nodeId),
-            classifier,
+            failure ->
+                failure instanceof DestinationFailureException
+                    || classifier.isConnectionFailure(failure),
             metricClientProvider.counter(METRIC_NAME_STORE_FORWARD_BUFFERED, metricTags),
             metricClientProvider.counter(METRIC_NAME_STORE_FORWARD_REPLAYED, metricTags),
             metricClientProvider.counter(METRIC_NAME_STORE_FORWARD_DROPPED, metricTags));
 
+    // The flusher counts delivered records itself, so the replay counts only the failures.
+    FleakCounter countedByTheFlusher = new NoopFleakCounter();
     storeForward.start(
-        records -> {
-          SimpleSinkCommand.PreparedInputEvents<RecordFleakData> prepared =
-              new SimpleSinkCommand.PreparedInputEvents<>();
-          long ts = System.currentTimeMillis();
-          for (RecordFleakData record : records) {
-            prepared.add(record, preprocessor.preprocess(record, ts));
-          }
-          boundedByTermination(flusher, () -> flusher.flush(prepared, Map.of()));
-        });
+        storedRecordReplay(
+            flusher,
+            preprocessor,
+            new SinkCounters(
+                counters.inputMessageCounter(),
+                counters.errorCounter(),
+                countedByTheFlusher,
+                countedByTheFlusher,
+                counters.sinkErrorCounter())));
     return storeForward;
   }
 

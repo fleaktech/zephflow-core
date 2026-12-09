@@ -221,6 +221,17 @@ public class ZerobusSinkFlusher implements Flusher<Map<String, Object>> {
     }
   }
 
+  /**
+   * The same as {@link #flush}: its error results are records that fail encoding, and a failure to
+   * reach the stream is thrown for the store-and-forward classifier to keep the records.
+   */
+  @Override
+  public FlushResult flushNow(
+      PreparedInputEvents<Map<String, Object>> preparedInputEvents, Map<String, String> metricTags)
+      throws Exception {
+    return flush(preparedInputEvents, metricTags);
+  }
+
   @Override
   public FlushResult flushBounded(
       PreparedInputEvents<Map<String, Object>> events,
