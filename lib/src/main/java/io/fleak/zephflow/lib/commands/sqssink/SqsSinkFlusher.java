@@ -24,10 +24,11 @@ import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.BatchEntryIdsNotDistinctException;
@@ -42,6 +43,9 @@ import software.amazon.awssdk.services.sqs.model.TooManyEntriesInBatchRequestExc
 
 @Slf4j
 public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMessage> {
+
+  /** SQS takes at most 1 MiB in one message and in one SendMessageBatch call. */
+  static final int MAX_REQUEST_BYTES = 1_048_576;
 
   private final SqsClient sqsClient;
   private final String queueUrl;
@@ -60,8 +64,8 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
 
   /**
    * Throws when SQS could not take the records: a failed call or a batch entry SQS failed on its
-   * own side. Entries SQS rejected as the sender's fault, and a batch it rejected for its content,
-   * come back as error results.
+   * own side. Entries SQS rejected as the sender's fault, a batch it rejected for its content, and
+   * a message over the size limit come back as error results.
    */
   @Override
   public SimpleSinkCommand.FlushResult flushNow(
@@ -74,94 +78,50 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
     throw new DestinationFailureException(outcome.destinationFailure(), outcome.recordErrors());
   }
 
+  /**
+   * Sends the messages in calls within the SQS limits. Stops at the first failure on the SQS side,
+   * so a retry cannot put a later message of a FIFO group ahead of an earlier one.
+   */
   private SendOutcome send(
       SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> preparedInputEvents) {
-    List<SqsOutboundMessage> messages = preparedInputEvents.preparedList();
-    if (messages.isEmpty()) {
-      return new SendOutcome(new SimpleSinkCommand.FlushResult(0, 0, List.of()), List.of(), null);
-    }
-
-    List<SendMessageBatchRequestEntry> entries = new ArrayList<>(messages.size());
-    List<ErrorOutput> errorOutputs = new ArrayList<>();
-    List<ErrorOutput> recordErrors = new ArrayList<>();
-    List<Integer> messageSizes = new ArrayList<>();
-
-    for (int i = 0; i < messages.size(); i++) {
-      SqsOutboundMessage message = messages.get(i);
-      RecordFleakData rawEvent = preparedInputEvents.rawAndPreparedList().get(i).getLeft();
-
-      try {
-        SendMessageBatchRequestEntry.Builder entryBuilder =
-            SendMessageBatchRequestEntry.builder()
-                .id(String.valueOf(i))
-                .messageBody(message.body());
-
-        if (message.messageGroupId() != null) {
-          entryBuilder.messageGroupId(message.messageGroupId());
-        }
-        if (message.deduplicationId() != null) {
-          entryBuilder.messageDeduplicationId(message.deduplicationId());
-        }
-
-        int size = message.body().getBytes(StandardCharsets.UTF_8).length;
-        entries.add(entryBuilder.build());
-        messageSizes.add(size);
-      } catch (Exception e) {
-        ErrorOutput error =
-            new ErrorOutput(rawEvent, "Failed to prepare SQS message: " + e.getMessage());
-        errorOutputs.add(error);
-        recordErrors.add(error);
-        messageSizes.add(0);
-      }
-    }
-
-    if (entries.isEmpty()) {
-      return new SendOutcome(
-          new SimpleSinkCommand.FlushResult(0, 0, errorOutputs), recordErrors, null);
-    }
-
-    SendMessageBatchRequest batchRequest =
-        SendMessageBatchRequest.builder().queueUrl(queueUrl).entries(entries).build();
-
-    SendMessageBatchResponse response;
-    try {
-      response = sqsClient.sendMessageBatch(batchRequest);
-    } catch (Exception e) {
-      log.error("SQS batch send failed", e);
-      boolean contentRejected = rejectsTheBatchContent(e);
-      for (SendMessageBatchRequestEntry entry : entries) {
-        RecordFleakData rawEvent =
-            preparedInputEvents.rawAndPreparedList().get(Integer.parseInt(entry.id())).getLeft();
-        ErrorOutput error = new ErrorOutput(rawEvent, "SQS client error: " + e.getMessage());
-        errorOutputs.add(error);
-        if (contentRejected) {
-          recordErrors.add(error);
-        }
-      }
-      return new SendOutcome(
-          new SimpleSinkCommand.FlushResult(0, 0, errorOutputs),
-          recordErrors,
-          contentRejected ? null : e);
-    }
-
-    int successCount = response.successful() != null ? response.successful().size() : 0;
+    PreparedEntries prepared = prepare(preparedInputEvents);
+    List<ErrorOutput> errorOutputs = new ArrayList<>(prepared.errors());
+    List<ErrorOutput> recordErrors = new ArrayList<>(prepared.errors());
+    List<List<Entry>> batches = splitIntoBatches(prepared.entries());
+    int successCount = 0;
     long flushedDataSize = 0;
-
-    if (response.successful() != null) {
-      for (var success : response.successful()) {
-        int index = Integer.parseInt(success.id());
-        flushedDataSize += messageSizes.get(index);
-      }
-    }
-
     Exception destinationFailure = null;
-    if (response.failed() != null) {
+
+    for (int position = 0; position < batches.size(); position++) {
+      List<Entry> batch = batches.get(position);
+      Map<String, Entry> entriesById = byId(batch);
+      SendMessageBatchResponse response;
+      try {
+        response = sqsClient.sendMessageBatch(request(batch));
+      } catch (Exception e) {
+        log.error("SQS batch send failed", e);
+        String message = "SQS client error: " + e.getMessage();
+        if (rejectsTheBatchContent(e)) {
+          List<ErrorOutput> rejected = errorsFor(batch, message);
+          errorOutputs.addAll(rejected);
+          recordErrors.addAll(rejected);
+          continue;
+        }
+        errorOutputs.addAll(errorsFor(unsent(batches, position), message));
+        return new SendOutcome(
+            new SimpleSinkCommand.FlushResult(successCount, flushedDataSize, errorOutputs),
+            recordErrors,
+            destinationFailure != null ? destinationFailure : e);
+      }
+
+      for (var success : response.successful()) {
+        successCount++;
+        flushedDataSize += entriesById.get(success.id()).size();
+      }
       for (BatchResultErrorEntry failed : response.failed()) {
-        int index = Integer.parseInt(failed.id());
-        RecordFleakData rawEvent = preparedInputEvents.rawAndPreparedList().get(index).getLeft();
         String message =
             String.format("SQS batch send failed: %s - %s", failed.code(), failed.message());
-        ErrorOutput error = new ErrorOutput(rawEvent, message);
+        ErrorOutput error = new ErrorOutput(entriesById.get(failed.id()).event(), message);
         errorOutputs.add(error);
         if (Boolean.TRUE.equals(failed.senderFault())) {
           recordErrors.add(error);
@@ -169,12 +129,16 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
           destinationFailure = new IllegalStateException(message);
         }
       }
+      log.debug(
+          "SQS batch sent: {} successful, {} failed",
+          response.successful().size(),
+          response.failed().size());
+      if (destinationFailure != null) {
+        errorOutputs.addAll(
+            errorsFor(unsent(batches, position + 1), destinationFailure.getMessage()));
+        break;
+      }
     }
-
-    log.debug(
-        "SQS flush completed: {} successful, {} failed",
-        successCount,
-        response.failed() != null ? response.failed().size() : 0);
 
     return new SendOutcome(
         new SimpleSinkCommand.FlushResult(successCount, flushedDataSize, errorOutputs),
@@ -192,6 +156,92 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
   }
 
   /**
+   * Builds a batch entry per message, identified by its position in the events. A message that
+   * cannot be built or is over the size limit becomes an error instead.
+   */
+  private static PreparedEntries prepare(
+      SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> events) {
+    List<Entry> entries = new ArrayList<>();
+    List<ErrorOutput> errors = new ArrayList<>();
+    for (int index = 0; index < events.rawAndPreparedList().size(); index++) {
+      var pair = events.rawAndPreparedList().get(index);
+      try {
+        SqsOutboundMessage message = pair.getRight();
+        int size = message.body().getBytes(StandardCharsets.UTF_8).length;
+        if (size > MAX_REQUEST_BYTES) {
+          errors.add(
+              new ErrorOutput(
+                  pair.getLeft(),
+                  "SQS message is "
+                      + size
+                      + " bytes, over the SQS limit of "
+                      + MAX_REQUEST_BYTES
+                      + " bytes"));
+          continue;
+        }
+        SendMessageBatchRequestEntry request =
+            SendMessageBatchRequestEntry.builder()
+                .id(String.valueOf(index))
+                .messageBody(message.body())
+                .messageGroupId(message.messageGroupId())
+                .messageDeduplicationId(message.deduplicationId())
+                .build();
+        entries.add(new Entry(pair.getLeft(), request, size));
+      } catch (Exception e) {
+        errors.add(
+            new ErrorOutput(pair.getLeft(), "Failed to prepare SQS message: " + e.getMessage()));
+      }
+    }
+    return new PreparedEntries(entries, errors);
+  }
+
+  /** Groups entries in order into batches of at most ten entries and 1 MiB. */
+  private static List<List<Entry>> splitIntoBatches(List<Entry> entries) {
+    List<List<Entry>> batches = new ArrayList<>();
+    List<Entry> batch = new ArrayList<>();
+    long batchBytes = 0;
+    for (Entry entry : entries) {
+      if (batch.size() == SqsSinkDto.MAX_BATCH_SIZE
+          || batchBytes + entry.size() > MAX_REQUEST_BYTES) {
+        batches.add(batch);
+        batch = new ArrayList<>();
+        batchBytes = 0;
+      }
+      batch.add(entry);
+      batchBytes += entry.size();
+    }
+    if (!batch.isEmpty()) {
+      batches.add(batch);
+    }
+    return batches;
+  }
+
+  private SendMessageBatchRequest request(List<Entry> batch) {
+    return SendMessageBatchRequest.builder()
+        .queueUrl(queueUrl)
+        .entries(batch.stream().map(Entry::request).toList())
+        .build();
+  }
+
+  private static Map<String, Entry> byId(List<Entry> batch) {
+    return batch.stream()
+        .collect(Collectors.toMap(entry -> entry.request().id(), Function.identity()));
+  }
+
+  /** The entries of the batch at {@code position} and of every batch after it. */
+  private static List<Entry> unsent(List<List<Entry>> batches, int position) {
+    return batches.subList(position, batches.size()).stream().flatMap(List::stream).toList();
+  }
+
+  private static List<ErrorOutput> errorsFor(List<Entry> entries, String message) {
+    return entries.stream().map(entry -> new ErrorOutput(entry.event(), message)).toList();
+  }
+
+  private record Entry(RecordFleakData event, SendMessageBatchRequestEntry request, int size) {}
+
+  private record PreparedEntries(List<Entry> entries, List<ErrorOutput> errors) {}
+
+  /**
    * @param recordErrors errors of records SQS rejected on their own content
    * @param destinationFailure why SQS could not take records, or null when it could
    */
@@ -205,78 +255,87 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
       SimpleSinkCommand.PreparedInputEvents<SqsOutboundMessage> events,
       Map<String, String> metricTags,
       ExecutionHooks hooks) {
-    List<SendMessageBatchRequestEntry> entries = new ArrayList<>();
-    Map<String, RecordFleakData> submitted = new LinkedHashMap<>();
-    Map<String, Integer> sizes = new LinkedHashMap<>();
-    List<ErrorOutput> errors = new ArrayList<>();
-    for (int index = 0; index < events.rawAndPreparedList().size(); index++) {
-      var pair = events.rawAndPreparedList().get(index);
-      try {
-        var message = pair.getRight();
-        String id = String.valueOf(index);
-        int size = message.body().getBytes(StandardCharsets.UTF_8).length;
-        var entry =
-            SendMessageBatchRequestEntry.builder()
-                .id(id)
-                .messageBody(message.body())
-                .messageGroupId(message.messageGroupId())
-                .messageDeduplicationId(message.deduplicationId())
-                .build();
-        entries.add(entry);
-        submitted.put(id, pair.getLeft());
-        sizes.put(id, size);
-      } catch (Exception failure) {
-        errors.add(
-            new ErrorOutput(
-                pair.getLeft(), "Failed to prepare SQS message: " + failure.getMessage()));
-      }
+    PreparedEntries prepared = prepare(events);
+    List<ErrorOutput> errors = new ArrayList<>(prepared.errors());
+    long notPrepared = prepared.errors().size();
+    if (prepared.entries().isEmpty()) {
+      return boundedResult(0, 0, notPrepared, 0, notPrepared, 0, errors);
     }
-    long notAttempted = events.rawAndPreparedList().size() - entries.size();
-    if (entries.isEmpty()) return boundedResult(0, 0, notAttempted, 0, notAttempted, 0, errors);
-    try {
-      hooks.control().checkpoint();
-    } catch (ExecutionStoppedException stopped) {
-      throw new BoundedFlushException(
-          boundedResult(0, 0, notAttempted, 0, events.rawAndPreparedList().size(), 0, errors),
-          stopped);
-    }
+    List<List<Entry>> batches = splitIntoBatches(prepared.entries());
     Set<String> acknowledged = new HashSet<>();
     Set<String> rejected = new HashSet<>();
-    try {
-      var response =
-          sqsClient.sendMessageBatch(
-              SendMessageBatchRequest.builder().queueUrl(queueUrl).entries(entries).build());
-      if (response == null)
-        throw new IllegalStateException("Received null response from SQS client");
-      for (var success : response.successful()) {
-        if (submitted.containsKey(success.id())) acknowledged.add(success.id());
+    long attempted = 0;
+    long bytes = 0;
+    for (int position = 0; position < batches.size(); position++) {
+      List<Entry> batch = batches.get(position);
+      try {
+        hooks.control().checkpoint();
+      } catch (ExecutionStoppedException stopped) {
+        throw new BoundedFlushException(
+            boundedResult(
+                attempted,
+                acknowledged.size(),
+                rejected.size() + notPrepared,
+                attempted - acknowledged.size() - rejected.size(),
+                notPrepared + prepared.entries().size() - attempted,
+                bytes,
+                errors),
+            stopped);
       }
-      for (var failure : response.failed()) {
-        if (submitted.containsKey(failure.id())
-            && !acknowledged.contains(failure.id())
-            && rejected.add(failure.id()))
-          errors.add(
-              new ErrorOutput(
-                  submitted.get(failure.id()),
-                  "SQS batch send failed: " + failure.code() + " - " + failure.message()));
-      }
-      for (var item : submitted.entrySet()) {
-        if (!acknowledged.contains(item.getKey()) && !rejected.contains(item.getKey()))
-          errors.add(new ErrorOutput(item.getValue(), "SQS delivery acknowledgement unavailable"));
-      }
-    } catch (Exception failure) {
-      for (var item : submitted.entrySet()) {
-        if (!acknowledged.contains(item.getKey()) && !rejected.contains(item.getKey()))
-          errors.add(new ErrorOutput(item.getValue(), "SQS client error: " + failure.getMessage()));
+      attempted += batch.size();
+      Map<String, Entry> submitted = byId(batch);
+      try {
+        var response = sqsClient.sendMessageBatch(request(batch));
+        if (response == null)
+          throw new IllegalStateException("Received null response from SQS client");
+        for (var success : response.successful()) {
+          if (submitted.containsKey(success.id()) && acknowledged.add(success.id()))
+            bytes += submitted.get(success.id()).size();
+        }
+        for (var failure : response.failed()) {
+          if (submitted.containsKey(failure.id())
+              && !acknowledged.contains(failure.id())
+              && rejected.add(failure.id()))
+            errors.add(
+                new ErrorOutput(
+                    submitted.get(failure.id()).event(),
+                    "SQS batch send failed: " + failure.code() + " - " + failure.message()));
+        }
+        for (var item : submitted.entrySet()) {
+          if (!acknowledged.contains(item.getKey()) && !rejected.contains(item.getKey()))
+            errors.add(
+                new ErrorOutput(
+                    item.getValue().event(), "SQS delivery acknowledgement unavailable"));
+        }
+      } catch (Exception failure) {
+        String message = "SQS client error: " + failure.getMessage();
+        if (rejectsTheBatchContent(failure)) {
+          rejected.addAll(submitted.keySet());
+          errors.addAll(errorsFor(batch, message));
+          continue;
+        }
+        for (var item : submitted.entrySet()) {
+          if (!acknowledged.contains(item.getKey()) && !rejected.contains(item.getKey()))
+            errors.add(new ErrorOutput(item.getValue().event(), message));
+        }
+        List<Entry> notSent = unsent(batches, position + 1);
+        errors.addAll(errorsFor(notSent, message));
+        return boundedResult(
+            attempted,
+            acknowledged.size(),
+            rejected.size() + notPrepared,
+            attempted - acknowledged.size() - rejected.size(),
+            notPrepared + notSent.size(),
+            bytes,
+            errors);
       }
     }
-    long bytes = acknowledged.stream().mapToLong(sizes::get).sum();
     return boundedResult(
-        entries.size(),
+        attempted,
         acknowledged.size(),
-        rejected.size() + notAttempted,
-        entries.size() - acknowledged.size() - rejected.size(),
-        notAttempted,
+        rejected.size() + notPrepared,
+        attempted - acknowledged.size() - rejected.size(),
+        notPrepared,
         bytes,
         errors);
   }
