@@ -25,6 +25,7 @@ import io.fleak.zephflow.lib.commands.s3realtimesource.S3ObjectDecoder.Result;
 import io.fleak.zephflow.lib.commands.source.BatchEmittingConverter;
 import io.fleak.zephflow.lib.commands.source.RawDataEncoder;
 import io.fleak.zephflow.lib.commands.source.SourceExecutionContext;
+import io.fleak.zephflow.lib.dlq.DlqMetadata;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import io.fleak.zephflow.lib.serdes.decode.DecodeOutcome;
@@ -37,9 +38,11 @@ import software.amazon.awssdk.services.s3.S3Client;
 /**
  * Decodes the S3 objects an {@link S3EventMessage} names, one at a time, and emits each object's
  * records in bounded batches while it is decoded ({@link UnitRun}). A bad record that carries at
- * most 128 KiB is dead-lettered with its own bytes; every other failure is summarized once per
- * object and kind, and downstream failures once per object and failing node, with the notification
- * as the value. The message's receipt handle is queued for deletion only when it is acknowledged.
+ * most 128 KiB is dead-lettered with its own bytes, and the records of a batch that fails
+ * downstream (all of them when the runner cannot name the failed ones) with their JSON, or with the
+ * notification when a record's JSON passes 128 KiB; every other decode or read failure is
+ * summarized once per object and kind, with the notification as the value. The message's receipt
+ * handle is queued for deletion only when it is acknowledged.
  */
 @Slf4j
 public class S3RealtimeRawDataConverter implements BatchEmittingConverter<S3EventMessage> {
@@ -193,7 +196,8 @@ public class S3RealtimeRawDataConverter implements BatchEmittingConverter<S3Even
 
     @Override
     public SerializedEvent recordValue(DecodeOutcome.Failed failed) {
-      return new SerializedEvent(encoder.serialize(message).key(), failed.raw(), null);
+      return new SerializedEvent(
+          encoder.serialize(message).key(), failed.raw(), DlqMetadata.SOURCE_DATA_FLAG);
     }
 
     @Override

@@ -18,6 +18,7 @@ import io.fleak.zephflow.lib.commands.source.CommitStrategy;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.PerRecordCommitStrategy;
 import io.fleak.zephflow.lib.commands.sqssource.SqsMessagesAwaitingDelete;
+import io.fleak.zephflow.lib.dlq.DlqMetadata;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import java.nio.charset.StandardCharsets;
@@ -317,7 +318,7 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
                 ? null
                 : message.messageId().getBytes(StandardCharsets.UTF_8),
             message.body().getBytes(StandardCharsets.UTF_8),
-            null);
+            DlqMetadata.SOURCE_DATA_FLAG);
     dlqWriter.writeToDlq(System.currentTimeMillis(), raw, errorMsg, nodeId);
     return true;
   }

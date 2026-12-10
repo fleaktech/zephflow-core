@@ -45,10 +45,10 @@ traces), no zstd or other codecs, no CSV options.
 
 `SimpleSourceCommand` gains an additive path for converters that emit their own batches. It applies
 only to such a converter, so every other source, including those outside this repository, runs
-exactly as before. On this path the fetched messages are sampled to the raw-data sampler as today, then handled
-one at a time: a message's objects are decoded and emitted, and the message is committed before
-the next one starts; the commit first waits until the message's DLQ entries are uploaded, so a crash
-cannot lose a message that is in neither the output nor the DLQ. Committing records the message
+exactly as before. On this path the raw-data sampler samples the records of each emitted batch,
+not the fetched messages (3.3), and the messages are handled one at a time: a message's objects
+are decoded and emitted, and the message is committed before the next one starts; the commit
+first waits until the message's DLQ entries are uploaded, so a crash cannot lose a message that is in neither the output nor the DLQ. Committing records the message
 for deletion; it is deleted from SQS once the sinks have delivered its records (9). A
 notification the fetcher rejects (not an S3 notification, malformed, received more than
 `maxRetries` times) is deleted only after one DLQ upload that covers every rejected message of the
@@ -110,9 +110,11 @@ record, and the downstream can take as long as it needs without holding a connec
 
 ### 3.3 Outcomes and the DLQ
 
-An outcome becomes a record entry only when it is a `Failed` record that carries its bytes and is at
-most 128 KiB; everything else is summarized per object, so a DLQ value is always either a whole
-record or a notification, never a cut-off record.
+A decode outcome becomes a record entry only when it is a `Failed` record that carries its bytes and
+is at most 128 KiB; every other decode outcome is summarized per object. A record that fails
+downstream gets a failed-record entry holding the record's JSON when that JSON is at most 128 KiB,
+and the notification otherwise. So a DLQ value is always a whole record (its bytes or its JSON) or a
+notification, never a cut-off record.
 
 | Outcome | Action |
 |---|---|
@@ -122,7 +124,7 @@ record or a notification, never a cut-off record.
 | `Oversized`, not terminal | Added to the object's summary for its limit; decoding goes on |
 | `Failed` or `Oversized`, terminal | Added to the object's summary for its kind (an `Oversized`'s: its limit); the object ends |
 | A failed download, `SourceReadException`, or any other exception while handling the object (including resolving its region's client) | Added to the object's summary; the object ends |
-| Exception from downstream (`accept`) | Added to the object's downstream summary for the failing node; decoding goes on with the next batch |
+| Exception from downstream (`accept`) | A failed-record entry for each record that failed, or for every record of the batch (below); decoding goes on with the next batch |
 
 So I3 holds for the bad records whose bytes the decoder hands over and that fit in 128 KiB; the
 others are listed in their object's summary by index and position, and recovered from the object.
@@ -132,7 +134,7 @@ record (6).
 A failed write of one of the converter's own entries is logged and the object goes on, and the
 message is acknowledged as usual (D12); that entry is lost. Legacy did this for its decode and read
 entries; downstream entries went through the framework, where a failed write ended the source, so
-for a downstream summary this is a change (4.2).
+for a failed-record entry this is a change (4.2).
 
 An exception that escapes the converter is a bug, outside these rows: `SimpleSourceCommand`
 dead-letters the notification with the stack trace and the failing node's id, in the framework's
@@ -154,12 +156,12 @@ decoder's message, the object, sizes, counts, indexes) comes after it:
 | Notification that does not parse (the fetcher) | `MALFORMED s3 notification` |
 | JSON message that is not an S3 event notification (the fetcher) | `NOT_S3_NOTIFICATION sqs message` |
 | Message received more than `maxRetries` times (the fetcher) | `RETRIES_EXCEEDED s3 notification` |
+| Failed-record entry | The first line of a `NodeExecutionException`'s stack trace, which carries the failing node's error |
 
 The fetcher treats a message as an S3 event notification when it is a JSON object (directly or as an
 SNS `Notification`'s `Message`) with a `Records` array whose every record has an `s3` object. It
 acknowledges `s3:TestEvent`, S3 events other than `ObjectCreated:*`, and SNS
 `SubscriptionConfirmation` / `UnsubscribeConfirmation` messages without an entry.
-| Downstream summary | Today's: the first line of the `NodeExecutionException`'s stack trace, which carries the failing node's error |
 
 `<format>` is the decoding format's type (`json`, `csv`, `text`, ...). The exception class is the
 simple name of the innermost cause that is not a `SourceReadException` (`SourceReadException` when
@@ -169,13 +171,13 @@ different groups. `<limit>` names the decoder's `LimitKind` (generic decoder 3.4
 `maxDocumentBytes`, `xz memory`, `avro xz memory`, `parquet heap share`, `maxLines`, `zstd window`,
 `zstd native memory` or `format maximum`, so an object over two limits gives two summaries.
 
-The second line of every source entry is `Action: ` and what the operator can do; a downstream
-summary keeps its node's error instead. This source sets the record, document and xz limits from the
-task's heap (3.4), so where more memory raises a limit the action says so, with the limit's share of
-the heap when it is known ("1/128 of the task's heap, so give the task a heap of at least 128 times
-the record's size"); where nothing raises it, the action says how to write the file. Every object
-summary's action ends "then re-upload the object or send this notification again". The fetcher's
-three entries carry an action too.
+The second line of every source entry is `Action: ` and what the operator can do; a failed-record
+entry has its node's stack trace instead. This source sets the record, document and xz limits from
+the task's heap (3.4), so where more memory raises a limit the action says so, with the limit's
+share of the heap when it is known ("1/128 of the task's heap, so give the task a heap of at least
+128 times the record's size"); where nothing raises it, the action says how to write the file. Every
+object summary's action ends "then re-upload the object or send this notification again". The
+fetcher's three entries carry an action too.
 
 | Entry | Action |
 |---|---|
@@ -196,10 +198,11 @@ three entries carry an action too.
 | `NOT_S3_NOTIFICATION sqs message` | To read ordinary events from the queue, use the AWS SQS source instead; for S3 events routed through EventBridge, send S3 event notifications to the queue directly or through SNS; otherwise stop whatever sends them |
 | `RETRIES_EXCEEDED s3 notification` | Check the source's earlier DLQ entries and logs, raise `visibilityTimeoutSeconds` so a receive finishes in time (or lower `maxNumberOfMessages`), or raise `maxRetries`; then send the notification again |
 
-- A **record entry**'s value is the record's bytes, whole. Unlike FsSource's entries, it has no
-  metadata, because a replay can merge an entry's metadata into the replayed record's fields. Its error text is the first line, the action, the decoder error's stack trace, and a line
-  naming the object, the `recordIndex` when it is at least 1, and the span when there is one. Its
-  node id is the source's.
+- A **record entry**'s value is the record's bytes, whole. Unlike FsSource's entries, its only
+  metadata is the source-data flag (below), so replay writes it back instead of decoding it. Its
+  error text is the first line, the action, the decoder error's stack trace, and a line naming the
+  object, the `recordIndex` when it is at least 1, and the span when there is one. Its node id is
+  the source's.
 - An **object summary** is one entry per object and outcome kind, written when the object ends. It
   keeps today's shape: the notification as the value, so the object can be replayed by sending the
   notification again, and the source's node id. Its error text is the first line, the action, the
@@ -211,17 +214,33 @@ three entries carry an action too.
   ended on this kind, that it ended (at which `recordIndex`, for a record; after which, for a read
   failure). Indexes and spans refer to that version; a
   notification sent again reads the key's current version.
-- A **downstream summary** is one entry per object and failing node, written when the object ends.
-  It keeps today's shape: the notification as the value, the failing node's id from
-  `NodeExecutionException`, and that exception's stack trace, followed by the object, how many
-  batches failed and their record index ranges (adjacent ranges merged, at most 100 listed). The
-  runner reports only the first failing node and its error, not which records failed, so the records
-  of a failed batch cannot be dead-lettered on their own; recovery is sending the notification
-  again, which emits the object's other records again too. With a DLQ configured, the runner throws
-  only after the whole batch ran (siblings of a failing record still reach the sinks), so going on
-  with the next batch loses nothing else, as today. Storing the failed batch's records as JSON
-  (generic-decoder Appendix A) is deferred: it needs a format marker that DLQ readers, replay and
-  the DLQ schema understand first.
+- A **failed-record entry** is written when a batch fails downstream, unless the source was told to
+  stop. With a DLQ configured, the runner throws only after the whole batch ran, so the batch's good
+  records have already reached the sinks. When every failure of the batch came from a node that
+  reads the source's records directly, the runner names the failed records
+  (`NodeExecutionException.getFailedRecords`), and each gets one entry with its own node id and the
+  stack trace of a `NodeExecutionException` with its own error, built once per node, command and
+  message; a record that fails at several such nodes gets one entry, with its first failure.
+  Otherwise (a failure further down the DAG, a command that throws, a node that fails to initialize,
+  an end-of-input flush failure, or a named record that is not one of the batch's), every record of
+  the batch gets one entry with the batch exception's node id and stack trace, and a replay delivers
+  its good records again (9). The value is the record as JSON (`RecordJsonEncoder`), the key is the
+  message id, and there is no metadata. The error text's last line names the object and the record's
+  `recordIndex`; the object has its version id only when the entry is written after the download
+  finished (the object's last batch). A record whose JSON passes 128 KiB of UTF-8 gets the
+  notification as its value instead, flagged, with `; the record's JSON is over 128 KiB, so the
+  notification stands for it` appended to that line; the JSON is written into a stream that stops at
+  128 KiB, so it is never held whole.
+- The **source-data flag** is the metadata `fleak.sourceData=true` (`DlqMetadata.SOURCE_DATA`), on
+  every entry that replay must not decode: record entries (the bytes the decoder rejected), object
+  summaries, `OBJECT_TOO_LARGE`, the fetcher's three entries, a converter exception's entry and
+  failed-record entries over 128 KiB. A notification and a record are both JSON objects, so a reader
+  cannot tell them apart by the value: replay (`dlqsource`) writes a flagged entry back to the DLQ
+  unchanged and decodes only unflagged ones.
+- **Raw-data samples** are the records of each emitted batch, sampled before the batch enters the
+  DAG, as JSON with no metadata, up to 10 per interval as for other sources. A record whose JSON
+  passes 128 KiB is skipped and still spends the interval's budget. The notification is not
+  sampled.
 
 Without a configured DLQ, failures are logged and dropped, as today, with one exception: a
 `MALFORMED s3 notification` or `NOT_S3_NOTIFICATION sqs message` is logged at WARN and left in the
@@ -274,7 +293,8 @@ draining the queue.
 - DLQ entries wait in the DLQ writer's buffer until its batch is full, its timer fires, or the
   source commits a message that has entries; when full or at a commit, the source's thread uploads
   the batch, and the timer's thread can upload one batch while the next fills (a full batch or a commit
-  waits for it). Each entry holds at most 128 KiB of record value or one notification, plus its error text
+  waits for it). Each entry holds at most 128 KiB of record value (a bad record's bytes or a failed
+  record's JSON) or one notification, plus its error text
   (one stack trace and the bounded lines above). At the default batch of 100 a batch is at most
   about 13 MiB; serializing and uploading it makes up to three more copies, and one batch can
   upload while the next fills, so the writer can hold about 100 MiB, plus a base64 copy of each batch whose upload
@@ -362,19 +382,19 @@ no limits hit, the records of valid input are the same, except:
   messages of a receive in flight longer (9).
 - **Downstream failures are per batch.** Legacy ran all records of a message in one `accept` and
   wrote one framework DLQ entry per failing message. Now the remaining batches still run, and each
-  object writes one summary per failing node (3.3), so a message can give several entries.
-- **DLQ error texts of decode, read and too-large-object failures.** Legacy texts start with
-  `failed to process s3://<bucket>/<key>: <exception class>: <message>`, so self-healing grouped by
-  object and its repair agent saw the message. Now the first line is the template of 3.3: the
-  entries of many objects that fail the same way form one group, and the agent sees the kind and
-  the exception class (and the format for decode failures) but not the message, sizes or limits,
-  which follow on the next lines, after an `Action:` line. Downstream entries keep today's first
-  line. The fetcher's two entries, which legacy wrote as `failed to parse S3 event notification:
-  <message>` and `exceeded maxRetries=<n>`, now start with `MALFORMED s3 notification` and
-  `RETRIES_EXCEEDED s3 notification`, with that text after the action. A JSON message that is not an
-  S3 notification, which legacy acknowledged and deleted with no entry, now becomes
+  failed record gets its own entry holding its JSON (3.3), so a message can give many entries.
+- **DLQ error texts of decode, read and too-large-object failures.** Legacy texts start with `failed
+  to process s3://<bucket>/<key>: <exception class>: <message>`, so self-healing grouped by object
+  and its repair agent saw the message. Now the first line is the template of 3.3: the entries of
+  many objects that fail the same way form one group, and the agent sees the kind and the exception
+  class (and the format for decode failures) but not the message, sizes or limits, which follow on
+  the next lines, after an `Action:` line. Failed-record entries keep the first line of today's
+  downstream entries. The fetcher's two entries, which legacy wrote as `failed to parse S3 event
+  notification: <message>` and `exceeded maxRetries=<n>`, now start with `MALFORMED s3 notification`
+  and `RETRIES_EXCEEDED s3 notification`, with that text after the action. A JSON message that is
+  not an S3 notification, which legacy acknowledged and deleted with no entry, now becomes
   `NOT_S3_NOTIFICATION sqs message`.
-- **A failed DLQ write of a downstream summary is logged and the message acknowledged** (D12), as
+- **A failed DLQ write of a failed-record entry is logged and the message acknowledged** (D12), as
   for the converter's other entries. Legacy wrote downstream entries through the framework, where a
   write that throws ended the source and SQS delivered the message again. `S3DlqWriter` logs failed
   uploads rather than throwing, so this takes a writer that throws on `writeToDlq` itself.
@@ -430,16 +450,18 @@ sampler:
   `S3RealtimeSourceCommand`.
 - DLQ values were never guaranteed to decode: message sources dead-letter a message they cannot
   deserialize with its raw bytes (`BytesRawDataConverter`, `SimpleSourceCommand`), and FsSource
-  dead-letters each bad record's bytes. S3 realtime record entries do the same. A reader that decodes
-  a value with the source's `encodingType` and the legacy deserializers mostly fails again on a value
-  the live decoder rejected, but some replay differently: a JSON_OBJECT_LINE array line is flattened
-  into records (D1), a line with invalid UTF-8 gets U+FFFD, and a CSV row is read as a header line
-  and gives no records. Object and downstream summaries keep today's notification value, recovered
-  by sending the notification again. One object can now give several such entries (one per kind
-  and per failing node) with the same key, the message id, where legacy wrote at most one per
-  object; nothing deduplicates them, so whoever resends notifications has to send each message id
-  once. A replay that decodes a notification value reads it as a record instead of reading the
-  object, once per entry.
+  dead-letters each bad record's bytes. S3 realtime record entries do the same. A reader that
+  decodes a value with the source's `encodingType` and the legacy deserializers mostly fails again
+  on a value the live decoder rejected, but some replay differently: a JSON_OBJECT_LINE array line
+  is flattened into records (D1), a line with invalid UTF-8 gets U+FFFD, and a CSV row is read as a
+  header line and gives no records. Object summaries keep today's notification value, recovered by
+  sending the notification again; failed-record entries hold the record's JSON. One object can now
+  give several notification entries (one per kind, and one per failed record over 128 KiB) with the
+  same key, the message id, where legacy wrote at most one per object; nothing deduplicates them, so
+  whoever resends notifications has to send each message id once. Every entry except a failed-record
+  entry holding the record's JSON carries the source-data flag (3.3), so a replay writes it back
+  instead of decoding it; entries written before the flag existed carry none, and a replay reads
+  their notification as a record.
 
 ## 7. Delivery
 
@@ -470,8 +492,9 @@ Small PRs into the integration branch `feature/s3rt-decoder`; the user merges it
 - `SimpleSourceCommand`: a converter that emits its own batches gets each message committed after
   its last batch and not before; a fetcher that reports exhaustion still gets its last messages
   handled and committed; `terminate()` between batches, and a client failure after it, leave the
-  message uncommitted with no DLQ entry; raw-data sampling still runs; other converters are
-  unaffected.
+  message uncommitted with no DLQ entry; raw-data sampling samples the emitted records, with a
+  record over 128 KiB skipped, and not the messages; other converters keep sampling the fetched
+  messages.
 - The S3 realtime unit tests are rewritten for the new path. The behaviors the current tests pin
   stay required: missing object, oversized object, a message with good and bad objects, an invalid
   or empty region dead-lettered without losing its sibling, client failures closing the created
@@ -482,7 +505,9 @@ Small PRs into the integration branch `feature/s3rt-decoder`; the user merges it
   `Oversized` record summarized, the first line, action and detail of every `LimitKind`, a summary
   per limit, an outcome's `recordCount` in its ranges and in where the object ended, an object over `maxObjectSizeBytes`, counters,
   `inputEventSizeCount` for a gzip object (the end of its last span), records before a failure
-  still emitted, a downstream failure followed by the next batch, half a million bytes-less
+  still emitted, a downstream failure's failed-record entries (named records, the whole batch, a
+  record over 128 KiB) followed by the next batch, the source-data flag on every entry that is not a
+  record, half a million bytes-less
   failures, none adjacent, giving one summary that keeps at most 100 ranges.
 - `S3ObjectDecoder`: a body that breaks once is decoded once (no record twice); the visitor
   stopping early, and a stop, delete the local file; each returned status,
@@ -500,8 +525,8 @@ Small PRs into the integration branch `feature/s3rt-decoder`; the user merges it
 - DLQ error texts: two records that fail with the same exception class but different messages (two
   JSON syntax errors at different characters, two CSV rows with different column counts) give the
   same first line; an access-denied download gives `READ_FAILURE s3 object: S3Exception
-  AccessDenied`; a downstream summary's first line is the `NodeExecutionException`'s; object and
-  downstream summaries over many failures list at most 100 merged ranges; an object summary names
+  AccessDenied`; a failed-record entry's first line is the `NodeExecutionException`'s; object
+  summaries over many failures list at most 100 merged ranges; an object summary names
   the index the object ended at.
 - A low-memory test (tag `lowMemory`, 64 MiB heap, so a 128 KiB batch cap) drives the converter
   through the `SimpleSourceCommand` path with a fake S3 body and a real buffered DLQ writer (batch
@@ -533,11 +558,18 @@ Small PRs into the integration branch `feature/s3rt-decoder`; the user merges it
 - A tree document near `maxDocumentBytes` (json `object`, xml `document`, yaml, text `whole`) can
   take most of the heap, and the first downstream node that copies it needs as much again; such
   objects need a larger `TASK_MAX_MEMORY`.
-- A file with many bad records that carry bytes writes one DLQ entry per record, as FsSource does.
+- A file with many bad records that carry bytes, or many records that fail downstream, writes one
+  DLQ entry per record, as FsSource does for bad records. The source's thread uploads each full DLQ
+  batch (3.4), so an object whose batches all fail takes longer to finish, and with a short
+  `visibilityTimeoutSeconds` SQS can deliver its message again, which dead-letters its failures
+  again.
   When most of a DLQ batch of 100 are records near 128 KiB, its file passes 10 MB, which a reader
   with a file size limit may skip with every entry in it.
-- A downstream failure cannot be recovered record by record: the notification is sent again and
-  the whole object runs again (3.3).
+- A failure further down the DAG than the nodes that read the source's records dead-letters every
+  record of the batch, whose good records already reached the sinks, so a replay delivers them
+  again (3.3). A failed record whose JSON passes 128 KiB is not replayed: it is recovered by sending
+  the notification again, which runs the whole object again. A pipeline that reads each object as
+  one JSON document (json `object`) usually produces such records.
 - The DLQ writer's memory (about 100 MiB at the default batch of 100, 3.4) is a tenth of grid's
   minimum 1 GiB heap and does not shrink with it; a smaller `DLQ_BATCH_SIZE` lowers it.
 - Outside grid nothing calls `terminate()` when the process is stopped, so every stopped run leaves

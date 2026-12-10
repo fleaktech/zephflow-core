@@ -24,6 +24,7 @@ import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.NodeExecutionException;
+import io.fleak.zephflow.lib.commands.NodeExecutionException.FailedRecord;
 import io.fleak.zephflow.lib.commands.filedecode.UnitRun.Counters;
 import io.fleak.zephflow.lib.commands.filedecode.UnitRun.DownstreamFailed;
 import io.fleak.zephflow.lib.commands.filedecode.UnitRun.End;
@@ -31,7 +32,9 @@ import io.fleak.zephflow.lib.commands.filedecode.UnitRun.Finished;
 import io.fleak.zephflow.lib.commands.filedecode.UnitRun.Policy;
 import io.fleak.zephflow.lib.commands.filedecode.UnitRun.ReadFailed;
 import io.fleak.zephflow.lib.commands.filedecode.UnitRun.Settings;
+import io.fleak.zephflow.lib.commands.filedecode.UnitRun.Stopped;
 import io.fleak.zephflow.lib.commands.source.BatchEmittingConverter;
+import io.fleak.zephflow.lib.dlq.DlqMetadata;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import io.fleak.zephflow.lib.serdes.decode.DecodeOutcome;
@@ -52,7 +55,7 @@ import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-/** The end-early policy of {@link UnitRun}; the summarizing one is the S3 realtime source's. */
+/** The end-early policy of {@link UnitRun}, and the summarizing one's downstream failures. */
 class UnitRunTest {
 
   private static final String URN = "s3://b/k.json";
@@ -73,18 +76,73 @@ class UnitRunTest {
   private static final class TestEmitter implements BatchEmittingConverter.Emitter {
     final List<List<RecordFleakData>> batches = new ArrayList<>();
     RuntimeException failure;
+    int failOnly = -1;
+    boolean stopWhenFailing;
+    boolean stopped;
 
     @Override
     public void accept(List<RecordFleakData> batch) {
       batches.add(List.copyOf(batch));
-      if (failure != null) {
+      if (failure != null && (failOnly < 0 || batches.size() - 1 == failOnly)) {
+        if (stopWhenFailing) {
+          stopped = true;
+        }
         throw failure;
       }
     }
 
     @Override
     public boolean stopped() {
-      return false;
+      return stopped;
+    }
+  }
+
+  private static final String KEY = "m1";
+  private static final String NOTIFICATION = "{\"Records\":[]}";
+  private static final String OBJECT_NAME = "object s3://b/k";
+  private static final String TOO_BIG =
+      "; the record's JSON is over 128 KiB, so the notification stands for it";
+  private static final DlqTexts OBJECT_TEXTS =
+      new DlqTexts("json", false, 0, "object", "then send this notification again", null, false);
+
+  private static final UnitRun.Unit OBJECT =
+      new UnitRun.Unit() {
+        @Override
+        public String name() {
+          return OBJECT_NAME;
+        }
+
+        @Override
+        public String location() {
+          return "s3://b/k";
+        }
+
+        @Override
+        public SerializedEvent recordValue(DecodeOutcome.Failed failed) {
+          return new SerializedEvent(
+              KEY.getBytes(StandardCharsets.UTF_8), failed.raw(), DlqMetadata.SOURCE_DATA_FLAG);
+        }
+
+        @Override
+        public SerializedEvent summaryValue() {
+          return new SerializedEvent(
+              KEY.getBytes(StandardCharsets.UTF_8),
+              NOTIFICATION.getBytes(StandardCharsets.UTF_8),
+              DlqMetadata.SOURCE_DATA_FLAG);
+        }
+      };
+
+  record Written(SerializedEvent value, String text, String nodeId) {
+    String valueText() {
+      return new String(value.value(), StandardCharsets.UTF_8);
+    }
+
+    String keyText() {
+      return new String(value.key(), StandardCharsets.UTF_8);
+    }
+
+    List<String> lines() {
+      return text.lines().toList();
     }
   }
 
@@ -116,6 +174,7 @@ class UnitRunTest {
       };
 
   private final List<Entry> dlq = new ArrayList<>();
+  private final List<Written> written = new ArrayList<>();
   private final AtomicLong inputEvents = new AtomicLong();
   private final AtomicLong inputBytes = new AtomicLong();
   private final AtomicLong decodeFailures = new AtomicLong();
@@ -129,6 +188,11 @@ class UnitRunTest {
             invocation -> {
               SerializedEvent value = invocation.getArgument(1);
               List<String> lines = ((String) invocation.getArgument(2)).lines().toList();
+              written.add(
+                  new Written(
+                      invocation.getArgument(1),
+                      invocation.getArgument(2),
+                      invocation.getArgument(3)));
               dlq.add(
                   new Entry(
                       new String(value.value(), StandardCharsets.UTF_8),
@@ -390,6 +454,32 @@ class UnitRunTest {
   }
 
   @Test
+  void withoutADlqAFailedBatchIsLoggedOnce() {
+    try (BoundedLogCapture logs = new BoundedLogCapture(UnitRun.class)) {
+      emitter.failure = new NodeExecutionException("eval_1", "eval", "missing field", null);
+      UnitRun run =
+          new UnitRun(
+              new Settings(OBJECT_TEXTS, Policy.SUMMARIZE, 4L * 1024 * 1024, null, "source"),
+              new Counters(counter(inputEvents), counter(inputBytes), counter(decodeFailures)),
+              OBJECT,
+              emitter);
+      assertTrue(run.visit(decoded(1, 10, 10)));
+      assertTrue(run.visit(decoded(2, 20, 10)));
+      assertEquals(new Finished(), run.complete(100));
+
+      assertEquals(
+          List.of(
+              List.of(
+                  Level.WARN,
+                  "dropping 2 failed records of s3://b/k (no DLQ configured):"
+                      + " io.fleak.zephflow.lib.commands.NodeExecutionException: missing field")),
+          logs.events().stream()
+              .map(e -> List.<Object>of(e.getLevel(), e.getMessage().getFormattedMessage()))
+              .toList());
+    }
+  }
+
+  @Test
   void anEntryWithTheSummaryValueIsWrittenUnderTheSource() {
     run(dlqWriter).writeEntry("FILE_TOO_LARGE parquet file\nAction: raise it\nfile " + URN);
 
@@ -403,6 +493,157 @@ class UnitRunTest {
                 "file " + URN,
                 "source")),
         dlq);
+  }
+
+  private UnitRun summarizing(long batchBytes) {
+    return new UnitRun(
+        new Settings(OBJECT_TEXTS, Policy.SUMMARIZE, batchBytes, dlqWriter, "source"),
+        new Counters(counter(inputEvents), counter(inputBytes), counter(decodeFailures)),
+        OBJECT,
+        emitter);
+  }
+
+  private static void assertRecordEntry(
+      Written entry, String json, String nodeId, String message, long index) {
+    assertEquals(json, entry.valueText());
+    assertEquals(KEY, entry.keyText());
+    assertNull(entry.value().metadata());
+    assertEquals(nodeId, entry.nodeId());
+    assertEquals(
+        "io.fleak.zephflow.lib.commands.NodeExecutionException: " + message,
+        entry.lines().getFirst());
+    assertTrue(entry.lines().stream().anyMatch(l -> l.startsWith("\tat ")), entry.text());
+    assertEquals(OBJECT_NAME + ", recordIndex " + index, entry.lines().getLast());
+  }
+
+  private static void assertNotificationEntry(
+      Written entry, String nodeId, String message, long index) {
+    assertEquals(NOTIFICATION, entry.valueText());
+    assertEquals(KEY, entry.keyText());
+    assertEquals(DlqMetadata.SOURCE_DATA_FLAG, entry.value().metadata());
+    assertEquals(nodeId, entry.nodeId());
+    assertEquals(
+        "io.fleak.zephflow.lib.commands.NodeExecutionException: " + message,
+        entry.lines().getFirst());
+    assertTrue(entry.lines().stream().anyMatch(l -> l.startsWith("\tat ")), entry.text());
+    assertEquals(OBJECT_NAME + ", recordIndex " + index + TOO_BIG, entry.lines().getLast());
+  }
+
+  private static DecodeOutcome decoded(RecordFleakData record, long index) {
+    return new DecodeOutcome.Decoded(record, index, new RawSpan(index * 10, 10));
+  }
+
+  @Test
+  void downstreamFailureDeadLettersEachIdentifiedRecordWithItsOwnError() {
+    RecordFleakData r1 = record(1);
+    RecordFleakData r3 = record(3);
+    RecordFleakData r4 = record(4);
+    RecordFleakData r5 = record(5);
+    emitter.failure =
+        new NodeExecutionException(
+            "eval_1",
+            "eval",
+            "m3",
+            new IllegalArgumentException("m3"),
+            List.of(
+                new FailedRecord(r3, "eval_1", "eval", "m3"),
+                new FailedRecord(r5, "filter_1", "filter", "m5")));
+    emitter.failOnly = 0;
+    UnitRun run = summarizing(100);
+
+    assertTrue(run.visit(decoded(r1, 1)));
+    assertTrue(run.visit(malformed(2, "{bad", 20, false)));
+    assertTrue(run.visit(decoded(r3, 3)));
+    assertTrue(run.visit(decoded(r4, 4)));
+    assertTrue(run.visit(decoded(r5, 5)));
+    assertTrue(run.visit(decoded(6, 60, 10)));
+    assertEquals(new Finished(), run.complete(100));
+
+    assertEquals(List.of(List.of(r1, r3, r4, r5), List.of(record(6))), emitter.batches);
+    assertEquals(3, written.size());
+    assertEquals("MALFORMED json record: IOException", written.getFirst().lines().getFirst());
+    assertRecordEntry(written.get(1), "{\"i\":3}", "eval_1", "m3", 3);
+    assertFalse(written.get(1).text().contains("m5"));
+    assertRecordEntry(written.get(2), "{\"i\":5}", "filter_1", "m5", 5);
+    assertFalse(written.get(2).text().contains("m3"));
+  }
+
+  private List<Written> failTwoRecordBatch(RuntimeException failure) {
+    written.clear();
+    emitter = new TestEmitter();
+    emitter.failure = failure;
+    UnitRun run = summarizing(4L * 1024 * 1024);
+    assertTrue(run.visit(decoded(1, 10, 10)));
+    assertTrue(run.visit(decoded(2, 20, 10)));
+    assertEquals(new Finished(), run.complete(100));
+    return List.copyOf(written);
+  }
+
+  @Test
+  void downstreamFailureWithoutIdentifiedRecordsDeadLettersTheBatch() {
+    List<RuntimeException> failures =
+        List.of(
+            new NodeExecutionException("eval_1", "eval", "missing field", null),
+            new NodeExecutionException("eval_1", "eval", "missing field", null, List.of()),
+            new NodeExecutionException(
+                "eval_1",
+                "eval",
+                "missing field",
+                null,
+                List.of(new FailedRecord(record(1), "eval_1", "eval", "missing field"))));
+    for (RuntimeException failure : failures) {
+      List<Written> entries = failTwoRecordBatch(failure);
+
+      assertEquals(2, entries.size());
+      assertRecordEntry(entries.get(0), "{\"i\":1}", "eval_1", "missing field", 1);
+      assertRecordEntry(entries.get(1), "{\"i\":2}", "eval_1", "missing field", 2);
+    }
+  }
+
+  @Test
+  void failedRecordOver128KiBIsReplacedByTheFlaggedNotification() {
+    String fitting = "x".repeat(UnitRun.MAX_RECORD_ENTRY_BYTES - 8);
+    RecordFleakData atCap = (RecordFleakData) FleakData.wrap(Map.of("s", fitting));
+    RecordFleakData over = (RecordFleakData) FleakData.wrap(Map.of("s", "\u00e9".repeat(70_000)));
+    String atCapJson = "{\"s\":\"" + fitting + "\"}";
+    assertEquals(UnitRun.MAX_RECORD_ENTRY_BYTES, atCapJson.getBytes(StandardCharsets.UTF_8).length);
+    List<RuntimeException> failures =
+        List.of(
+            new NodeExecutionException(
+                "eval_1",
+                "eval",
+                "too long",
+                null,
+                List.of(
+                    new FailedRecord(atCap, "eval_1", "eval", "too long"),
+                    new FailedRecord(over, "eval_1", "eval", "too long"))),
+            new NodeExecutionException("eval_1", "eval", "too long", null));
+    for (RuntimeException failure : failures) {
+      written.clear();
+      emitter = new TestEmitter();
+      emitter.failure = failure;
+      UnitRun run = summarizing(4L * 1024 * 1024);
+      assertTrue(run.visit(decoded(atCap, 1)));
+      assertTrue(run.visit(decoded(over, 2)));
+      assertEquals(new Finished(), run.complete(100));
+
+      assertEquals(2, written.size());
+      assertRecordEntry(written.get(0), atCapJson, "eval_1", "too long", 1);
+      assertNotificationEntry(written.get(1), "eval_1", "too long", 2);
+    }
+  }
+
+  @Test
+  void downstreamFailureAfterAStopWritesNoEntries() {
+    emitter.failure = new NodeExecutionException("eval_1", "eval", "missing field", null);
+    emitter.stopWhenFailing = true;
+    UnitRun run = summarizing(4L * 1024 * 1024);
+
+    assertTrue(run.visit(decoded(1, 10, 10)));
+    assertEquals(new Stopped(), run.complete(100));
+
+    assertEquals(List.of(List.of(record(1))), emitter.batches);
+    assertEquals(List.of(), written);
   }
 
   private List<String> firstLines() {

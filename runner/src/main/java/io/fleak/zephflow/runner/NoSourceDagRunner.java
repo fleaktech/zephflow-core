@@ -460,6 +460,7 @@ public class NoSourceDagRunner {
     log.debug("events {}", events.size());
 
     DagResult dagResult = new DagResult();
+    dagResult.setSourceNodeId(sourceNodeId);
     RunContext runContext =
         RunContext.builder()
             .callingUser(callingUser)
@@ -498,7 +499,8 @@ public class NoSourceDagRunner {
           failure.nodeId(),
           failure.commandName(),
           failure.errorMessage(),
-          new IllegalArgumentException(failure.errorMessage()));
+          new IllegalArgumentException(failure.errorMessage()),
+          dagResult.identifiedFailures());
     }
     return dagResult;
   }
@@ -530,7 +532,7 @@ public class NoSourceDagRunner {
         processEvent(e.getTo(), currentNodeId, events, runContext);
       } catch (NodeExecutionException nee) {
         if (runContext.bounded != null) throw nee;
-        runContext.dagResult.recordFailure(
+        runContext.dagResult.recordUnidentifiedFailure(
             nee.getNodeId(), nee.getCommandName(), nee.getMessage(), events.size());
         Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
         tags.put(METRIC_TAG_NODE_ID, nee.getNodeId());
@@ -953,7 +955,7 @@ public class NoSourceDagRunner {
     } catch (Exception e) {
       log.error("flush failed at node {}", nodeId, e);
       String message = FleakErrorText.of(e).orElse("Flushing the node failed");
-      runContext.dagResult.recordFailure(nodeId, command.commandName(), message, 1);
+      runContext.dagResult.recordUnidentifiedFailure(nodeId, command.commandName(), message, 1);
       Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
       tags.put(METRIC_TAG_NODE_ID, nodeId);
       tags.put(METRIC_TAG_COMMAND_NAME, command.commandName());
