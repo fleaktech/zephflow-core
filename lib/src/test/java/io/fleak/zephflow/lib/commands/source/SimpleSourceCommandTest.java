@@ -25,12 +25,18 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.NodeExecutionException;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
+import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
+import java.io.Serializable;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.mockito.MockedStatic;
 
 class SimpleSourceCommandTest {
 
@@ -77,6 +83,7 @@ class SimpleSourceCommandTest {
   private static final byte[] JSON = "{\"a\":1}".getBytes();
   private static final RecordFleakData RECORD = (RecordFleakData) FleakData.wrap(Map.of("a", 1));
   private static final byte[] NOT_JSON = "test data".getBytes();
+  private static final String SAMPLE_KEY_PREFIX = "dev/pipeline/deployment/run";
 
   private JobContext mockJobContext;
   private ConfigParser mockConfigParser;
@@ -347,5 +354,53 @@ class SimpleSourceCommandTest {
     assertEquals(
         RawDataSampler.SAMPLES_PER_INTERVAL, SimpleSourceCommand.samplesPerInterval(plain));
     assertEquals(1, SimpleSourceCommand.samplesPerInterval(batching));
+  }
+
+  @Test
+  void aJobThatSkipsRawDataSamplingGetsTheNoOpSampler() {
+    givenADlq(Map.of(JobContext.FLAG_SKIP_RAW_DATA_SAMPLING, true));
+    RawDataConverter<SerializedEvent> converter = mock();
+
+    try (MockedStatic<DlqWriterFactory> factory = mockStatic(DlqWriterFactory.class)) {
+      RawDataSampler<SerializedEvent> sampler =
+          command.createRawDataSampler(mockEncoder, converter);
+
+      assertSame(RawDataSampler.noOp(), sampler);
+      factory.verify(() -> DlqWriterFactory.createSampleWriter(any(), any()), never());
+    }
+  }
+
+  static List<Map<String, Serializable>> propertiesOfAJobThatSamples() {
+    return List.of(Map.of(), Map.of(JobContext.FLAG_SKIP_RAW_DATA_SAMPLING, false));
+  }
+
+  @ParameterizedTest
+  @MethodSource("propertiesOfAJobThatSamples")
+  void aJobWithADlqSamplesRawData(Map<String, Serializable> otherProperties) {
+    JobContext.DlqConfig dlqConfig = givenADlq(otherProperties);
+    RawDataConverter<SerializedEvent> converter = mock();
+
+    try (MockedStatic<DlqWriterFactory> factory = mockStatic(DlqWriterFactory.class)) {
+      factory
+          .when(() -> DlqWriterFactory.createSampleWriter(dlqConfig, SAMPLE_KEY_PREFIX))
+          .thenReturn(mockDlqWriter);
+
+      RawDataSampler<SerializedEvent> sampler =
+          command.createRawDataSampler(mockEncoder, converter);
+
+      assertNotSame(RawDataSampler.noOp(), sampler);
+      factory.verify(
+          () -> DlqWriterFactory.createSampleWriter(dlqConfig, SAMPLE_KEY_PREFIX), times(1));
+    }
+  }
+
+  private JobContext.DlqConfig givenADlq(Map<String, Serializable> otherProperties) {
+    JobContext.DlqConfig dlqConfig =
+        JobContext.S3DlqConfig.builder().region("us-east-1").bucket("dlq-bucket").build();
+    Map<String, Serializable> properties = new HashMap<>(otherProperties);
+    properties.put(JobContext.DATA_KEY_PREFIX, SAMPLE_KEY_PREFIX);
+    when(mockJobContext.getDlqConfig()).thenReturn(dlqConfig);
+    when(mockJobContext.getOtherProperties()).thenReturn(properties);
+    return dlqConfig;
   }
 }

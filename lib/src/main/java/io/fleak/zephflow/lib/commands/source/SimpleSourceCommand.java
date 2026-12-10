@@ -414,7 +414,9 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
 
   RawDataSampler<T> createRawDataSampler(RawDataEncoder<T> encoder, RawDataConverter<T> converter) {
     JobContext.DlqConfig dlqConfig = jobContext.getDlqConfig();
-    if (dlqConfig == null) {
+    if (dlqConfig == null
+        || Boolean.TRUE.equals(
+            jobContext.getOtherProperties().get(JobContext.FLAG_SKIP_RAW_DATA_SAMPLING))) {
       return RawDataSampler.noOp();
     }
     long sampleIntervalMs = getSampleIntervalMs(dlqConfig);
