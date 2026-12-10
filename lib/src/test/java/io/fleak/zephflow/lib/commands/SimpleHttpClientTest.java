@@ -25,6 +25,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import io.fleak.zephflow.api.execution.ExecutionHooks;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
@@ -51,6 +52,9 @@ import org.mockito.ArgumentCaptor;
 
 /** Created by bolei on 9/6/24 */
 class SimpleHttpClientTest {
+
+  private static final String DISALLOWED_URL =
+      "The URL is not valid or its host is not an allowed address";
 
   private static final String TEST_URL = "https://203.0.113.1/api/v2/logs";
 
@@ -168,10 +172,43 @@ class SimpleHttpClientTest {
         new SimpleHttpClient(
             3, 1000L, httpClient, new LimitedSizeBodyHandler(MAX_RESPONSE_SIZE_BYTES));
 
-    assertThrows(
-        SecurityException.class,
-        () -> client.sendHttpBytes(url, POST, new byte[0], List.of(), HttpClient.Version.HTTP_2));
+    SecurityException refused =
+        assertThrows(
+            SecurityException.class,
+            () ->
+                client.sendHttpBytes(url, POST, new byte[0], List.of(), HttpClient.Version.HTTP_2));
 
+    assertEquals(DISALLOWED_URL, refused.getMessage());
+    verifyNoInteractions(httpClient);
+  }
+
+  @Test
+  void stringCallsRefuseADisallowedUrlWithoutNamingIt() {
+    HttpClient httpClient = mock(HttpClient.class);
+    SimpleHttpClient client =
+        new SimpleHttpClient(
+            3, 1000L, httpClient, new LimitedSizeBodyHandler(MAX_RESPONSE_SIZE_BYTES));
+    String url = "http://10.1.2.3/logs";
+
+    List<String> messages =
+        List.of(
+            assertThrows(
+                    SecurityException.class,
+                    () -> client.callHttpEndpoint(url, POST, "{}", List.of()))
+                .getMessage(),
+            assertThrows(
+                    SecurityException.class,
+                    () ->
+                        client.callHttpEndpoint(
+                            url,
+                            POST,
+                            "{}",
+                            List.of(),
+                            new ExecutionHooks(
+                                () -> {}, mock(ExecutionHooks.Effects.class), Runnable::run)))
+                .getMessage());
+
+    assertEquals(List.of(DISALLOWED_URL, DISALLOWED_URL), messages);
     verifyNoInteractions(httpClient);
   }
 
