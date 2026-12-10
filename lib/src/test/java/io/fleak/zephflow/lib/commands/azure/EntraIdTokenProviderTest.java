@@ -84,24 +84,50 @@ class EntraIdTokenProviderTest {
   }
 
   @Test
-  void getToken_throwsOnNon200() throws Exception {
+  @SuppressWarnings("unchecked")
+  void aRefusedTokenRequestNamesTheErrorCodeInsteadOfTheResponseBody() throws Exception {
     when(mockResponse.statusCode()).thenReturn(401);
-    when(mockResponse.body()).thenReturn("{\"error\":\"invalid_client\"}");
+    when(mockResponse.body())
+        .thenReturn(
+            "{\"error\":\"invalid_client\",\"error_description\":\"AADSTS7000215: Invalid"
+                + " client secret provided for app client-id in tenant tenant-id. Trace ID:"
+                + " 0f1e2d\"}");
     when(mockHttpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
         .thenReturn(mockResponse);
 
-    RuntimeException ex = assertThrows(RuntimeException.class, () -> provider.getToken());
-    assertTrue(ex.getMessage().contains("401"));
+    IllegalStateException failure =
+        assertThrows(IllegalStateException.class, () -> provider.getToken());
+
+    assertEquals(
+        "Failed to obtain Entra ID token (invalid_client, HTTP 401)", failure.getMessage());
   }
 
   @Test
-  void getToken_throwsWhenAccessTokenMissingFromResponse() throws Exception {
-    when(mockResponse.statusCode()).thenReturn(200);
-    when(mockResponse.body()).thenReturn("{\"token_type\":\"Bearer\"}");
+  @SuppressWarnings("unchecked")
+  void anErrorFieldThatIsNotACodeIsLeftOut() throws Exception {
+    when(mockResponse.statusCode()).thenReturn(400);
+    when(mockResponse.body())
+        .thenReturn("{\"error\":\"Blocked by proxy at https://proxy.corp.example/login\"}");
     when(mockHttpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
         .thenReturn(mockResponse);
 
-    RuntimeException ex = assertThrows(RuntimeException.class, () -> provider.getToken());
-    assertTrue(ex.getMessage().contains("access_token"));
+    IllegalStateException failure =
+        assertThrows(IllegalStateException.class, () -> provider.getToken());
+
+    assertEquals("Failed to obtain Entra ID token (HTTP 400)", failure.getMessage());
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void aTokenResponseWithoutATokenQuotesNoneOfItsBody() throws Exception {
+    when(mockResponse.statusCode()).thenReturn(200);
+    when(mockResponse.body()).thenReturn("{\"token_type\":\"Bearer\",\"tenant\":\"tenant-id\"}");
+    when(mockHttpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+        .thenReturn(mockResponse);
+
+    IllegalStateException failure =
+        assertThrows(IllegalStateException.class, () -> provider.getToken());
+
+    assertEquals("Entra ID token response has no access token", failure.getMessage());
   }
 }

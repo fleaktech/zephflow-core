@@ -826,7 +826,10 @@ class NoSourceDagRunnerTest {
       lenient().doNothing().when(sink).initialize(any());
       lenient()
           .when(sink.writeToSink(anyList(), eq(CALLING_USER), any(ExecutionContext.class)))
-          .thenThrow(toThrow);
+          .thenAnswer(
+              invocation -> {
+                throw toThrow;
+              });
       return sink;
     }
 
@@ -962,6 +965,69 @@ class NoSourceDagRunnerTest {
       // the sibling good sink still ran before the end-of-run DLQ throw
       verify(mockSinkCmd).writeToSink(anyList(), eq(CALLING_USER), any(ExecutionContext.class));
       assertEquals(sinkFailId, exception.getNodeId(), "throw should carry the failing node id");
+    }
+
+    @Test
+    void aNodeFailureNamesNoneOfTheDriversText() throws Exception {
+      String sinkFailId = "sinkFail";
+      ScalarSinkCommand failingSink =
+          throwingSink(
+              "failingSink",
+              IllegalStateException.class
+                  .getConstructor(String.class)
+                  .newInstance("Cannot connect to kafka-1.collector.internal.example:9092"));
+      edgesFromSource = List.of(Edge.builder().from(SOURCE_NODE_ID).to(sinkFailId).build());
+      Dag<OperatorCommand> compiledDag =
+          new Dag<>(
+              List.of(
+                  Node.<OperatorCommand>builder().id(sinkFailId).nodeContent(failingSink).build()),
+              List.of());
+      noSourceDagRunner =
+          new NoSourceDagRunner(
+              edgesFromSource, compiledDag, mockMetricProvider, mockCounters, true);
+
+      NodeExecutionException exception =
+          assertThrows(
+              NodeExecutionException.class,
+              () -> noSourceDagRunner.run(inputEvents, CALLING_USER, runConfigIncludeAll));
+
+      assertEquals(
+          List.of(sinkFailId, "Processing the events failed"),
+          List.of(exception.getNodeId(), exception.getMessage()));
+    }
+
+    @Test
+    void anInitializationFailureNamesNoneOfTheDriversText() throws Exception {
+      String sinkFailId = "sinkFail";
+      ScalarSinkCommand failingSink = throwingSink("failingSink", new IllegalStateException());
+      IllegalStateException clientFailure =
+          IllegalStateException.class
+              .getConstructor(String.class)
+              .newInstance("Failed to construct kafka producer for kafka-1.internal:9092");
+      doAnswer(
+              invocation -> {
+                throw clientFailure;
+              })
+          .when(failingSink)
+          .initialize(any());
+      edgesFromSource = List.of(Edge.builder().from(SOURCE_NODE_ID).to(sinkFailId).build());
+      Dag<OperatorCommand> compiledDag =
+          new Dag<>(
+              List.of(
+                  Node.<OperatorCommand>builder().id(sinkFailId).nodeContent(failingSink).build()),
+              List.of());
+      noSourceDagRunner =
+          new NoSourceDagRunner(
+              edgesFromSource, compiledDag, mockMetricProvider, mockCounters, true);
+
+      NodeExecutionException exception =
+          assertThrows(
+              NodeExecutionException.class,
+              () -> noSourceDagRunner.run(inputEvents, CALLING_USER, runConfigIncludeAll));
+
+      assertEquals(
+          List.of(sinkFailId, "Initialization failed"),
+          List.of(exception.getNodeId(), exception.getMessage()));
     }
 
     @Test

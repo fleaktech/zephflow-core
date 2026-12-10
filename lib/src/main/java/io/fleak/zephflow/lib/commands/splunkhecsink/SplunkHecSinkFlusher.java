@@ -22,7 +22,9 @@ import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.execution.EffectOutcome;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.FleakErrorText;
 import io.fleak.zephflow.lib.commands.sink.AbstractBufferedFlusher;
+import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import java.io.ByteArrayOutputStream;
@@ -49,7 +51,7 @@ import org.apache.commons.lang3.tuple.Pair;
 @Slf4j
 public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutboundEvent> {
 
-  private static final int MAX_BODY_SNIPPET = 500;
+  private static final String REQUEST_FAILED = "Splunk HEC request failed";
 
   private final String hecUrl;
   private final String authHeader;
@@ -111,7 +113,7 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
       } catch (Exception e) {
         Optional<SimpleSinkCommand.FlushResult> stored = storeOnDestinationFailure(slice, e);
         storeRestToKeepOrder = stored.isPresent();
-        results.add(stored.orElseGet(() -> createCompleteFailureResult(slice, failureMessage(e))));
+        results.add(stored.orElseGet(() -> createCompleteFailureResult(slice, describeFailure(e))));
       }
     }
     return merge(results);
@@ -237,8 +239,7 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
       throw interrupted;
     } catch (ExecutionException failed) {
       if (failed.getCause() instanceof InterruptedIOException timeout) {
-        HttpTimeoutException translated =
-            new HttpTimeoutException("Splunk HEC request timed out: " + timeout.getMessage());
+        HttpTimeoutException translated = new HttpTimeoutException("Splunk HEC request timed out");
         translated.addSuppressed(timeout);
         throw translated;
       }
@@ -246,8 +247,10 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
     }
   }
 
-  private static String failureMessage(Exception e) {
-    return e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+  /** Fleak's own sentence for the failure; OkHttp's text names the HEC URL. */
+  @Override
+  public String describeFailure(Throwable failure) {
+    return FleakErrorText.of(failure).orElse(REQUEST_FAILED);
   }
 
   @Override
@@ -298,8 +301,9 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
   }
 
   /**
-   * A non-200 HEC response, keeping the HTTP status and the HEC {@code code} of its body. {@code
-   * recordIndexRefused} is set when HEC refused an index that the refused record set itself.
+   * A non-200 HEC response, keeping the HTTP status and the HEC {@code code} of its body. The
+   * message names only those two, never the body's text. {@code recordIndexRefused} is set when HEC
+   * refused an index that the refused record set itself.
    */
   @Getter
   static final class HecResponseException extends Exception {
@@ -324,15 +328,10 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
     static HecResponseException fromResponse(
         int status, String body, List<RecordFleakData> events) {
       String text = body == null ? "" : body;
-      String reason = text.length() > MAX_BODY_SNIPPET ? text.substring(0, MAX_BODY_SNIPPET) : text;
       Integer hecCode = null;
       Integer invalidEvent = null;
       try {
         JsonNode node = OBJECT_MAPPER.readTree(text);
-        JsonNode textNode = node.path("text");
-        if (textNode.isTextual()) {
-          reason = textNode.asText();
-        }
         JsonNode codeNode = node.path("code");
         if (codeNode.isInt()) {
           hecCode = codeNode.asInt();
@@ -348,7 +347,11 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
               && Integer.valueOf(INCORRECT_INDEX).equals(hecCode)
               && refusedEventSetsIndex(events, invalidEvent);
       return new HecResponseException(
-          status, hecCode, recordIndexRefused, "Splunk HEC error " + status + ": " + reason);
+          status,
+          hecCode,
+          recordIndexRefused,
+          DestinationErrors.describe(
+              REQUEST_FAILED, hecCode == null ? null : "HEC code " + hecCode, status));
     }
 
     /**

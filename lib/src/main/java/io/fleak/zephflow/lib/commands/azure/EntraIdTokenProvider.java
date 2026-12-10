@@ -16,7 +16,9 @@ package io.fleak.zephflow.lib.commands.azure;
 import static io.fleak.zephflow.lib.utils.JsonUtils.OBJECT_MAPPER;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.MissingNode;
 import com.google.common.base.Preconditions;
+import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -85,17 +87,28 @@ public class EntraIdTokenProvider {
 
     HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
+    JsonNode json = readJson(response.body());
     if (response.statusCode() != 200) {
-      throw new RuntimeException(
-          "Failed to obtain Entra ID token: HTTP " + response.statusCode() + " " + response.body());
+      throw new IllegalStateException(
+          DestinationErrors.describe(
+              "Failed to obtain Entra ID token",
+              DestinationErrors.errorCodeOrNull(json.path("error").textValue()),
+              response.statusCode()));
     }
-
-    JsonNode json = OBJECT_MAPPER.readTree(response.body());
     String token = json.path("access_token").asText(null);
     if (token == null || token.isEmpty()) {
-      throw new RuntimeException(
-          "Entra ID token response missing access_token: " + response.body());
+      throw new IllegalStateException("Entra ID token response has no access token");
     }
     return token;
+  }
+
+  /** The response as JSON, or an empty node when it is not JSON. Never quotes the response. */
+  private static JsonNode readJson(String body) {
+    try {
+      JsonNode json = OBJECT_MAPPER.readTree(body);
+      return json == null ? MissingNode.getInstance() : json;
+    } catch (Exception notJson) {
+      return MissingNode.getInstance();
+    }
   }
 }

@@ -24,6 +24,7 @@ import jakarta.mail.MessagingException;
 import jakarta.mail.SendFailedException;
 import jakarta.mail.Session;
 import jakarta.mail.Transport;
+import jakarta.mail.internet.AddressException;
 import jakarta.mail.internet.InternetAddress;
 import jakarta.mail.internet.MimeMessage;
 import java.nio.charset.StandardCharsets;
@@ -96,7 +97,7 @@ public class SmtpSinkFlusher implements SimpleSinkCommand.Flusher<PreparedEmail>
       try {
         message = createMimeMessage(email);
       } catch (Exception e) {
-        errorOutputs.add(new ErrorOutput(pair.getKey(), e.getMessage()));
+        errorOutputs.add(new ErrorOutput(pair.getKey(), notBuilt(e)));
         continue;
       }
       try {
@@ -111,6 +112,13 @@ public class SmtpSinkFlusher implements SimpleSinkCommand.Flusher<PreparedEmail>
       }
     }
     return new SimpleSinkCommand.FlushResult(sentCount, totalSize, errorOutputs);
+  }
+
+  /** Why an email could not be built, without the mail library's text, which quotes addresses. */
+  private static String notBuilt(Exception failure) {
+    return failure instanceof AddressException
+        ? "The email has an invalid address"
+        : "The email could not be built";
   }
 
   private static String sendFailed(Exception failure) {
@@ -225,7 +233,7 @@ public class SmtpSinkFlusher implements SimpleSinkCommand.Flusher<PreparedEmail>
         message = createMimeMessage(email);
       } catch (Exception e) {
         if (!bounded) log.error("Failed to build email to {}", email.to(), e);
-        errorOutputs.add(new ErrorOutput(rawEvent, e.getMessage()));
+        errorOutputs.add(new ErrorOutput(rawEvent, notBuilt(e)));
         continue;
       }
       try {

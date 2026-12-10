@@ -109,12 +109,13 @@ public class GcsSinkFlusher implements SimpleSinkCommand.Flusher<GcsOutboundMess
     }
   }
 
-  /** The HTTP status when GCS answered, never its message. */
+  /** The GCS error reason and HTTP status when GCS answered, never its message. */
   private static String uploadFailed(Exception failure) {
-    if (!(failure instanceof StorageException storageFailure) || storageFailure.getCode() <= 0) {
+    if (!(failure instanceof StorageException storageFailure)) {
       return UPLOAD_FAILED;
     }
-    return DestinationErrors.describe(UPLOAD_FAILED, null, storageFailure.getCode());
+    Integer status = storageFailure.getCode() > 0 ? storageFailure.getCode() : null;
+    return DestinationErrors.describe(UPLOAD_FAILED, storageFailure.getReason(), status);
   }
 
   private static byte[] combine(List<GcsOutboundMessage> messages) {

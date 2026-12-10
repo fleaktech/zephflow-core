@@ -303,7 +303,7 @@ class SplunkHecSinkFlusherTest {
     SimpleSinkCommand.FlushResult result =
         fastRetryingFlusher(hec.url(), timingOutClient, 2, null).flush(events("a", "b"), Map.of());
 
-    String reason = "Splunk HEC request timed out: timeout";
+    String reason = "Splunk HEC request timed out";
     assertEquals(
         new SimpleSinkCommand.FlushResult(
             0,
@@ -420,7 +420,9 @@ class SplunkHecSinkFlusherTest {
       assertEquals(
           io.fleak.zephflow.api.execution.EffectOutcome.Delivery.FAILED, outcome.delivery());
       assertEquals(2, result.errorOutputList().size());
-      assertTrue(result.errorOutputList().getFirst().errorMessage().contains(secret));
+      assertEquals(
+          "Splunk HEC request failed (HEC code 4, HTTP 403)",
+          result.errorOutputList().getFirst().errorMessage());
       assertTrue(
           logs.stream()
               .noneMatch(event -> event.getMessage().getFormattedMessage().contains(secret)));
@@ -564,7 +566,7 @@ class SplunkHecSinkFlusherTest {
     assertEquals(3, hec.requests().size());
     assertEquals(0, result.successCount());
     assertEquals(2, result.errorOutputList().size());
-    assertEquals("Splunk HEC error 503: Server is busy", failedMsg(result, 0));
+    assertEquals("Splunk HEC request failed (HEC code 9, HTTP 503)", failedMsg(result, 0));
   }
 
   @Test
@@ -592,7 +594,7 @@ class SplunkHecSinkFlusherTest {
     assertEquals(3, hec.requests().size());
     assertEquals(0, result.successCount());
     assertEquals(2, result.errorOutputList().size());
-    assertEquals("Splunk HEC error 429: HEC queue is at capacity", failedMsg(result, 0));
+    assertEquals("Splunk HEC request failed (HEC code 26, HTTP 429)", failedMsg(result, 0));
   }
 
   @Test
@@ -614,7 +616,7 @@ class SplunkHecSinkFlusherTest {
 
     assertEquals(1, hec.requests().size());
     assertEquals(3, result.errorOutputList().size());
-    assertEquals("Splunk HEC error 401: Token is required", failedMsg(result, 0));
+    assertEquals("Splunk HEC request failed (HEC code 2, HTTP 401)", failedMsg(result, 0));
   }
 
   @Test
@@ -636,18 +638,38 @@ class SplunkHecSinkFlusherTest {
     assertEquals(1, hec.requests().size());
     assertEquals(0, result.successCount());
     assertEquals(3, result.errorOutputList().size());
-    assertEquals("Splunk HEC error 400: Invalid data format", failedMsg(result, 0));
+    assertEquals("Splunk HEC request failed (HEC code 6, HTTP 400)", failedMsg(result, 0));
   }
 
   @Test
-  void badRequestWithNonJsonBody_usesRawBodyAsReason() throws Exception {
-    hec = FakeHec.replying(lines -> new Reply(400, "bad request"));
+  void aNonJsonResponseQuotesNoneOfItsBody() throws Exception {
+    hec =
+        FakeHec.replying(
+            lines ->
+                new Reply(400, "<html>Bad request at proxy.collector.internal.example</html>"));
 
     SimpleSinkCommand.FlushResult result = flusher(2).flush(events("a", "b"), Map.of());
 
     assertEquals(1, hec.requests().size());
     assertEquals(2, result.errorOutputList().size());
-    assertEquals("Splunk HEC error 400: bad request", failedMsg(result, 0));
+    assertEquals("Splunk HEC request failed (HTTP 400)", failedMsg(result, 0));
+  }
+
+  @Test
+  void aConnectionThatDropsNamesNoUrl() throws Exception {
+    hec = FakeHec.replying(lines -> Reply.NO_RESPONSE);
+
+    SimpleSinkCommand.FlushResult result = fastRetryingFlusher(1).flush(events("a"), Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0,
+            0,
+            List.of(
+                new ErrorOutput(
+                    new RecordFleakData(Map.of("msg", new StringPrimitiveFleakData("a"))),
+                    "Splunk HEC request failed"))),
+        result);
   }
 
   @Test
@@ -874,7 +896,7 @@ class SplunkHecSinkFlusherTest {
 
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            0, 0, errors(events, "Splunk HEC error 400: Invalid data format")),
+            0, 0, errors(events, "Splunk HEC request failed (HEC code 6, HTTP 400)")),
         result);
     assertFalse(store.isBuffering());
     assertEquals(new Counts(0, 0, 0, 0, 0), counts());
@@ -915,7 +937,7 @@ class SplunkHecSinkFlusherTest {
 
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            0, 0, errors(events, "Splunk HEC error 400: Incorrect index")),
+            0, 0, errors(events, "Splunk HEC request failed (HEC code 7, HTTP 400)")),
         result);
     assertFalse(store.isBuffering());
     assertEquals(new Counts(0, 0, 0, 0, 0), counts());
@@ -946,7 +968,7 @@ class SplunkHecSinkFlusherTest {
 
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            0, 0, errors(events, "Splunk HEC error 400: Incorrect index")),
+            0, 0, errors(events, "Splunk HEC request failed (HEC code 7, HTTP 400)")),
         result);
     assertFalse(store.isBuffering());
   }
@@ -1027,7 +1049,7 @@ class SplunkHecSinkFlusherTest {
 
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            0, 0, errors(events, "Splunk HEC error 403: Invalid token")),
+            0, 0, errors(events, "Splunk HEC request failed (HEC code 4, HTTP 403)")),
         result);
   }
 
@@ -1049,7 +1071,7 @@ class SplunkHecSinkFlusherTest {
     assertEquals(403, thrown.getStatus());
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            0, 0, errors(events, "Splunk HEC error 400: Invalid data format")),
+            0, 0, errors(events, "Splunk HEC request failed (HEC code 6, HTTP 400)")),
         result);
   }
 }

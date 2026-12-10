@@ -21,6 +21,7 @@ import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
 import io.fleak.zephflow.lib.aws.AwsErrors;
+import io.fleak.zephflow.lib.commands.FleakErrorText;
 import io.fleak.zephflow.lib.commands.sink.AbstractBufferedFlusher;
 import io.fleak.zephflow.lib.commands.sink.BlobFileWriter;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
@@ -54,6 +55,7 @@ import software.amazon.awssdk.transfer.s3.model.UploadFileRequest;
  */
 @Slf4j
 public class BatchS3Flusher extends AbstractBufferedFlusher<RecordFleakData> {
+  private static final String UPLOAD_FAILED = "S3 upload failed";
 
   private final AwsClientFactory.S3TransferResources s3TransferResources;
   private final String bucketName;
@@ -151,7 +153,7 @@ public class BatchS3Flusher extends AbstractBufferedFlusher<RecordFleakData> {
       if (rejected.isEmpty()) {
         throw failure;
       }
-      String message = AwsErrors.describe("S3 upload failed", failure);
+      String message = AwsErrors.describe(UPLOAD_FAILED, failure);
       if (boundedHooks == null) {
         throw new DestinationFailureException(message, failure, rejected);
       }
@@ -168,13 +170,19 @@ public class BatchS3Flusher extends AbstractBufferedFlusher<RecordFleakData> {
   }
 
   @Override
+  public String describeFailure(Throwable failure) {
+    return FleakErrorText.of(failure).orElseGet(() -> AwsErrors.describe(UPLOAD_FAILED, failure));
+  }
+
+  @Override
   protected boolean retryOnReplay(Throwable failure) {
     return failure instanceof TempFileWriteException;
   }
 
+  /** A local write of the batch failed; its cause names the local path, so the message does not. */
   static final class TempFileWriteException extends Exception {
     TempFileWriteException(Throwable cause) {
-      super(cause.getMessage(), cause);
+      super("S3 sink could not write the batch to a temporary file", cause);
     }
   }
 

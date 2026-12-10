@@ -97,4 +97,24 @@ class GcsSinkFlusherTest {
                     "GCS upload failed (HTTP 403)"))),
         result);
   }
+
+  @Test
+  void anUploadFailureNamesTheGcsReasonAsItsCode() {
+    Storage storage = mock(Storage.class);
+    when(storage.create(any(BlobInfo.class), any(byte[].class)))
+        .thenThrow(
+            new StorageException(
+                403,
+                "collector@project.iam.gserviceaccount.com does not have storage.objects.create"
+                    + " access to collector-bucket/prefix/2026/12/09.jsonl",
+                "forbidden",
+                null));
+    GcsSinkFlusher flusher = new GcsSinkFlusher(storage, "collector-bucket", "prefix/");
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class, () -> flusher.flushNow(oneEvent(), Map.of()));
+
+    assertEquals("GCS upload failed (forbidden, HTTP 403)", failure.getMessage());
+  }
 }
