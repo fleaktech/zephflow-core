@@ -400,11 +400,13 @@ class SimpleHttpClientTest {
     SimpleHttpClient client = new SimpleHttpClient(3, 0L, httpClient, handler);
 
     if (status >= 400) {
-      RuntimeException failure =
+      HttpStatusException failure =
           assertThrows(
-              RuntimeException.class,
+              HttpStatusException.class,
               () -> client.callHttpEndpoint(TEST_URL, GET, null, List.of()));
-      assertEquals("response", failure.getMessage());
+      assertEquals(
+          List.of("HTTP request failed with status " + status, status),
+          List.of(failure.getMessage(), failure.getStatusCode()));
     } else {
       assertEquals("response", client.callHttpEndpoint(TEST_URL, GET, null, List.of()));
     }
@@ -550,5 +552,62 @@ class SimpleHttpClientTest {
     assertEquals("test_response", responseBody);
     System.out.println(elapse);
     assertTrue(elapse >= 3000L);
+  }
+
+  @Test
+  void legacyStringCallNamesTheStatusInsteadOfTheResponseBody() throws Exception {
+    HttpClient httpClient = mock(HttpClient.class);
+    LimitedSizeBodyHandler handler = new LimitedSizeBodyHandler(MAX_RESPONSE_SIZE_BYTES);
+    HttpResponse<String> response = mock();
+    when(response.statusCode()).thenReturn(503);
+    when(response.body()).thenReturn("upstream collector.internal.example refused the request");
+    when(httpClient.send(any(), eq(handler))).thenReturn(response);
+    SimpleHttpClient client = new SimpleHttpClient(3, 0L, httpClient, handler);
+
+    HttpStatusException failure =
+        assertThrows(
+            HttpStatusException.class,
+            () -> client.callHttpEndpoint(TEST_URL, GET, null, List.of()));
+
+    assertEquals(
+        List.of("HTTP request failed with status 503", 503),
+        List.of(failure.getMessage(), failure.getStatusCode()));
+  }
+
+  @Test
+  void legacyStringCallNamesNoHostWhenEveryAttemptFails() throws Exception {
+    HttpClient httpClient = mock(HttpClient.class);
+    LimitedSizeBodyHandler handler = new LimitedSizeBodyHandler(MAX_RESPONSE_SIZE_BYTES);
+    IOException unreachable =
+        new IOException("Connect to collector.internal.example/203.0.113.7:443 failed");
+    when(httpClient.send(any(), eq(handler))).thenThrow(unreachable);
+    SimpleHttpClient client = new SimpleHttpClient(3, 0L, httpClient, handler);
+
+    RuntimeException failure =
+        assertThrows(
+            RuntimeException.class, () -> client.callHttpEndpoint(TEST_URL, GET, null, List.of()));
+
+    assertEquals(
+        List.of("HTTP request failed", unreachable),
+        List.of(failure.getMessage(), failure.getCause()));
+  }
+
+  @Test
+  void legacyStringCallNamesNoHostWhenTheHttp1FallbackFails() throws Exception {
+    HttpClient httpClient = mock(HttpClient.class);
+    LimitedSizeBodyHandler handler = new LimitedSizeBodyHandler(MAX_RESPONSE_SIZE_BYTES);
+    IOException reset =
+        new IOException("RST_STREAM received from collector.internal.example/203.0.113.7:443");
+    when(httpClient.send(any(), eq(handler)))
+        .thenThrow(reset)
+        .thenThrow(new IOException("Connect to collector.internal.example/203.0.113.7:443 failed"));
+    SimpleHttpClient client = new SimpleHttpClient(3, 0L, httpClient, handler);
+
+    RuntimeException failure =
+        assertThrows(
+            RuntimeException.class, () -> client.callHttpEndpoint(TEST_URL, GET, null, List.of()));
+
+    assertEquals(
+        List.of("HTTP request failed", reset), List.of(failure.getMessage(), failure.getCause()));
   }
 }

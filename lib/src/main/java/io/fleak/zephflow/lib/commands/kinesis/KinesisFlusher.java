@@ -18,7 +18,9 @@ import io.fleak.zephflow.api.execution.EffectOutcome;
 import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.execution.ExecutionStoppedException;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.aws.AwsErrors;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
+import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
 import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.pathselect.PathExpression;
@@ -42,6 +44,8 @@ import software.amazon.awssdk.services.kinesis.model.ValidationException;
 
 @Slf4j
 public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData> {
+  private static final String PUT_FAILED = "Kinesis put failed";
+
   final KinesisClient kinesisClient;
   final String streamName;
   final PathExpression partitionKeyPathExpression;
@@ -80,7 +84,7 @@ public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData
       throws Exception {
     SendOutcome outcome = send(preparedInputEvents);
     if (outcome.destinationFailure() != null) {
-      throw new DestinationFailureException(outcome.destinationFailure(), outcome.recordErrors());
+      throw outcome.destinationFailure();
     }
     if (outcome.requestRejected() && preparedInputEvents.preparedList().size() > 1) {
       return SimpleSinkCommand.flushEachAlone(preparedInputEvents, this, metricTags);
@@ -129,8 +133,7 @@ public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData
     List<ErrorOutput> recordErrors = List.copyOf(errorOutputs);
 
     if (records.isEmpty()) {
-      return new SendOutcome(
-          new SimpleSinkCommand.FlushResult(0, 0, errorOutputs), recordErrors, null, false);
+      return new SendOutcome(new SimpleSinkCommand.FlushResult(0, 0, errorOutputs), null, false);
     }
 
     PutRecordsRequest putRecordsRequest =
@@ -145,21 +148,21 @@ public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData
     } catch (Exception e) {
       boolean invalidRequest =
           e instanceof InvalidArgumentException || e instanceof ValidationException;
-      List<ErrorOutput> callErrors =
-          submitted.stream()
-              .map(record -> new ErrorOutput(record, "Kinesis client error: " + e.getMessage()))
-              .toList();
-      errorOutputs.addAll(callErrors);
+      String message = AwsErrors.describe(PUT_FAILED, e);
+      errorOutputs.addAll(
+          submitted.stream().map(record -> new ErrorOutput(record, message)).toList());
+      if (invalidRequest) {
+        return new SendOutcome(new SimpleSinkCommand.FlushResult(0, 0, errorOutputs), null, true);
+      }
       return new SendOutcome(
           new SimpleSinkCommand.FlushResult(0, 0, errorOutputs),
-          invalidRequest ? errorOutputs : recordErrors,
-          invalidRequest ? null : e,
-          invalidRequest);
+          new DestinationFailureException(message, e, recordErrors),
+          false);
     }
 
     int successCount = 0;
     long flushedDataSize = 0;
-    Exception destinationFailure = null;
+    DestinationFailureException destinationFailure = null;
     for (int i = 0; i < submitted.size(); i++) {
       PutRecordsResultEntry entry =
           i < putRecordsResponse.records().size() ? putRecordsResponse.records().get(i) : null;
@@ -169,29 +172,29 @@ public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData
         continue;
       }
       String message =
-          entry == null ? "Kinesis returned no result for the record" : entry.errorMessage();
+          entry == null
+              ? "Kinesis returned no result for the record"
+              : DestinationErrors.describe(PUT_FAILED, entry.errorCode());
       errorOutputs.add(new ErrorOutput(submitted.get(i), message));
       if (destinationFailure == null) {
-        destinationFailure = new IllegalStateException(message);
+        destinationFailure = new DestinationFailureException(message, null, recordErrors);
       }
     }
 
     return new SendOutcome(
         new SimpleSinkCommand.FlushResult(successCount, flushedDataSize, errorOutputs),
-        recordErrors,
         destinationFailure,
         false);
   }
 
   /**
-   * @param recordErrors errors of records that fail on their own content
-   * @param destinationFailure why Kinesis could not take records, or null when it could
+   * @param destinationFailure why Kinesis could not take records, carrying the errors of records
+   *     that fail on their own content, or null when it could
    * @param requestRejected whether Kinesis rejected the whole call as invalid
    */
   private record SendOutcome(
       SimpleSinkCommand.FlushResult result,
-      List<ErrorOutput> recordErrors,
-      Exception destinationFailure,
+      DestinationFailureException destinationFailure,
       boolean requestRejected) {}
 
   @Override
@@ -247,7 +250,10 @@ public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData
         var receipt = response.records().get(index);
         if (receipt != null && StringUtils.isNotBlank(receipt.errorCode())) {
           rejected++;
-          errors.add(new ErrorOutput(submitted.get(index), receipt.errorMessage()));
+          errors.add(
+              new ErrorOutput(
+                  submitted.get(index),
+                  DestinationErrors.describe(PUT_FAILED, receipt.errorCode())));
         } else if (receipt != null
             && StringUtils.isNotBlank(receipt.sequenceNumber())
             && StringUtils.isNotBlank(receipt.shardId())) {
@@ -264,9 +270,9 @@ public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData
         errors.add(
             new ErrorOutput(submitted.get(index), "Kinesis delivery acknowledgement unavailable"));
     } catch (Exception failure) {
+      String message = AwsErrors.describe(PUT_FAILED, failure);
       for (int index = observed; index < submitted.size(); index++)
-        errors.add(
-            new ErrorOutput(submitted.get(index), "Kinesis client error: " + failure.getMessage()));
+        errors.add(new ErrorOutput(submitted.get(index), message));
     }
     return boundedResult(
         entries.size(),

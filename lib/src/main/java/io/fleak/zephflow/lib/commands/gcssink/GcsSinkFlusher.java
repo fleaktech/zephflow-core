@@ -16,7 +16,9 @@ package io.fleak.zephflow.lib.commands.gcssink;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.BlobInfo;
 import com.google.cloud.storage.Storage;
+import com.google.cloud.storage.StorageException;
 import io.fleak.zephflow.api.ErrorOutput;
+import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
 import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import java.nio.charset.StandardCharsets;
@@ -33,6 +35,7 @@ public class GcsSinkFlusher implements SimpleSinkCommand.Flusher<GcsOutboundMess
 
   private static final DateTimeFormatter OBJECT_NAME_FORMATTER =
       DateTimeFormatter.ofPattern("yyyy/MM/dd/HH-mm-ss");
+  private static final String UPLOAD_FAILED = "GCS upload failed";
 
   private final Storage storage;
   private final String bucketName;
@@ -78,7 +81,7 @@ public class GcsSinkFlusher implements SimpleSinkCommand.Flusher<GcsOutboundMess
     try {
       upload(bytes);
     } catch (Exception e) {
-      throw new DestinationFailureException(e, List.of());
+      throw new DestinationFailureException(uploadFailed(e), e, List.of());
     }
     return new SimpleSinkCommand.FlushResult(messages.size(), bytes.length, List.of());
   }
@@ -100,10 +103,18 @@ public class GcsSinkFlusher implements SimpleSinkCommand.Flusher<GcsOutboundMess
       if (!bounded) log.error("Failed to upload to GCS bucket {}", bucketName, e);
       List<ErrorOutput> errors =
           preparedInputEvents.rawAndPreparedList().stream()
-              .map(p -> new ErrorOutput(p.getLeft(), "GCS upload failed: " + e.getMessage()))
+              .map(p -> new ErrorOutput(p.getLeft(), uploadFailed(e)))
               .collect(Collectors.toList());
       return new SimpleSinkCommand.FlushResult(0, 0, errors);
     }
+  }
+
+  /** The HTTP status when GCS answered, never its message. */
+  private static String uploadFailed(Exception failure) {
+    if (!(failure instanceof StorageException storageFailure) || storageFailure.getCode() <= 0) {
+      return UPLOAD_FAILED;
+    }
+    return DestinationErrors.describe(UPLOAD_FAILED, null, storageFailure.getCode());
   }
 
   private static byte[] combine(List<GcsOutboundMessage> messages) {

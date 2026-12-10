@@ -20,6 +20,7 @@ import io.fleak.zephflow.api.execution.ExecutionStoppedException;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
+import io.fleak.zephflow.lib.aws.AwsErrors;
 import io.fleak.zephflow.lib.commands.sink.AbstractBufferedFlusher;
 import io.fleak.zephflow.lib.commands.sink.BlobFileWriter;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
@@ -150,11 +151,12 @@ public class BatchS3Flusher extends AbstractBufferedFlusher<RecordFleakData> {
       if (rejected.isEmpty()) {
         throw failure;
       }
+      String message = AwsErrors.describe("S3 upload failed", failure);
       if (boundedHooks == null) {
-        throw new DestinationFailureException(failure, rejected);
+        throw new DestinationFailureException(message, failure, rejected);
       }
       List<ErrorOutput> errors = new ArrayList<>(rejected);
-      valid.forEach(pair -> errors.add(new ErrorOutput(pair.getLeft(), failure.getMessage())));
+      valid.forEach(pair -> errors.add(new ErrorOutput(pair.getLeft(), message)));
       return unsent(valid.size(), errors, rejected.size());
     } finally {
       for (File tempFile : tempFiles) {
