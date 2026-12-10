@@ -377,4 +377,22 @@ class BatchAzureBlobFlusherTest {
             new ErrorOutput(records.get(2), failed)),
         result.errorOutputList());
   }
+
+  @Test
+  void anUploadFailureWithoutARejectedRecordNamesTheAzureErrorCodeInsteadOfItsMessage()
+      throws Exception {
+    uploadsFailWith(containerNotFound());
+    List<RecordFleakData> records = List.of(raw("line 1"), raw("line 2"));
+
+    SimpleSinkCommand.FlushResult result = unbounded(TEXT_LINE, 2).flush(events(records), Map.of());
+
+    String failed = "Azure Blob upload failed (ContainerNotFound, HTTP 404)";
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0,
+            0,
+            List.of(
+                new ErrorOutput(records.get(0), failed), new ErrorOutput(records.get(1), failed))),
+        result);
+  }
 }

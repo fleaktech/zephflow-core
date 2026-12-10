@@ -189,7 +189,7 @@ class TerminateFlushLossTest {
             List.of(1L),
             List.of(
                 "Final flush at termination lost output of node sample (records emitted: 1, failed:"
-                    + " 1) at nodes down (1): Write failed: destination down"),
+                    + " 1) at nodes down (1): destination down"),
             2),
         new DownDestinationOutcome(errorCounts, errorLogs, flusher.sendAttempts.get()));
   }

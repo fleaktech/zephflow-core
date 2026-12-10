@@ -401,4 +401,25 @@ class ElasticsearchSinkFlusherTest {
               flusher.flushBounded(docs, Map.of(), hooks(() -> {})).errorOutputList()));
     }
   }
+
+  @Test
+  void anUnreadableSuccessResponseQuotesNoneOfItsBody() throws Exception {
+    try (FakeEs es = FakeEs.serving("<html>Served by proxy.collector.internal.example</html>")) {
+      ElasticsearchSinkFlusher flusher =
+          new ElasticsearchSinkFlusher(es.host(), "idx", null, null, Map.of());
+      SimpleSinkCommand.PreparedInputEvents<ElasticsearchOutboundDoc> docs = twoDocs();
+
+      List<String> messages =
+          List.of(
+              assertThrows(IllegalStateException.class, () -> flusher.flush(docs, Map.of()))
+                  .getMessage(),
+              assertThrows(
+                      IllegalStateException.class,
+                      () -> flusher.flushBounded(docs, Map.of(), hooks(() -> {})))
+                  .getMessage());
+
+      String unreadable = "Elasticsearch returned an unreadable response";
+      assertEquals(List.of(unreadable, unreadable), messages);
+    }
+  }
 }

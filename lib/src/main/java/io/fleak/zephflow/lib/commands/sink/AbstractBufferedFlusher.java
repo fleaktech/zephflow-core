@@ -244,8 +244,9 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
       handleOutOfBandFlushErrors(executeFlushOutOfBand(batch, Map.of()));
     } catch (Exception e) {
       log.error("Error during scheduled flush", e);
-      reportErrorMetrics(batch.size(), e.getMessage(), Map.of());
-      handleScheduledFlushErrors(batch, e.getMessage());
+      String message = describeFailure(e);
+      reportErrorMetrics(batch.size(), message, Map.of());
+      handleScheduledFlushErrors(batch, message);
     }
   }
 
@@ -354,7 +355,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
           if (keepsForReplay(e)) {
             throw e;
           }
-          result = createCompleteFailureResult(slice, getExceptionMessage(e));
+          result = createCompleteFailureResult(slice, describeFailure(e));
         } finally {
           afterWrite();
         }
@@ -519,7 +520,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
                 0,
                 0,
                 slice.stream()
-                    .map(record -> new ErrorOutput(record.getLeft(), failure.getMessage()))
+                    .map(record -> new ErrorOutput(record.getLeft(), describeFailure(failure)))
                     .toList(),
                 EffectOutcome.unknown(slice.size())),
             slice.size(),
@@ -685,8 +686,8 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   // ===== RECOVERY LOGIC =====
 
   /**
-   * Extracts a meaningful message from an exception. Falls back to the cause's message or the
-   * exception class name if getMessage() returns null.
+   * The exception's own message for logs, falling back to the cause's message or the class name.
+   * Users see {@link #describeFailure} instead, which never carries a client's text.
    */
   private static String getExceptionMessage(Throwable e) {
     if (e.getMessage() != null) {
@@ -932,7 +933,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     } catch (Exception e) {
       log.error("Bulk write of validated records failed: {}", getExceptionMessage(e));
       for (Pair<RecordFleakData, T> pair : goodRecords) {
-        errors.add(new ErrorOutput(pair.getLeft(), "Write failed: " + getExceptionMessage(e)));
+        errors.add(new ErrorOutput(pair.getLeft(), describeFailure(e)));
       }
       return new SimpleSinkCommand.FlushResult(0, 0, errors);
     }

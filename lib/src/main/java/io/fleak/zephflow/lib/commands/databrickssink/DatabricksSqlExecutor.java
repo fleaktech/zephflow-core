@@ -21,9 +21,13 @@ import com.databricks.sdk.service.sql.ExecuteStatementRequest;
 import com.databricks.sdk.service.sql.StatementResponse;
 import com.databricks.sdk.service.sql.StatementState;
 import com.databricks.sdk.service.sql.StatementStatus;
+import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
 import java.util.*;
 import java.util.function.LongSupplier;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 
 @Slf4j
 public record DatabricksSqlExecutor(
@@ -387,6 +391,11 @@ public record DatabricksSqlExecutor(
     }
   }
 
+  /**
+   * A statement that failed or whose outcome is unknown. For a statement that reached a state, the
+   * message names the state, the Databricks error code and the SQL state, never the service's
+   * message, which can name volume paths; {@link #serviceMessage()} keeps that text.
+   */
   public static class StatementExecutionException extends RuntimeException {
     private final String statementId;
     private final StatementState state;
@@ -404,7 +413,10 @@ public record DatabricksSqlExecutor(
         boolean outcomeUnknown,
         Throwable cause) {
       super(
-          outcomeUnknown ? message : "COPY INTO failed with state " + state + ": " + message,
+          state == null
+              ? message
+              : DestinationErrors.describe(
+                  "COPY INTO failed with state " + state, statementCodes(errorCode, sqlState)),
           cause);
       this.statementId = statementId;
       this.state = state;
@@ -416,6 +428,17 @@ public record DatabricksSqlExecutor(
 
     public String statementId() {
       return statementId;
+    }
+
+    /** The Databricks error code and SQL state, such as {@code BAD_REQUEST, SQLSTATE 22023}. */
+    public String statementCodes() {
+      return statementCodes(errorCode, sqlState);
+    }
+
+    private static String statementCodes(String errorCode, String sqlState) {
+      return Stream.of(errorCode, sqlState == null ? null : "SQLSTATE " + sqlState)
+          .filter(StringUtils::isNotBlank)
+          .collect(Collectors.joining(", "));
     }
 
     public StatementState state() {

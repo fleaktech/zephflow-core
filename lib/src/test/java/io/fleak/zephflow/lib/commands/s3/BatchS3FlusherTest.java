@@ -43,6 +43,7 @@ import io.fleak.zephflow.lib.serdes.encode.EncodingCompiler;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.Serializable;
 import java.nio.channels.ClosedByInterruptException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -842,7 +843,10 @@ class BatchS3FlusherTest {
           assertThrows(
               BatchS3Flusher.TempFileWriteException.class,
               () -> sink.flushNow(events(List.of(record)), Map.of()));
-      assertEquals("No space left on device", thrown.getMessage());
+      assertEquals(
+          List.of(
+              "S3 sink could not write the batch to a temporary file", "No space left on device"),
+          List.of(thrown.getMessage(), thrown.getCause().getMessage()));
       verify(manager, never()).uploadFile(any(UploadFileRequest.class));
     } finally {
       sink.abort();
@@ -1219,7 +1223,8 @@ class BatchS3FlusherTest {
     failingFlusher.close();
 
     verify(sinkErrorCounter).increase(eq(3L), anyMap());
-    verify(sinkErrorCounter).recordErrorSample(contains("Access Denied"));
+    verify(sinkErrorCounter)
+        .recordErrorSample("S3 sink could not write the batch to a temporary file");
   }
 
   private static S3Exception noSuchBucket() {
@@ -1277,6 +1282,86 @@ class BatchS3FlusherTest {
               DestinationFailureException.class,
               () -> sink.flushNow(events(nineLinesAndOneBad(bad)), Map.of()));
       assertEquals("S3 upload failed (NoSuchBucket, HTTP 404)", thrown.getMessage());
+    } finally {
+      sink.abort();
+    }
+  }
+
+  private BatchS3Flusher testRunFlusher(
+      S3TransferManager manager, BlobFileWriter<RecordFleakData> fileWriter) {
+    Map<String, Serializable> properties = new HashMap<>();
+    properties.put(JobContext.FLAG_TEST_MODE, true);
+    BatchS3Flusher sink =
+        new BatchS3Flusher(
+            new AwsClientFactory.S3TransferResources(mock(S3AsyncClient.class), manager),
+            BUCKET_NAME,
+            KEY_NAME,
+            fileWriter,
+            2,
+            60000,
+            null,
+            JobContext.builder().otherProperties(properties).build(),
+            "s3",
+            sinkOutputCounter,
+            outputSizeCounter,
+            sinkErrorCounter) {
+          @Override
+          protected long retryDelayMillis(int attempt) {
+            return 1;
+          }
+        };
+    sink.initialize();
+    return sink;
+  }
+
+  @Test
+  void anUploadFailureWithoutARejectedRecordNamesTheS3ErrorCodeInsteadOfTheS3Message()
+      throws Exception {
+    S3TransferManager manager = mock(S3TransferManager.class);
+    FileUpload upload = mock(FileUpload.class);
+    when(manager.uploadFile(any(UploadFileRequest.class))).thenReturn(upload);
+    when(upload.completionFuture()).thenReturn(CompletableFuture.failedFuture(noSuchBucket()));
+    List<RecordFleakData> records = List.of(raw("line 1"), raw("line 2"));
+    BatchS3Flusher sink =
+        testRunFlusher(
+            manager,
+            EncodingCompiler.fileWriter(
+                encoding("[]", TEXT_LINE), S3SinkConfigValidator.CAPABILITY));
+
+    try {
+      String failed = "S3 upload failed (NoSuchBucket, HTTP 404)";
+      assertEquals(
+          new SimpleSinkCommand.FlushResult(
+              0,
+              0,
+              List.of(
+                  new ErrorOutput(records.get(0), failed),
+                  new ErrorOutput(records.get(1), failed))),
+          sink.flush(events(records), Map.of()));
+    } finally {
+      sink.abort();
+    }
+  }
+
+  @Test
+  void aTemporaryFileThatCannotBeWrittenNamesNoLocalPath() throws Exception {
+    @SuppressWarnings("unchecked")
+    BlobFileWriter<RecordFleakData> fileWriter = mock(BlobFileWriter.class);
+    when(fileWriter.writeToTempFiles(anyList(), any()))
+        .thenThrow(new IOException("No space left on device: /var/zephflow/tmp/s3-batch-17.txt"));
+    List<RecordFleakData> records = List.of(raw("line 1"), raw("line 2"));
+    BatchS3Flusher sink = testRunFlusher(mock(S3TransferManager.class), fileWriter);
+
+    try {
+      String failed = "S3 sink could not write the batch to a temporary file";
+      assertEquals(
+          new SimpleSinkCommand.FlushResult(
+              0,
+              0,
+              List.of(
+                  new ErrorOutput(records.get(0), failed),
+                  new ErrorOutput(records.get(1), failed))),
+          sink.flush(events(records), Map.of()));
     } finally {
       sink.abort();
     }

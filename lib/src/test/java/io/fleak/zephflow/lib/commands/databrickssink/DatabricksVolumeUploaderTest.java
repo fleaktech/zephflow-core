@@ -106,11 +106,16 @@ class DatabricksVolumeUploaderTest {
     File testFile = createTestFile("fail.parquet", "content");
     String remotePath = "/Volumes/catalog/schema/volume/fail.parquet";
 
-    doThrow(new RuntimeException("Upload failed")).when(filesAPI).upload(any(UploadRequest.class));
+    doThrow(
+            new RuntimeException(
+                "Failed to reach https://adb-123.azuredatabricks.net/api/2.0/fs/files"
+                    + remotePath))
+        .when(filesAPI)
+        .upload(any(UploadRequest.class));
 
     IOException exception =
         assertThrows(IOException.class, () -> uploader.uploadFile(testFile, remotePath));
-    assertTrue(exception.getMessage().contains("Upload failed"));
+    assertEquals("Databricks upload failed", exception.getMessage());
   }
 
   @Test
@@ -123,8 +128,9 @@ class DatabricksVolumeUploaderTest {
 
     IOException exception =
         assertThrows(IOException.class, () -> uploader.uploadFile(testFile, remotePath));
-    assertTrue(exception.getMessage().contains("Network error"));
-    assertEquals(cause, exception.getCause());
+    assertEquals(
+        List.of("Databricks upload failed", cause),
+        List.of(exception.getMessage(), exception.getCause()));
   }
 
   @Test

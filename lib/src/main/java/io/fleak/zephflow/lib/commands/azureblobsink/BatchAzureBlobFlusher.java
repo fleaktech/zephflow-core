@@ -22,6 +22,7 @@ import io.fleak.zephflow.api.execution.EffectOutcome;
 import io.fleak.zephflow.api.execution.ExecutionStoppedException;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.FleakErrorText;
 import io.fleak.zephflow.lib.commands.sink.AbstractBufferedFlusher;
 import io.fleak.zephflow.lib.commands.sink.BlobFileWriter;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
@@ -42,6 +43,7 @@ import java.util.Map;
 import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.commons.lang3.tuple.Pair;
 
 /**
@@ -185,9 +187,16 @@ public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakDa
     }
   }
 
+  @Override
+  public String describeFailure(Throwable failure) {
+    return FleakErrorText.of(failure).orElseGet(() -> uploadFailed(failure));
+  }
+
   /** The Azure error code and HTTP status when the service answered, never its message. */
-  private static String uploadFailed(RuntimeException failure) {
-    if (!(failure instanceof BlobStorageException serviceFailure)) {
+  private static String uploadFailed(Throwable failure) {
+    BlobStorageException serviceFailure =
+        ExceptionUtils.throwableOfType(failure, BlobStorageException.class);
+    if (serviceFailure == null) {
       return UPLOAD_FAILED;
     }
     BlobErrorCode code = serviceFailure.getErrorCode();

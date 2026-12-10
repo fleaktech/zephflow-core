@@ -740,4 +740,65 @@ class KafkaSinkFlusherTest {
         List.of(result.errorOutputList(), unconfirmed.getMessage()));
     deferredFlusher.close();
   }
+
+  @Test
+  void anUnreachableBrokerOnAnOrdinaryFlushNamesNoBroker() {
+    when(mockProducer.partitionsFor(topic))
+        .thenThrow(
+            new TimeoutException(
+                "Topic collector-topic not present in metadata after 60000 ms;"
+                    + " bootstrap kafka-1.collector.internal.example:9092"));
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class,
+            () ->
+                storeForwardFlusher()
+                    .flush(createPreparedEvents(testEvents.subList(0, 1)), TEST_METRIC_TAGS));
+
+    assertEquals("Kafka broker could not be reached (REQUEST_TIMED_OUT)", failure.getMessage());
+  }
+
+  @Test
+  void aSendThatTimesOutOnAnOrdinaryFlushNamesNoBroker() {
+    when(mockProducer.partitionsFor(topic))
+        .thenReturn(List.of(new PartitionInfo(topic, 0, null, null, null)));
+    when(mockProducer.send(any(ProducerRecord.class)))
+        .thenReturn(CompletableFuture.failedFuture(new TimeoutException(EXPIRED)));
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class,
+            () ->
+                storeForwardFlusher()
+                    .flush(createPreparedEvents(testEvents.subList(0, 1)), TEST_METRIC_TAGS));
+
+    assertEquals("Kafka send failed (REQUEST_TIMED_OUT)", failure.getMessage());
+  }
+
+  @Test
+  void anUnreachableBrokerOnADeferredFlushNamesNoBroker() {
+    when(mockProducer.partitionsFor(topic))
+        .thenThrow(new TimeoutException("bootstrap kafka-1.collector.internal.example:9092"));
+    KafkaSinkFlusher deferred =
+        new KafkaSinkFlusher(
+            mockProducer,
+            topic,
+            mockSerializer,
+            null,
+            mockDeliveredCountCounter,
+            mockDeliveredSizeCounter,
+            mockAsyncErrorCounter,
+            false,
+            true,
+            failure -> failure instanceof TimeoutException,
+            false);
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class,
+            () -> deferred.flush(createPreparedEvents(testEvents.subList(0, 1)), TEST_METRIC_TAGS));
+
+    assertEquals("Kafka broker could not be reached (REQUEST_TIMED_OUT)", failure.getMessage());
+  }
 }

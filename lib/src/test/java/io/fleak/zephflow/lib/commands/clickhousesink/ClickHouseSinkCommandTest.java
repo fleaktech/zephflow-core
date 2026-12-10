@@ -17,6 +17,7 @@ import static io.fleak.zephflow.lib.utils.JsonUtils.OBJECT_MAPPER;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
@@ -148,5 +149,41 @@ class ClickHouseSinkCommandTest {
               return i;
             });
     assertEquals(SOURCE_EVENTS.size(), rows);
+  }
+
+  @Test
+  void aFailedInsertNamesTheClickHouseErrorCodeInsteadOfTheServerMessage() {
+    String droppedTable = "dropped_table";
+    executeSQL(
+        List.of(
+            "CREATE TABLE "
+                + DATABASE
+                + "."
+                + droppedTable
+                + " (num UInt64) ENGINE = MergeTree() ORDER BY num"));
+    ClickHouseSinkCommand command =
+        (ClickHouseSinkCommand)
+            new ClickHouseSinkCommandFactory().createCommand("test-node", JOB_CONTEXT);
+    ClickHouseSinkDto.Config config =
+        ClickHouseSinkDto.Config.builder()
+            .endpoint(
+                "http://"
+                    + clickHouseContainer.getHost()
+                    + ":"
+                    + clickHouseContainer.getMappedPort(8123))
+            .database(DATABASE)
+            .table(droppedTable)
+            .credentialId("clickhouse_credentials")
+            .build();
+    command.parseAndValidateArg(OBJECT_MAPPER.convertValue(config, new TypeReference<>() {}));
+    command.initialize(new MetricClientProvider.NoopMetricClientProvider());
+    executeSQL(List.of("DROP TABLE " + DATABASE + "." + droppedTable));
+    RecordFleakData record = SOURCE_EVENTS.getFirst();
+
+    var result = command.writeToSink(List.of(record), "test_user", command.getExecutionContext());
+
+    assertEquals(
+        List.of(new ErrorOutput(record, "ClickHouse insert failed (ClickHouse code 60, HTTP 404)")),
+        result.getFailureEvents());
   }
 }

@@ -43,6 +43,8 @@ public class ElasticsearchSinkFlusher
 
   private static final String BULK_FAILED = "Elasticsearch bulk request failed";
 
+  private static final String UNREADABLE_RESPONSE = "Elasticsearch returned an unreadable response";
+
   private final String host;
   private final String index;
   private final String authHeader;
@@ -125,8 +127,7 @@ public class ElasticsearchSinkFlusher
     try {
       bulkResponse = OBJECT_MAPPER.readTree(response.body());
     } catch (IOException unreadable) {
-      throw new DestinationFailureException(
-          "Elasticsearch returned an unreadable response", unreadable, List.of());
+      throw new DestinationFailureException(UNREADABLE_RESPONSE, unreadable, List.of());
     }
     JsonNode items = bulkResponse.path("items");
     if (items.size() != docs.size()) {
@@ -218,7 +219,12 @@ public class ElasticsearchSinkFlusher
       return failedBulkResponse(preparedInputEvents, response, hooks != null);
     }
 
-    JsonNode bulkResponse = OBJECT_MAPPER.readTree(response.body());
+    JsonNode bulkResponse;
+    try {
+      bulkResponse = OBJECT_MAPPER.readTree(response.body());
+    } catch (IOException unreadable) {
+      throw new IllegalStateException(UNREADABLE_RESPONSE, unreadable);
+    }
     return hooks != null
         ? boundedItems(preparedInputEvents, bulkResponse, payload.docBytes())
         : ordinaryBulkResult(preparedInputEvents, bulkResponse, payload);

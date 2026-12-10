@@ -449,7 +449,10 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
                 0,
                 0,
                 prepared.rawAndPreparedList().stream()
-                    .map(pair -> new ErrorOutput(pair.getKey(), failure.getMessage()))
+                    .map(
+                        pair ->
+                            new ErrorOutput(
+                                pair.getKey(), context.flusher().describeFailure(failure)))
                     .toList(),
                 EffectOutcome.unknown(prepared.preparedList().size()));
       }
@@ -596,7 +599,7 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
         spillNextBatch = true;
       }
     } catch (TerminationDeadlineException cutShort) {
-      flushResult = failedFlush(preparedInputEvents, cutShort);
+      flushResult = failedFlush(preparedInputEvents, cutShort, cutShort.getMessage());
     } catch (Exception e) {
       // Connectivity failure with store-and-forward enrolled: persist the prepared records to local
       // storage instead of dropping them. Only records that preprocessed successfully are buffered;
@@ -610,7 +613,7 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
             callingUserTag,
             sinkContext);
       }
-      flushResult = failedFlush(preparedInputEvents, e);
+      flushResult = failedFlush(preparedInputEvents, e, sinkContext.flusher().describeFailure(e));
     }
     errorOutputs.addAll(flushResult.errorOutputList);
     sinkContext.sinkOutputCounter().increase(flushResult.successCount, callingUserTag);
@@ -621,11 +624,12 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   }
 
   /** A write that threw failed as a whole: every prepared record is an error. */
-  private FlushResult failedFlush(PreparedInputEvents<T> preparedInputEvents, Exception failure) {
+  private FlushResult failedFlush(
+      PreparedInputEvents<T> preparedInputEvents, Exception failure, String message) {
     log.debug("failed to write to sink", failure);
     List<ErrorOutput> error =
         preparedInputEvents.rawAndPreparedList().stream()
-            .map(pair -> new ErrorOutput(pair.getKey(), failure.getMessage()))
+            .map(pair -> new ErrorOutput(pair.getKey(), message))
             .toList();
     return new FlushResult(0, 0, error);
   }
@@ -691,6 +695,15 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     FlushResult flush(
         final PreparedInputEvents<T> preparedInputEvents, Map<String, String> metricTags)
         throws Exception;
+
+    /**
+     * The text users see on every record of a write that threw {@code failure}. Never the client's
+     * or driver's own message, which can name hosts, buckets, object keys or URLs; a flusher that
+     * knows its provider's error codes overrides this to add them.
+     */
+    default String describeFailure(Throwable failure) {
+      return DestinationErrors.describe(failure);
+    }
 
     /**
      * Synchronous bounded entry; buffered adapters must drain this exact operation before return.

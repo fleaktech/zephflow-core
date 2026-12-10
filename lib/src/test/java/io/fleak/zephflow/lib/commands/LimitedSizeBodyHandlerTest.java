@@ -14,12 +14,17 @@
 package io.fleak.zephflow.lib.commands;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Flow;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -30,7 +35,7 @@ class LimitedSizeBodyHandlerTest {
 
   @BeforeEach
   void setUp() {
-    subscriber = new LimitedSizeBodyHandler.LimitedSizeBodySubscriber(maxSize);
+    subscriber = new LimitedSizeBodyHandler.LimitedSizeBodySubscriber(maxSize, false);
   }
 
   @Test
@@ -71,5 +76,22 @@ class LimitedSizeBodyHandlerTest {
     assertEquals(
         "Response body exceeds max size of " + maxSize + " bytes.",
         exception.getCause().getMessage());
+  }
+
+  @Test
+  void anErrorResponseKeepsTheBodyWithinTheLimitAndStopsReading() {
+    HttpResponse.ResponseInfo errorResponse = mock();
+    when(errorResponse.statusCode()).thenReturn(503);
+    HttpResponse.BodySubscriber<String> errorBody =
+        new LimitedSizeBodyHandler(maxSize).apply(errorResponse);
+
+    Flow.Subscription subscription = mock();
+    errorBody.onSubscribe(subscription);
+    errorBody.onNext(
+        List.of(StandardCharsets.UTF_8.encode("Hello"), StandardCharsets.UTF_8.encode("World!!!")));
+    errorBody.onComplete();
+
+    assertEquals("Hello", errorBody.getBody().toCompletableFuture().join());
+    verify(subscription).cancel();
   }
 }

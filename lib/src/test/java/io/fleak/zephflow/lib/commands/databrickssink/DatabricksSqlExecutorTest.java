@@ -418,6 +418,19 @@ class DatabricksSqlExecutorTest {
   }
 
   @Test
+  void aFailedCopyNamesTheErrorCodeInsteadOfTheServiceMessage() {
+    submit(
+        failure(
+            "42501",
+            "User lacks WRITE FILES on /Volumes/finance/raw/landing at adb-123.azuredatabricks.net"));
+    StatementExecutionException error =
+        assertThrows(StatementExecutionException.class, this::execute);
+    assertEquals(
+        List.of(true, "COPY INTO failed with state FAILED (BAD_REQUEST, SQLSTATE 42501)"),
+        List.of(error.outcomeUnknown(), error.getMessage()));
+  }
+
+  @Test
   void mutatingCanceledDoesNotProveRollbackEvenWithConstraintSqlState() {
     StatementResponse canceled = failure("23001", "[CHECK_CONSTRAINT_VIOLATION] stale error");
     canceled.getStatus().setState(StatementState.CANCELED);

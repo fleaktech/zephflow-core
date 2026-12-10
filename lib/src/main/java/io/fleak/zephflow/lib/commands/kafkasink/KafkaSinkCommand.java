@@ -247,8 +247,8 @@ public class KafkaSinkCommand extends SimpleSinkCommand<RecordFleakData> {
     } catch (Exception e) {
       producer.close(Duration.ZERO);
       throw new IllegalArgumentException(
-          "Failed to reach Kafka broker '%s' for topic '%s'. Check the broker address, credentials, and security/SASL settings."
-              .formatted(config.getBroker(), config.getTopic()),
+          "Failed to reach Kafka broker for topic '%s'. Check the broker address, credentials, and security/SASL settings."
+              .formatted(config.getTopic()),
           e);
     }
   }
