@@ -18,8 +18,12 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+import com.azure.core.http.HttpHeaderName;
+import com.azure.core.http.HttpHeaders;
+import com.azure.core.http.HttpResponse;
 import com.azure.storage.blob.BlobClient;
 import com.azure.storage.blob.BlobContainerClient;
+import com.azure.storage.blob.models.BlobStorageException;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.execution.EffectOutcome;
@@ -301,8 +305,8 @@ class BatchAzureBlobFlusherTest {
             0,
             List.of(
                 new ErrorOutput(BAD, MISSING_RAW),
-                new ErrorOutput(records.get(0), "upload down"),
-                new ErrorOutput(records.get(2), "upload down")),
+                new ErrorOutput(records.get(0), "Azure Blob upload failed"),
+                new ErrorOutput(records.get(2), "Azure Blob upload failed")),
             EffectOutcome.counted(2, 0, 1, 2, 1, REASON)),
         result);
     verify(container, times(1)).getBlobClient(anyString());
@@ -328,5 +332,49 @@ class BatchAzureBlobFlusherTest {
                 EffectOutcome.counted(2, 0, 1, 2, 1, REASON)),
             stop),
         List.of(thrown.result(), thrown.getCause()));
+  }
+
+  private static BlobStorageException containerNotFound() {
+    HttpResponse response = mock(HttpResponse.class);
+    when(response.getStatusCode()).thenReturn(404);
+    when(response.getHeaders())
+        .thenReturn(
+            new HttpHeaders()
+                .set(HttpHeaderName.fromString("x-ms-error-code"), "ContainerNotFound"));
+    return new BlobStorageException(
+        "Status code 404, The specified container does not exist at"
+            + " https://collector.blob.core.windows.net/logs/2026/12/09/blob.txt",
+        response,
+        null);
+  }
+
+  @Test
+  void anUploadFailureWithARejectedRecordNamesTheAzureErrorCodeInsteadOfItsMessage() {
+    uploadsFailWith(containerNotFound());
+    BatchAzureBlobFlusher sink = unbounded(TEXT_LINE, 3);
+
+    DestinationFailureException thrown =
+        assertThrows(
+            DestinationFailureException.class,
+            () -> sink.flushNow(events(twoLinesAndOneBad()), Map.of()));
+
+    assertEquals("Azure Blob upload failed (ContainerNotFound, HTTP 404)", thrown.getMessage());
+  }
+
+  @Test
+  void aBoundedUploadFailureNamesTheAzureErrorCodeInsteadOfItsMessage() throws Exception {
+    uploadsFailWith(containerNotFound());
+    List<RecordFleakData> records = twoLinesAndOneBad();
+
+    SimpleSinkCommand.FlushResult result =
+        bounded().flushBounded(events(records), Map.of(), BOUNDED_HOOKS);
+
+    String failed = "Azure Blob upload failed (ContainerNotFound, HTTP 404)";
+    assertEquals(
+        List.of(
+            new ErrorOutput(BAD, MISSING_RAW),
+            new ErrorOutput(records.get(0), failed),
+            new ErrorOutput(records.get(2), failed)),
+        result.errorOutputList());
   }
 }

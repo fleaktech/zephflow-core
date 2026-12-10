@@ -41,7 +41,9 @@ class S3DestinationFailureClassifierTest {
     failures.put(
         "wrapped",
         new DestinationFailureException(
-            new CompletionException(SdkClientException.create("down")), List.of()));
+            "S3 upload failed",
+            new CompletionException(SdkClientException.create("down")),
+            List.of()));
     failures.put(
         "temp file",
         new BatchS3Flusher.TempFileWriteException(new IOException("No space left on device")));

@@ -14,6 +14,8 @@
 package io.fleak.zephflow.lib.commands.azureblobsink;
 
 import com.azure.storage.blob.BlobContainerClient;
+import com.azure.storage.blob.models.BlobErrorCode;
+import com.azure.storage.blob.models.BlobStorageException;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.execution.EffectOutcome;
@@ -23,6 +25,7 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sink.AbstractBufferedFlusher;
 import io.fleak.zephflow.lib.commands.sink.BlobFileWriter;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
+import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
 import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
@@ -50,6 +53,7 @@ import org.apache.commons.lang3.tuple.Pair;
 public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakData> {
 
   private static final String VALIDATION_REASON = "azure_blob_record_validation";
+  private static final String UPLOAD_FAILED = "Azure Blob upload failed";
 
   private final BlobContainerClient containerClient;
   private final String blobNamePrefix;
@@ -171,15 +175,24 @@ public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakDa
       if (rejected.isEmpty()) {
         throw failure;
       }
+      String message = uploadFailed(failure);
       if (boundedHooks == null) {
-        throw new DestinationFailureException(failure, rejected);
+        throw new DestinationFailureException(message, failure, rejected);
       }
       List<ErrorOutput> errors = new ArrayList<>(rejected);
-      prepared
-          .valid()
-          .forEach(pair -> errors.add(new ErrorOutput(pair.getLeft(), failure.getMessage())));
+      prepared.valid().forEach(pair -> errors.add(new ErrorOutput(pair.getLeft(), message)));
       return unsent(validCount, errors, rejected.size());
     }
+  }
+
+  /** The Azure error code and HTTP status when the service answered, never its message. */
+  private static String uploadFailed(RuntimeException failure) {
+    if (!(failure instanceof BlobStorageException serviceFailure)) {
+      return UPLOAD_FAILED;
+    }
+    BlobErrorCode code = serviceFailure.getErrorCode();
+    return DestinationErrors.describe(
+        UPLOAD_FAILED, code == null ? null : code.toString(), serviceFailure.getStatusCode());
   }
 
   private static void deleteAll(List<File> files) {

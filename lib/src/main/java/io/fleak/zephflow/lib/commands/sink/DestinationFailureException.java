@@ -20,13 +20,15 @@ import lombok.Getter;
 /**
  * A send that failed because of the destination, after the flusher already found records that fail
  * on their own content. Store-and-forward keeps the batch's other records and reports these errors.
+ * The message reaches users, so it is a fixed sentence that never copies the cause's text.
  */
 @Getter
 public class DestinationFailureException extends RuntimeException {
   private final List<ErrorOutput> recordErrors;
 
-  public DestinationFailureException(Throwable cause, List<ErrorOutput> recordErrors) {
-    super(cause.getMessage(), cause);
+  public DestinationFailureException(
+      String message, Throwable cause, List<ErrorOutput> recordErrors) {
+    super(message, cause);
     this.recordErrors = List.copyOf(recordErrors);
   }
 }

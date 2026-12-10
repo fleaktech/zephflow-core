@@ -233,7 +233,7 @@ public class ZerobusSinkFlusher implements Flusher<Map<String, Object>> {
     try {
       return flush(preparedInputEvents, metricTags);
     } catch (RuntimeException failure) {
-      throw new DestinationFailureException(failure, List.of());
+      throw new DestinationFailureException("Zerobus write failed", failure, List.of());
     }
   }
 

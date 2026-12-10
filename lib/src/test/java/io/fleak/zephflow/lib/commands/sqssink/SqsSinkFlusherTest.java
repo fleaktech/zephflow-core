@@ -33,6 +33,8 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
+import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.*;
 
@@ -185,9 +187,10 @@ class SqsSinkFlusherTest {
 
     SimpleSinkCommand.FlushResult result = flusher.flush(preparedInputEvents, Map.of());
 
-    assertEquals(0, result.successCount());
-    assertEquals(1, result.errorOutputList().size());
-    assertTrue(result.errorOutputList().get(0).errorMessage().contains("SQS client error"));
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0, 0, List.of(new ErrorOutput(record, "SQS send failed"))),
+        result);
   }
 
   @Test
@@ -200,7 +203,7 @@ class SqsSinkFlusherTest {
             DestinationFailureException.class, () -> flusher.flushNow(prepared("a"), Map.of()));
 
     assertEquals(
-        new Failure("Connection refused", List.of()),
+        new Failure("SQS send failed", List.of()),
         new Failure(failure.getMessage(), failure.getRecordErrors()));
   }
 
@@ -222,10 +225,8 @@ class SqsSinkFlusherTest {
 
     assertEquals(
         new Failure(
-            "SQS batch send failed: InternalError - failed",
-            List.of(
-                new ErrorOutput(
-                    event("b"), "SQS batch send failed: InvalidMessageContents - failed"))),
+            "SQS send failed (InternalError)",
+            List.of(new ErrorOutput(event("b"), "SQS send failed (InvalidMessageContents)"))),
         new Failure(failure.getMessage(), failure.getRecordErrors()));
   }
 
@@ -244,9 +245,7 @@ class SqsSinkFlusherTest {
         new SimpleSinkCommand.FlushResult(
             1,
             "{\"data\":\"a\"}".length(),
-            List.of(
-                new ErrorOutput(
-                    event("b"), "SQS batch send failed: InvalidMessageContents - failed"))),
+            List.of(new ErrorOutput(event("b"), "SQS send failed (InvalidMessageContents)"))),
         result);
   }
 
@@ -259,7 +258,7 @@ class SqsSinkFlusherTest {
 
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            0, 0, List.of(new ErrorOutput(event("a"), "SQS client error: batch too long"))),
+            0, 0, List.of(new ErrorOutput(event("a"), "SQS send failed"))),
         result);
   }
 
@@ -345,8 +344,8 @@ class SqsSinkFlusherTest {
             1,
             600_000,
             List.of(
-                new ErrorOutput(event("b"), "SQS client error: Connection refused"),
-                new ErrorOutput(event("c"), "SQS client error: Connection refused"))),
+                new ErrorOutput(event("b"), "SQS send failed"),
+                new ErrorOutput(event("c"), "SQS send failed"))),
         result);
     verify(sqsClient, times(2)).sendMessageBatch(any(SendMessageBatchRequest.class));
   }
@@ -438,7 +437,7 @@ class SqsSinkFlusherTest {
 
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            1, 600_000, List.of(new ErrorOutput(event("a"), "SQS client error: batch too long"))),
+            1, 600_000, List.of(new ErrorOutput(event("a"), "SQS send failed"))),
         result);
   }
 
@@ -462,7 +461,7 @@ class SqsSinkFlusherTest {
                     withBodies(Map.of("a", 600_000, "b", 600_000), "a", "b"), Map.of()));
 
     assertEquals(
-        new Failure("SQS batch send failed: InternalError - failed", List.of()),
+        new Failure("SQS send failed (InternalError)", List.of()),
         new Failure(failure.getMessage(), failure.getRecordErrors()));
     verify(sqsClient, times(1)).sendMessageBatch(any(SendMessageBatchRequest.class));
   }
@@ -484,7 +483,7 @@ class SqsSinkFlusherTest {
         new SimpleSinkCommand.FlushResult(
             1,
             600_000,
-            List.of(new ErrorOutput(event("a"), "SQS client error: batch too long")),
+            List.of(new ErrorOutput(event("a"), "SQS send failed")),
             new EffectOutcome(
                 2L,
                 1L,
@@ -516,8 +515,8 @@ class SqsSinkFlusherTest {
             1,
             600_000,
             List.of(
-                new ErrorOutput(event("b"), "SQS client error: response lost"),
-                new ErrorOutput(event("c"), "SQS client error: response lost")),
+                new ErrorOutput(event("b"), "SQS send failed"),
+                new ErrorOutput(event("c"), "SQS send failed")),
             new EffectOutcome(
                 2L,
                 1L,
@@ -698,5 +697,69 @@ class SqsSinkFlusherTest {
     assertEquals(1L, failure.result().effectOutcome().notAttemptedCount());
     assertEquals(0L, failure.result().effectOutcome().unknownCount());
     verifyNoInteractions(sqsClient);
+  }
+
+  private static SqsException sqsAccessDenied() {
+    String detail =
+        "User: arn:aws:iam::123456789012:user/collector is not authorized to perform:"
+            + " sqs:sendmessage on resource: arn:aws:sqs:us-east-1:123456789012:collector-queue";
+    return (SqsException)
+        SqsException.builder()
+            .message(detail)
+            .statusCode(403)
+            .awsErrorDetails(
+                AwsErrorDetails.builder().errorCode("AccessDenied").errorMessage(detail).build())
+            .build();
+  }
+
+  @Test
+  void flushNowNamesTheAwsErrorCodeAndStatusInsteadOfTheSqsMessage() {
+    when(sqsClient.sendMessageBatch(any(SendMessageBatchRequest.class)))
+        .thenThrow(sqsAccessDenied());
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class, () -> flusher.flushNow(prepared("a"), Map.of()));
+
+    assertEquals(
+        new Failure("SQS send failed (AccessDenied, HTTP 403)", List.of()),
+        new Failure(failure.getMessage(), failure.getRecordErrors()));
+  }
+
+  @Test
+  void flushReportsTheEntryErrorCodeInsteadOfTheSqsMessage() {
+    when(sqsClient.sendMessageBatch(any(SendMessageBatchRequest.class)))
+        .thenReturn(
+            SendMessageBatchResponse.builder()
+                .failed(
+                    BatchResultErrorEntry.builder()
+                        .id("0")
+                        .code("InternalError")
+                        .message(
+                            "Internal error at sqs.collector.internal.example for queue"
+                                + " 123456789012/collector-queue")
+                        .senderFault(false)
+                        .build())
+                .build());
+
+    SimpleSinkCommand.FlushResult result = flusher.flush(prepared("a"), Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0, 0, List.of(new ErrorOutput(event("a"), "SQS send failed (InternalError)"))),
+        result);
+  }
+
+  @Test
+  void boundedFlushNamesNoHostWhenSqsCannotBeReached() {
+    when(sqsClient.sendMessageBatch(any(SendMessageBatchRequest.class)))
+        .thenThrow(
+            SdkClientException.create(
+                "Unable to execute HTTP request: Connect to sqs.collector.internal.example:443"
+                    + " [sqs.collector.internal.example/203.0.113.8] failed"));
+
+    SimpleSinkCommand.FlushResult result = flusher.flushBounded(prepared("a"), Map.of(), hooks());
+
+    assertEquals(List.of(new ErrorOutput(event("a"), "SQS send failed")), result.errorOutputList());
   }
 }

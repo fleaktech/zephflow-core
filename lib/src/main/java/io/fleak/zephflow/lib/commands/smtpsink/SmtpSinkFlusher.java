@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.commands.smtpsink;
 
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
 import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import jakarta.mail.AuthenticationFailedException;
@@ -29,6 +30,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.tuple.Pair;
 import org.eclipse.angus.mail.smtp.SMTPAddressFailedException;
@@ -103,12 +105,52 @@ public class SmtpSinkFlusher implements SimpleSinkCommand.Flusher<PreparedEmail>
         totalSize += messageSizeBytes(email);
       } catch (Exception e) {
         if (!(e instanceof MessagingException rejection) || !isAboutTheEmail(rejection)) {
-          throw new DestinationFailureException(e, errorOutputs);
+          throw new DestinationFailureException(destinationFailed(e), e, errorOutputs);
         }
-        errorOutputs.add(new ErrorOutput(pair.getKey(), e.getMessage()));
+        errorOutputs.add(new ErrorOutput(pair.getKey(), emailRejected(rejection)));
       }
     }
     return new SimpleSinkCommand.FlushResult(sentCount, totalSize, errorOutputs);
+  }
+
+  private static String sendFailed(Exception failure) {
+    if (failure instanceof MessagingException rejection && isAboutTheEmail(rejection)) {
+      return emailRejected(rejection);
+    }
+    return destinationFailed(failure);
+  }
+
+  private static String destinationFailed(Exception failure) {
+    if (failure instanceof AuthenticationFailedException) {
+      return "SMTP server refused the login";
+    }
+    return DestinationErrors.describe("SMTP send failed", replyCode(failure));
+  }
+
+  private static String emailRejected(MessagingException rejection) {
+    return DestinationErrors.describe("SMTP server rejected the email", replyCode(rejection));
+  }
+
+  /** The first SMTP reply code in the failure's chain, such as {@code SMTP 550}, or null. */
+  private static String replyCode(Exception failure) {
+    if (!(failure instanceof MessagingException messagingFailure)) {
+      return null;
+    }
+    return chain(messagingFailure).stream()
+        .map(SmtpSinkFlusher::returnCode)
+        .filter(Objects::nonNull)
+        .findFirst()
+        .map(code -> "SMTP " + code)
+        .orElse(null);
+  }
+
+  private static Integer returnCode(Exception reply) {
+    return switch (reply) {
+      case SMTPSendFailedException sendFailure -> sendFailure.getReturnCode();
+      case SMTPAddressFailedException addressFailure -> addressFailure.getReturnCode();
+      case SMTPSenderFailedException senderFailure -> senderFailure.getReturnCode();
+      default -> null;
+    };
   }
 
   private static boolean isAboutTheEmail(MessagingException failure) {
@@ -178,14 +220,21 @@ public class SmtpSinkFlusher implements SimpleSinkCommand.Flusher<PreparedEmail>
     for (int i = 0; i < emails.size(); i++) {
       PreparedEmail email = emails.get(i);
       RecordFleakData rawEvent = rawAndPrepared.get(i).getKey();
+      MimeMessage message;
       try {
-        MimeMessage message = createMimeMessage(email);
+        message = createMimeMessage(email);
+      } catch (Exception e) {
+        if (!bounded) log.error("Failed to build email to {}", email.to(), e);
+        errorOutputs.add(new ErrorOutput(rawEvent, e.getMessage()));
+        continue;
+      }
+      try {
         Transport.send(message, username, password);
         sentCount++;
         totalSize += messageSizeBytes(email);
       } catch (Exception e) {
         if (!bounded) log.error("Failed to send email to {}", email.to(), e);
-        errorOutputs.add(new ErrorOutput(rawEvent, e.getMessage()));
+        errorOutputs.add(new ErrorOutput(rawEvent, sendFailed(e)));
       }
     }
 
