@@ -18,6 +18,7 @@ import static io.fleak.zephflow.lib.utils.MiscUtils.threadSleep;
 import io.fleak.zephflow.api.*;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.NodeExecutionException;
+import io.fleak.zephflow.lib.commands.filedecode.UnitRun;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
@@ -61,9 +62,16 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     Fetcher.Committer committer = fetcher.committer();
 
     DlqWriter dlqWriter = sourceInitializedConfig.dlqWriter();
-    RawDataSampler<T> rawDataSampler = createRawDataSampler(encoder, converter);
+    boolean batchEmitting = converter instanceof BatchEmittingConverter<T>;
+    RawDataSampler<T> rawDataSampler =
+        batchEmitting ? RawDataSampler.noOp() : createRawDataSampler(encoder);
+    RawDataSampler<RecordFleakData> recordSampler =
+        batchEmitting
+            ? createRawDataSampler(new RecordJsonEncoder(UnitRun.MAX_RECORD_ENTRY_BYTES))
+            : RawDataSampler.noOp();
     try {
       rawDataSampler.open();
+      recordSampler.open();
       int sleep = SLEEP_INIT;
       while (!finished.get()) {
         // Also runs while input is idle, so delivered positions do not wait for the next record
@@ -93,7 +101,8 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         rawDataSampler.maybeSample(fetchedData);
 
         if (converter instanceof BatchEmittingConverter<T> batching) {
-          emitEach(fetchedData, batching, sourceInitializedConfig, sourceEventAcceptor);
+          emitEach(
+              fetchedData, batching, sourceInitializedConfig, sourceEventAcceptor, recordSampler);
           continue;
         }
 
@@ -112,6 +121,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     } finally {
       try {
         rawDataSampler.close();
+        recordSampler.close();
       } catch (Exception e) {
         log.debug("failed to close raw data sampler", e);
       }
@@ -178,12 +188,14 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       List<T> fetchedData,
       BatchEmittingConverter<T> converter,
       SourceExecutionContext<T> context,
-      SourceEventAcceptor sourceEventAcceptor) {
+      SourceEventAcceptor sourceEventAcceptor,
+      RawDataSampler<RecordFleakData> recordSampler) {
     Fetcher.Committer committer = context.fetcher().committer();
     BatchEmittingConverter.Emitter emitter =
         new BatchEmittingConverter.Emitter() {
           @Override
           public void accept(List<RecordFleakData> batch) {
+            recordSampler.maybeSample(batch);
             try {
               sourceEventAcceptor.accept(batch);
             } catch (PipelineTerminatedException e) {
@@ -408,11 +420,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     super.terminate();
   }
 
-  static int samplesPerInterval(RawDataConverter<?> converter) {
-    return converter instanceof BatchEmittingConverter<?> ? 1 : RawDataSampler.SAMPLES_PER_INTERVAL;
-  }
-
-  RawDataSampler<T> createRawDataSampler(RawDataEncoder<T> encoder, RawDataConverter<T> converter) {
+  <E> RawDataSampler<E> createRawDataSampler(RawDataEncoder<E> encoder) {
     JobContext.DlqConfig dlqConfig = jobContext.getDlqConfig();
     if (dlqConfig == null
         || Boolean.TRUE.equals(
@@ -421,14 +429,17 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     }
     long sampleIntervalMs = getSampleIntervalMs(dlqConfig);
     String keyPrefix = (String) jobContext.getOtherProperties().get(JobContext.DATA_KEY_PREFIX);
-    DlqWriter sampleWriter = DlqWriterFactory.createSampleWriter(dlqConfig, keyPrefix);
     return new RawDataSampler<>(
         encoder,
-        sampleWriter,
+        createSampleWriter(dlqConfig, keyPrefix),
         nodeId,
         sampleIntervalMs,
-        samplesPerInterval(converter),
+        RawDataSampler.SAMPLES_PER_INTERVAL,
         RawDataSampler.THREAD_LOCAL_RANDOM);
+  }
+
+  DlqWriter createSampleWriter(JobContext.DlqConfig dlqConfig, String keyPrefix) {
+    return DlqWriterFactory.createSampleWriter(dlqConfig, keyPrefix);
   }
 
   private static long getSampleIntervalMs(JobContext.DlqConfig dlqConfig) {

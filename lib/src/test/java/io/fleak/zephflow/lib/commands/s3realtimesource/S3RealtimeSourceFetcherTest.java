@@ -20,7 +20,10 @@ import static org.mockito.Mockito.*;
 
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
+import io.fleak.zephflow.lib.dlq.DlqMetadata;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
+import io.fleak.zephflow.lib.serdes.SerializedEvent;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -30,6 +33,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.sqs.SqsClient;
@@ -151,6 +155,27 @@ class S3RealtimeSourceFetcherTest {
     assertTrue(result.isEmpty());
     verify(sqsClient).deleteMessage(deleteFor("receipt-1"));
     verifyNoInteractions(dlqWriter, deserializeFailureCounter);
+  }
+
+  @Test
+  void notificationFailuresAreFlagged() {
+    String retried = objectCreated("b", "k.json");
+    stubReceive(
+        message("msg-1", "receipt-1", 1, "not-json"),
+        message("msg-2", "receipt-2", 1, PLAIN_JSON),
+        message("msg-3", "receipt-3", MAX_RETRIES + 1, retried));
+
+    assertTrue(fetcher.fetch().isEmpty());
+
+    ArgumentCaptor<SerializedEvent> written = ArgumentCaptor.forClass(SerializedEvent.class);
+    verify(dlqWriter, times(3)).writeToDlq(anyLong(), written.capture(), any(), eq("nodeId"));
+    List<String> bodies = List.of("not-json", PLAIN_JSON, retried);
+    for (int i = 0; i < 3; i++) {
+      SerializedEvent entry = written.getAllValues().get(i);
+      assertEquals("msg-" + (i + 1), new String(entry.key(), StandardCharsets.UTF_8));
+      assertEquals(bodies.get(i), new String(entry.value(), StandardCharsets.UTF_8));
+      assertEquals(DlqMetadata.SOURCE_DATA_FLAG, entry.metadata());
+    }
   }
 
   @Test

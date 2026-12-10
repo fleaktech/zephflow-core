@@ -24,9 +24,13 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.NodeExecutionException;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -39,9 +43,12 @@ class SimpleSourceCommandBatchEmittingTest {
 
   private final List<String> events = new ArrayList<>();
   private final List<DlqEntry> dlq = new ArrayList<>();
+  private final List<Map<String, String>> dlqMetadata = new ArrayList<>();
   private Fetcher<String> fetcher;
   private DlqWriter dlqWriter;
-  private RawDataSampler<String> sampler;
+  private DlqWriter sampleWriter;
+  private final List<SerializedEvent> samples = new ArrayList<>();
+  private final List<String> sampleNodes = new ArrayList<>();
   private SourceEventAcceptor acceptor;
   private TestSource source;
 
@@ -92,6 +99,7 @@ class SimpleSourceCommandBatchEmittingTest {
             invocation -> {
               SerializedEvent raw = invocation.getArgument(1);
               String error = invocation.getArgument(2);
+              dlqMetadata.add(raw.metadata());
               dlq.add(
                   new DlqEntry(
                       raw.key() == null ? null : new String(raw.key()),
@@ -102,8 +110,15 @@ class SimpleSourceCommandBatchEmittingTest {
             })
         .when(dlqWriter)
         .writeToDlq(anyLong(), any(), anyString(), anyString());
-    //noinspection unchecked
-    sampler = mock(RawDataSampler.class);
+    sampleWriter = mock(DlqWriter.class);
+    doAnswer(
+            invocation -> {
+              samples.add(invocation.getArgument(1));
+              sampleNodes.add(invocation.getArgument(3));
+              return null;
+            })
+        .when(sampleWriter)
+        .writeToDlq(anyLong(), any(), anyString(), anyString());
     acceptor = mock(SourceEventAcceptor.class);
     doAnswer(
             invocation -> {
@@ -133,8 +148,50 @@ class SimpleSourceCommandBatchEmittingTest {
             "ack b",
             "commit"),
         events);
-    verify(sampler).maybeSample(List.of("a", "b"));
+    assertEquals(
+        Set.of("{\"id\":\"a-1\"}", "{\"id\":\"a-2\"}", "{\"id\":\"b-1\"}", "{\"id\":\"b-2\"}"),
+        sampleValues(0, samples.size()));
+    assertEquals(4, samples.size());
     assertEquals(List.of(), dlq);
+  }
+
+  private Set<String> sampleValues(int from, int to) {
+    Set<String> values = new HashSet<>();
+    for (SerializedEvent sample : samples.subList(from, to)) {
+      assertNull(sample.metadata());
+      values.add(new String(sample.value(), StandardCharsets.UTF_8));
+    }
+    return values;
+  }
+
+  @Test
+  void samplesEmittedRecordsNotTheFetchedMessage() {
+    when(fetcher.fetch()).thenReturn(List.of("m"));
+    when(fetcher.isExhausted()).thenReturn(true);
+    RecordFleakData oversized =
+        (RecordFleakData) FleakData.wrap(Map.of("id", "big", "s", "\u00e9".repeat(70_000)));
+    List<RecordFleakData> first =
+        List.of(record("f1"), record("f2"), oversized, record("f3"), record("f4"));
+    List<RecordFleakData> second =
+        IntStream.rangeClosed(1, 10).mapToObj(i -> record("s" + i)).toList();
+
+    run(
+        converter(
+            (sourceRecord, emitter) -> {
+              emitter.accept(first);
+              emitter.accept(second);
+            }));
+
+    assertEquals(9, samples.size());
+    assertEquals(
+        Set.of("{\"id\":\"f1\"}", "{\"id\":\"f2\"}", "{\"id\":\"f3\"}", "{\"id\":\"f4\"}"),
+        sampleValues(0, 4));
+    Set<String> fromSecond = sampleValues(4, 9);
+    assertEquals(5, fromSecond.size());
+    Set<String> secondJson = new HashSet<>();
+    second.forEach(r -> secondJson.add("{\"id\":\"" + r.unwrap().get("id") + "\"}"));
+    assertTrue(secondJson.containsAll(fromSecond), fromSecond.toString());
+    assertEquals(List.of(NODE_ID), sampleNodes.stream().distinct().toList());
   }
 
   @Test
@@ -237,6 +294,7 @@ class SimpleSourceCommandBatchEmittingTest {
     assertEquals(List.of("ack a", "commit", "accept b", "ack b", "commit"), events);
     assertEquals(
         List.of(new DlqEntry(null, "a", "java.lang.IllegalStateException: bug", NODE_ID)), dlq);
+    assertEquals(List.of(Map.of("encodedFrom", "a")), dlqMetadata);
   }
 
   @Test
@@ -389,7 +447,7 @@ class SimpleSourceCommandBatchEmittingTest {
   }
 
   private static SerializedEvent encoded(String sourceRecord) {
-    return new SerializedEvent(null, sourceRecord.getBytes(), null);
+    return new SerializedEvent(null, sourceRecord.getBytes(), Map.of("encodedFrom", sourceRecord));
   }
 
   private static RecordFleakData record(String id) {
@@ -400,7 +458,11 @@ class SimpleSourceCommandBatchEmittingTest {
     private final SourceExecutionContext<String> context;
 
     TestSource(SourceExecutionContext<String> context) {
-      super(NODE_ID, mock(JobContext.class), mock(ConfigParser.class), mock(ConfigValidator.class));
+      super(
+          NODE_ID,
+          JobContext.builder().dlqConfig(JobContext.S3DlqConfig.builder().build()).build(),
+          mock(ConfigParser.class),
+          mock(ConfigValidator.class));
       this.context = context;
     }
 
@@ -424,9 +486,8 @@ class SimpleSourceCommandBatchEmittingTest {
     }
 
     @Override
-    RawDataSampler<String> createRawDataSampler(
-        RawDataEncoder<String> encoder, RawDataConverter<String> converter) {
-      return sampler;
+    DlqWriter createSampleWriter(JobContext.DlqConfig dlqConfig, String keyPrefix) {
+      return sampleWriter;
     }
   }
 }

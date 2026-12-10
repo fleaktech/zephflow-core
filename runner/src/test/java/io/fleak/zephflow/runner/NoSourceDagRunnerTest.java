@@ -1628,6 +1628,246 @@ class NoSourceDagRunnerTest {
     assertSame(notAcknowledged, thrown.getCause());
   }
 
+  private ScalarCommand scalarFailing(String commandName, ErrorOutput... failures) {
+    ScalarCommand command = mock(ScalarCommand.class);
+    when(command.commandName()).thenReturn(commandName);
+    when(command.getExecutionContext()).thenReturn(mock(ExecutionContext.class));
+    Set<RecordFleakData> failed = Collections.newSetFromMap(new IdentityHashMap<>());
+    Arrays.stream(failures).map(ErrorOutput::inputEvent).forEach(failed::add);
+    when(command.process(anyList(), eq(CALLING_USER), any(ExecutionContext.class)))
+        .thenAnswer(
+            invocation -> {
+              List<RecordFleakData> events = invocation.getArgument(0);
+              return new ScalarCommand.ProcessResult(
+                  new ArrayList<>(events.stream().filter(e -> !failed.contains(e)).toList()),
+                  List.of(failures));
+            });
+    return command;
+  }
+
+  private ScalarCommand scalarThrowing(String commandName) {
+    ScalarCommand command = mock(ScalarCommand.class);
+    when(command.commandName()).thenReturn(commandName);
+    when(command.getExecutionContext()).thenReturn(mock(ExecutionContext.class));
+    when(command.process(anyList(), eq(CALLING_USER), any(ExecutionContext.class)))
+        .thenThrow(new RuntimeException(commandName + " blew up"));
+    return command;
+  }
+
+  private ScalarSinkCommand sinkFailingOnWrite(int write, ErrorOutput failure, boolean earlier) {
+    ScalarSinkCommand sink = mock(ScalarSinkCommand.class);
+    when(sink.commandName()).thenReturn(SINK_CMD_NAME);
+    when(sink.getExecutionContext()).thenReturn(mock(ExecutionContext.class));
+    int[] writes = {0};
+    when(sink.writeToSink(anyList(), eq(CALLING_USER), any(ExecutionContext.class)))
+        .thenAnswer(
+            invocation -> {
+              List<RecordFleakData> events = invocation.getArgument(0);
+              if (++writes[0] != write) {
+                return new ScalarSinkCommand.SinkResult(
+                    events.size(), events.size(), Collections.emptyList());
+              }
+              if (earlier) {
+                var result =
+                    new ScalarSinkCommand.SinkResult(
+                        events.size(), events.size(), Collections.emptyList());
+                result.setEarlierWriteFailureEvents(new ArrayList<>(List.of(failure)));
+                return result;
+              }
+              return new ScalarSinkCommand.SinkResult(
+                  events.size(), events.size() - 1, List.of(failure));
+            });
+    return sink;
+  }
+
+  private static Node<OperatorCommand> node(String id, OperatorCommand command) {
+    return Node.<OperatorCommand>builder().id(id).nodeContent(command).build();
+  }
+
+  private static Edge edge(String from, String to) {
+    return Edge.builder().from(from).to(to).build();
+  }
+
+  private NodeExecutionException runToFailure(
+      List<Edge> fromSource,
+      List<Node<OperatorCommand>> nodes,
+      List<Edge> edges,
+      List<RecordFleakData> input) {
+    NoSourceDagRunner runner =
+        new NoSourceDagRunner(
+            fromSource, new Dag<>(nodes, edges), mockMetricProvider, mockCounters, true);
+    return assertThrows(
+        NodeExecutionException.class, () -> runner.run(input, CALLING_USER, runConfigIncludeAll));
+  }
+
+  private static void assertFailedRecords(
+      List<NodeExecutionException.FailedRecord> expected, NodeExecutionException thrown) {
+    assertEquals(expected, thrown.getFailedRecords());
+    for (int i = 0; i < expected.size(); i++) {
+      assertSame(expected.get(i).record(), thrown.getFailedRecords().get(i).record());
+    }
+  }
+
+  @Test
+  void failuresFromCallsFedBySourceCarryEachRecordsFailure() {
+    RecordFleakData r0 = createEvent("r0");
+    RecordFleakData r1 = createEvent("r1");
+    RecordFleakData r2 = createEvent("r2");
+    List<RecordFleakData> input = List.of(r0, r1, r2);
+
+    NodeExecutionException oneNode =
+        runToFailure(
+            List.of(edge(SOURCE_NODE_ID, NODE_ID_1)),
+            List.of(
+                node(
+                    NODE_ID_1,
+                    scalarFailing(CMD_NAME_1, createError(r2, "m2"), createError(r1, "m1")))),
+            List.of(),
+            input);
+    assertEquals(NODE_ID_1, oneNode.getNodeId());
+    assertEquals("m2", oneNode.getMessage());
+    assertFailedRecords(
+        List.of(
+            new NodeExecutionException.FailedRecord(r2, NODE_ID_1, CMD_NAME_1, "m2"),
+            new NodeExecutionException.FailedRecord(r1, NODE_ID_1, CMD_NAME_1, "m1")),
+        oneNode);
+
+    NodeExecutionException twoNodes =
+        runToFailure(
+            List.of(edge(SOURCE_NODE_ID, NODE_ID_1), edge(SOURCE_NODE_ID, NODE_ID_2)),
+            List.of(
+                node(
+                    NODE_ID_1,
+                    scalarFailing(CMD_NAME_1, createError(r2, "a2"), createError(r1, "a1"))),
+                node(
+                    NODE_ID_2,
+                    scalarFailing(CMD_NAME_2, createError(r0, "b0"), createError(r1, "b1")))),
+            List.of(),
+            input);
+    assertEquals(NODE_ID_1, twoNodes.getNodeId());
+    assertEquals("a2", twoNodes.getMessage());
+    assertFailedRecords(
+        List.of(
+            new NodeExecutionException.FailedRecord(r2, NODE_ID_1, CMD_NAME_1, "a2"),
+            new NodeExecutionException.FailedRecord(r1, NODE_ID_1, CMD_NAME_1, "a1"),
+            new NodeExecutionException.FailedRecord(r0, NODE_ID_2, CMD_NAME_2, "b0")),
+        twoNodes);
+
+    NodeExecutionException claimed =
+        runToFailure(
+            List.of(edge(SOURCE_NODE_ID, NODE_ID_1), edge(SOURCE_NODE_ID, SINK_ID)),
+            List.of(
+                node(NODE_ID_1, scalarFailing(CMD_NAME_1)),
+                node(SINK_ID, sinkFailingOnWrite(2, createError(r1, "flush failed"), true))),
+            List.of(edge(NODE_ID_1, SINK_ID)),
+            input);
+    assertEquals(SINK_ID, claimed.getNodeId());
+    assertEquals("flush failed", claimed.getMessage());
+    assertFailedRecords(
+        List.of(
+            new NodeExecutionException.FailedRecord(r1, SINK_ID, SINK_CMD_NAME, "flush failed")),
+        claimed);
+  }
+
+  @Test
+  void failureFurtherDownCarriesNoRecords() {
+    RecordFleakData r0 = createEvent("r0");
+    RecordFleakData r1 = createEvent("r1");
+    List<RecordFleakData> input = List.of(r0, r1);
+
+    NodeExecutionException alone =
+        runToFailure(
+            List.of(edge(SOURCE_NODE_ID, NODE_ID_1)),
+            List.of(
+                node(NODE_ID_1, scalarFailing(CMD_NAME_1)),
+                node(SINK_ID, sinkFailingOnWrite(1, createError(r1, "sink failed"), false))),
+            List.of(edge(NODE_ID_1, SINK_ID)),
+            input);
+    assertEquals(SINK_ID, alone.getNodeId());
+    assertNull(alone.getFailedRecords());
+
+    NodeExecutionException withFirstHopFailure =
+        runToFailure(
+            List.of(edge(SOURCE_NODE_ID, NODE_ID_1)),
+            List.of(
+                node(NODE_ID_1, scalarFailing(CMD_NAME_1, createError(r0, "first hop"))),
+                node(SINK_ID, sinkFailingOnWrite(1, createError(r1, "sink failed"), false))),
+            List.of(edge(NODE_ID_1, SINK_ID)),
+            input);
+    assertEquals(NODE_ID_1, withFirstHopFailure.getNodeId());
+    assertNull(withFirstHopFailure.getFailedRecords());
+
+    NodeExecutionException diamond =
+        runToFailure(
+            List.of(edge(SOURCE_NODE_ID, NODE_ID_1), edge(SOURCE_NODE_ID, SINK_ID)),
+            List.of(
+                node(NODE_ID_1, scalarFailing(CMD_NAME_1)),
+                node(SINK_ID, sinkFailingOnWrite(1, createError(r1, "sink failed"), false))),
+            List.of(edge(NODE_ID_1, SINK_ID)),
+            input);
+    assertEquals(SINK_ID, diamond.getNodeId());
+    assertNull(diamond.getFailedRecords());
+  }
+
+  @Test
+  void invocationFailureCarriesNoRecords() {
+    RecordFleakData r0 = createEvent("r0");
+    RecordFleakData r1 = createEvent("r1");
+    List<RecordFleakData> input = List.of(r0, r1);
+
+    NodeExecutionException thrown =
+        runToFailure(
+            List.of(edge(SOURCE_NODE_ID, NODE_ID_1)),
+            List.of(node(NODE_ID_1, scalarThrowing(CMD_NAME_1))),
+            List.of(),
+            input);
+    assertEquals(NODE_ID_1, thrown.getNodeId());
+    assertNull(thrown.getFailedRecords());
+
+    ScalarSinkCommand throwingSink = mock(ScalarSinkCommand.class);
+    when(throwingSink.commandName()).thenReturn(SINK_CMD_NAME);
+    when(throwingSink.getExecutionContext()).thenReturn(mock(ExecutionContext.class));
+    when(throwingSink.writeToSink(anyList(), eq(CALLING_USER), any(ExecutionContext.class)))
+        .thenThrow(new RuntimeException("sink blew up"));
+    NodeExecutionException nested =
+        runToFailure(
+            List.of(edge(SOURCE_NODE_ID, NODE_ID_1)),
+            List.of(
+                node(NODE_ID_1, scalarFailing(CMD_NAME_1, createError(r1, "eval failed"))),
+                node(SINK_ID, throwingSink)),
+            List.of(edge(NODE_ID_1, SINK_ID)),
+            input);
+    assertEquals(NODE_ID_1, nested.getNodeId());
+    assertEquals("eval failed", nested.getMessage());
+    assertNull(nested.getFailedRecords());
+
+    ScalarCommand flushing =
+        mock(ScalarCommand.class, withSettings().extraInterfaces(EndOfInputFlushable.class));
+    when(flushing.commandName()).thenReturn(CMD_NAME_1);
+    when(flushing.getExecutionContext()).thenReturn(mock(ExecutionContext.class));
+    when(flushing.isInitialized()).thenReturn(true);
+    when(flushing.process(anyList(), eq(CALLING_USER), any(ExecutionContext.class)))
+        .thenReturn(
+            new ScalarCommand.ProcessResult(
+                new ArrayList<>(List.of(r0)), List.of(createError(r1, "eval failed"))));
+    when(((EndOfInputFlushable) flushing)
+            .flushAtEndOfInput(eq(CALLING_USER), any(ExecutionContext.class)))
+        .thenThrow(new RuntimeException("flush blew up"));
+    NoSourceDagRunner flushRunner =
+        new NoSourceDagRunner(
+            List.of(edge(SOURCE_NODE_ID, NODE_ID_1)),
+            new Dag<>(List.of(node(NODE_ID_1, flushing)), List.of()),
+            mockMetricProvider,
+            mockCounters,
+            true);
+    NodeExecutionException flushFailure =
+        assertThrows(
+            NodeExecutionException.class,
+            () -> flushRunner.run(input, CALLING_USER, runConfigIncludeAll, true));
+    assertEquals("eval failed", flushFailure.getMessage());
+    assertNull(flushFailure.getFailedRecords());
+  }
+
   record UnconfirmedDelivery(String nodeId, String reason) {}
 
   @Test

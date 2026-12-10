@@ -132,8 +132,9 @@ instead of reading a file that cannot be read (3.2); its value is empty too.
 | Downstream failure: any exception from `accept`, such as a node failing a record while a DLQ is configured, or a node failing to initialize, with or without a DLQ | No DLQ entry, as before. Logged at error. The file ends early (3.1) and is counted as `downstream_error`. Without a DLQ, the runner drops and counts failed records without throwing, as before |
 | A parquet file that does not fit in `localSpoolMaxBytes` (3.2) | One entry, first line `FILE_TOO_LARGE <format> file`, value empty, metadata `__md_fs_source_urn`. The file is checkpointed as done |
 
-The shared run takes a policy. The S3 realtime source keeps its own: read failures, downstream
-failures and outcomes that end the object become summary entries. FsSource ends the file early on
+The shared run takes a policy. The S3 realtime source keeps its own: read failures and outcomes
+that end the object become summary entries, and each record of a batch that fails downstream gets
+its own entry holding the record's JSON. FsSource ends the file early on
 read and downstream failures. When a file ends early, batches already emitted and record entries
 already written stand; the next run emits and writes them again.
 
