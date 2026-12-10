@@ -202,7 +202,8 @@ class AbstractBufferedFlusherStoreForwardTest {
     try {
       ErrorOutput rejected = new ErrorOutput(record(1), "missing __raw__");
       flusher.failure =
-          new DestinationFailureException(new IOException("no such bucket"), List.of(rejected));
+          new DestinationFailureException(
+              "Upload failed", new IOException("no such bucket"), List.of(rejected));
 
       SimpleSinkCommand.FlushResult result = flusher.flush(events(1, 2), Map.of());
 

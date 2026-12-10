@@ -35,8 +35,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.services.kinesis.KinesisClient;
+import software.amazon.awssdk.services.kinesis.model.KinesisException;
 import software.amazon.awssdk.services.kinesis.model.PutRecordsRequest;
 import software.amazon.awssdk.services.kinesis.model.PutRecordsResponse;
 import software.amazon.awssdk.services.kinesis.model.PutRecordsResultEntry;
@@ -158,7 +160,8 @@ class KinesisFlusherTest {
 
     assertEquals(1, result.successCount());
     assertEquals(1, result.errorOutputList().size());
-    assertEquals("Internal error", result.errorOutputList().get(0).errorMessage());
+    assertEquals(
+        "Kinesis put failed (InternalFailure)", result.errorOutputList().get(0).errorMessage());
   }
 
   @Test
@@ -184,14 +187,11 @@ class KinesisFlusherTest {
     SimpleSinkCommand.FlushResult result = flusher.flush(preparedInputEvents, Map.of());
 
     assertEquals(0, result.successCount());
-    assertEquals(1, result.errorOutputList().size());
-    assertTrue(result.errorOutputList().get(0).errorMessage().contains("Kinesis client error"));
-    assertTrue(
-        result
-            .errorOutputList()
-            .get(0)
-            .errorMessage()
-            .contains("Received null response from Kinesis client"));
+    assertEquals(
+        List.of(
+            new ErrorOutput(
+                preparedInputEvents.rawAndPreparedList().get(0).getLeft(), "Kinesis put failed")),
+        result.errorOutputList());
 
     verify(kinesisClient).putRecords(any(PutRecordsRequest.class));
   }
@@ -227,7 +227,8 @@ class KinesisFlusherTest {
             DestinationFailureException.class,
             () -> flusher.flushNow(events(event("a"), event("b")), Map.of()));
 
-    assertEquals("Rate exceeded for shard", failure.getMessage());
+    assertEquals(
+        "Kinesis put failed (ProvisionedThroughputExceededException)", failure.getMessage());
   }
 
   @Test
@@ -240,7 +241,7 @@ class KinesisFlusherTest {
             DestinationFailureException.class,
             () -> flusher.flushNow(events(event("a")), Map.of()));
 
-    assertEquals("Unable to execute HTTP request", failure.getMessage());
+    assertEquals("Kinesis put failed", failure.getMessage());
   }
 
   @Test
@@ -252,7 +253,7 @@ class KinesisFlusherTest {
 
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            0, 0, List.of(new ErrorOutput(event("a"), "Kinesis client error: record too large"))),
+            0, 0, List.of(new ErrorOutput(event("a"), "Kinesis put failed"))),
         result);
   }
 
@@ -272,9 +273,7 @@ class KinesisFlusherTest {
 
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            1,
-            sizeOfA,
-            List.of(new ErrorOutput(event("b"), "Kinesis client error: partition key too long"))),
+            1, sizeOfA, List.of(new ErrorOutput(event("b"), "Kinesis put failed"))),
         result);
   }
 
@@ -303,7 +302,7 @@ class KinesisFlusherTest {
             0,
             List.of(
                 new ErrorOutput(event("a"), "Failed to process record: bad data"),
-                new ErrorOutput(event("b"), "internal failure"))),
+                new ErrorOutput(event("b"), "Kinesis put failed (InternalFailure)"))),
         result);
   }
 
@@ -476,5 +475,113 @@ class KinesisFlusherTest {
     assertEquals(1L, failure.result().effectOutcome().notAttemptedCount());
     assertEquals(0L, failure.result().effectOutcome().unknownCount());
     verifyNoInteractions(kinesisClient);
+  }
+
+  private static final String KINESIS_THROTTLE_DETAIL =
+      "Rate exceeded for shard shardId-000000000000 in stream collector-stream under account"
+          + " 123456789012.";
+
+  private static PutRecordsResponse throttledEntry() {
+    return PutRecordsResponse.builder()
+        .failedRecordCount(1)
+        .records(
+            PutRecordsResultEntry.builder()
+                .errorCode("ProvisionedThroughputExceededException")
+                .errorMessage(KINESIS_THROTTLE_DETAIL)
+                .build())
+        .build();
+  }
+
+  private static KinesisException accessDenied() {
+    String detail =
+        "User: arn:aws:iam::123456789012:user/collector is not authorized to perform"
+            + " kinesis:PutRecords on resource arn:aws:kinesis:us-east-1:123456789012:stream/collector";
+    return (KinesisException)
+        KinesisException.builder()
+            .message(detail)
+            .statusCode(400)
+            .awsErrorDetails(
+                AwsErrorDetails.builder()
+                    .errorCode("AccessDeniedException")
+                    .errorMessage(detail)
+                    .build())
+            .build();
+  }
+
+  @Test
+  void flushNowNamesTheEntryErrorCodeInsteadOfTheKinesisMessage() {
+    when(kinesisClient.putRecords(any(PutRecordsRequest.class))).thenReturn(throttledEntry());
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class,
+            () -> flusher.flushNow(events(event("a")), Map.of()));
+
+    assertEquals(
+        "Kinesis put failed (ProvisionedThroughputExceededException)", failure.getMessage());
+  }
+
+  @Test
+  void flushReportsTheEntryErrorCodeInsteadOfTheKinesisMessage() {
+    when(kinesisClient.putRecords(any(PutRecordsRequest.class))).thenReturn(throttledEntry());
+
+    SimpleSinkCommand.FlushResult result = flusher.flush(events(event("a")), Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0,
+            0,
+            List.of(
+                new ErrorOutput(
+                    event("a"), "Kinesis put failed (ProvisionedThroughputExceededException)"))),
+        result);
+  }
+
+  @Test
+  void flushNowNamesTheAwsErrorCodeAndStatusInsteadOfTheKinesisMessage() {
+    when(kinesisClient.putRecords(any(PutRecordsRequest.class))).thenThrow(accessDenied());
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class,
+            () -> flusher.flushNow(events(event("a")), Map.of()));
+
+    assertEquals("Kinesis put failed (AccessDeniedException, HTTP 400)", failure.getMessage());
+  }
+
+  @Test
+  void flushNowNamesNoHostWhenKinesisCannotBeReached() {
+    when(kinesisClient.putRecords(any(PutRecordsRequest.class)))
+        .thenThrow(
+            SdkClientException.create(
+                "Unable to execute HTTP request: Connect to kinesis.collector.internal.example:443"
+                    + " [kinesis.collector.internal.example/203.0.113.7] failed"));
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class,
+            () -> flusher.flushNow(events(event("a")), Map.of()));
+
+    assertEquals("Kinesis put failed", failure.getMessage());
+  }
+
+  @Test
+  void boundedFlushReportsCodesInsteadOfKinesisMessages() {
+    when(kinesisClient.putRecords(any(PutRecordsRequest.class)))
+        .thenReturn(throttledEntry())
+        .thenThrow(accessDenied());
+
+    var rejected = flusher.flushBounded(events(event("a")), Map.of(), hooks());
+    var failed = flusher.flushBounded(events(event("a")), Map.of(), hooks());
+
+    assertEquals(
+        List.of(
+            List.of(
+                new ErrorOutput(
+                    event("a"), "Kinesis put failed (ProvisionedThroughputExceededException)")),
+            List.of(
+                new ErrorOutput(
+                    event("a"), "Kinesis put failed (AccessDeniedException, HTTP 400)"))),
+        List.of(rejected.errorOutputList(), failed.errorOutputList()));
   }
 }

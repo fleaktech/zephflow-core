@@ -35,6 +35,7 @@ import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.InvalidRecordException;
 import org.apache.kafka.common.KafkaException;
+import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.junit.jupiter.api.BeforeEach;
@@ -515,7 +516,7 @@ class KafkaSinkFlusherTest {
             DestinationFailureException.class,
             () -> flusher.flushNow(createPreparedEvents(testEvents.subList(0, 2)), Map.of()));
 
-    assertEquals("Expiring 1 record(s)", failure.getMessage());
+    assertEquals("Kafka send failed (REQUEST_TIMED_OUT)", failure.getMessage());
   }
 
   @Test
@@ -529,7 +530,9 @@ class KafkaSinkFlusherTest {
 
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            1, TEST_DATA.length, List.of(new ErrorOutput(testEvents.get(1), "too large"))),
+            1,
+            TEST_DATA.length,
+            List.of(new ErrorOutput(testEvents.get(1), "Kafka send failed (MESSAGE_TOO_LARGE)"))),
         result);
   }
 
@@ -549,7 +552,9 @@ class KafkaSinkFlusherTest {
 
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            1, TEST_DATA.length, List.of(new ErrorOutput(testEvents.getFirst(), "invalid"))),
+            1,
+            TEST_DATA.length,
+            List.of(new ErrorOutput(testEvents.getFirst(), "Kafka send failed (INVALID_RECORD)"))),
         result);
   }
 
@@ -635,5 +640,104 @@ class KafkaSinkFlusherTest {
         true,
         null,
         false);
+  }
+
+  private static final String EXPIRED =
+      "Expiring 1 record(s) for collector-topic-0:120000 ms has passed since batch creation;"
+          + " broker kafka-1.collector.internal.example:9092";
+
+  private KafkaSinkFlusher storeForwardFlusher() {
+    return new KafkaSinkFlusher(
+        mockProducer,
+        topic,
+        mockSerializer,
+        null,
+        mockDeliveredCountCounter,
+        mockDeliveredSizeCounter,
+        mockAsyncErrorCounter,
+        true,
+        false,
+        failure -> failure instanceof TimeoutException,
+        true);
+  }
+
+  @Test
+  void flushNowNamesTheKafkaErrorInsteadOfTheProducerMessage() {
+    when(mockProducer.send(any(ProducerRecord.class)))
+        .thenReturn(CompletableFuture.failedFuture(new TimeoutException(EXPIRED)));
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class,
+            () -> flusher.flushNow(createPreparedEvents(testEvents.subList(0, 1)), Map.of()));
+
+    assertEquals("Kafka send failed (REQUEST_TIMED_OUT)", failure.getMessage());
+  }
+
+  @Test
+  void flushNowNamesNoBrokerWhenKafkaCannotBeReached() {
+    when(mockProducer.partitionsFor(topic))
+        .thenThrow(
+            new TimeoutException(
+                "Topic collector-topic not present in metadata after 60000 ms;"
+                    + " bootstrap kafka-1.collector.internal.example:9092"));
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class,
+            () ->
+                storeForwardFlusher()
+                    .flushNow(createPreparedEvents(testEvents.subList(0, 1)), Map.of()));
+
+    assertEquals("Kafka broker could not be reached (REQUEST_TIMED_OUT)", failure.getMessage());
+  }
+
+  @Test
+  void aRecordKafkaRejectsNamesTheKafkaErrorInsteadOfTheProducerMessage() throws Exception {
+    String tooLarge =
+        "The message is 2000000 bytes when serialized which is larger than 1048576, the value of"
+            + " max.request.size, for topic collector-topic at kafka-1.collector.internal.example";
+    when(mockProducer.send(any(ProducerRecord.class)))
+        .thenReturn(CompletableFuture.failedFuture(new RecordTooLargeException(tooLarge)));
+    when(mockProducer.partitionsFor(topic))
+        .thenReturn(List.of(new PartitionInfo(topic, 0, null, null, null)));
+    List<ErrorOutput> expected =
+        List.of(new ErrorOutput(testEvents.getFirst(), "Kafka send failed (MESSAGE_TOO_LARGE)"));
+
+    assertEquals(
+        List.of(expected, expected, expected),
+        List.of(
+            flusher
+                .flushNow(createPreparedEvents(testEvents.subList(0, 1)), Map.of())
+                .errorOutputList(),
+            storeForwardFlusher()
+                .flush(createPreparedEvents(testEvents.subList(0, 1)), Map.of())
+                .errorOutputList(),
+            flusher
+                .flushBounded(
+                    createPreparedEvents(testEvents.subList(0, 1)),
+                    Map.of(),
+                    boundedHooks(() -> {}))
+                .errorOutputList()));
+  }
+
+  @Test
+  void deferredSendFailuresNameNoBroker() throws Exception {
+    doThrow(new IllegalStateException("Cannot connect to kafka-1.collector.internal.example:9092"))
+        .when(mockProducer)
+        .send(any(ProducerRecord.class), any(Callback.class));
+    KafkaSinkFlusher deferredFlusher = deferredFlusher();
+
+    SimpleSinkCommand.FlushResult result =
+        deferredFlusher.flush(createPreparedEvents(testEvents.subList(0, 1)), TEST_METRIC_TAGS);
+    IllegalStateException unconfirmed =
+        assertThrows(IllegalStateException.class, deferredFlusher::awaitDeliveryConfirmation);
+
+    assertEquals(
+        List.of(
+            List.of(new ErrorOutput(testEvents.getFirst(), "Kafka send failed")),
+            "Kafka did not acknowledge every record sent"),
+        List.of(result.errorOutputList(), unconfirmed.getMessage()));
+    deferredFlusher.close();
   }
 }

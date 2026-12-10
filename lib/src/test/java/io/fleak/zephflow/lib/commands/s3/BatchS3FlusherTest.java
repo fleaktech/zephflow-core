@@ -66,6 +66,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.testcontainers.containers.MinIOContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.*;
@@ -207,9 +208,7 @@ class BatchS3FlusherTest {
     var record = (RecordFleakData) FleakData.wrap(Map.of("id", 1));
     events.add(record, record);
     try {
-      assertThrows(
-          java.util.concurrent.CompletionException.class,
-          () -> sink.flushBounded(events, Map.of(), hooks));
+      assertThrows(CompletionException.class, () -> sink.flushBounded(events, Map.of(), hooks));
     } finally {
       sink.abort();
     }
@@ -676,9 +675,10 @@ class BatchS3FlusherTest {
 
     SimpleSinkCommand.FlushResult result = flushBoundedText(manager, records);
 
-    String uploadError = new CompletionException(new IOException("upload down")).getMessage();
     List<ErrorOutput> errors = new ArrayList<>(List.of(new ErrorOutput(bad, MISSING_RAW)));
-    records.subList(0, 9).forEach(record -> errors.add(new ErrorOutput(record, uploadError)));
+    records
+        .subList(0, 9)
+        .forEach(record -> errors.add(new ErrorOutput(record, "S3 upload failed")));
     assertEquals(
         new SimpleSinkCommand.FlushResult(
             0, 0, errors, EffectOutcome.counted(9, 0, 1, 9, 1, "s3_record_validation")),
@@ -1220,5 +1220,65 @@ class BatchS3FlusherTest {
 
     verify(sinkErrorCounter).increase(eq(3L), anyMap());
     verify(sinkErrorCounter).recordErrorSample(contains("Access Denied"));
+  }
+
+  private static S3Exception noSuchBucket() {
+    String detail =
+        "The specified bucket does not exist: collector-bucket at"
+            + " collector-bucket.s3.collector.internal.example/logs/2026/12/09/object.json";
+    return (S3Exception)
+        S3Exception.builder()
+            .message(detail)
+            .statusCode(404)
+            .awsErrorDetails(
+                AwsErrorDetails.builder().errorCode("NoSuchBucket").errorMessage(detail).build())
+            .build();
+  }
+
+  @Test
+  void boundedUploadFailureNamesTheS3ErrorCodeInsteadOfTheS3Message() throws Exception {
+    S3TransferManager manager = mock(S3TransferManager.class);
+    FileUpload upload = mock(FileUpload.class);
+    when(manager.uploadFile(any(UploadFileRequest.class))).thenReturn(upload);
+    when(upload.completionFuture()).thenReturn(CompletableFuture.failedFuture(noSuchBucket()));
+    RecordFleakData bad = (RecordFleakData) FleakData.wrap(Map.of("message", "no raw"));
+    List<RecordFleakData> records = nineLinesAndOneBad(bad);
+
+    SimpleSinkCommand.FlushResult result = flushBoundedText(manager, records);
+
+    List<ErrorOutput> errors = new ArrayList<>(List.of(new ErrorOutput(bad, MISSING_RAW)));
+    records
+        .subList(0, 9)
+        .forEach(
+            record ->
+                errors.add(new ErrorOutput(record, "S3 upload failed (NoSuchBucket, HTTP 404)")));
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0, 0, errors, EffectOutcome.counted(9, 0, 1, 9, 1, "s3_record_validation")),
+        result);
+  }
+
+  @Test
+  void uploadFailureWithARejectedRecordNamesTheS3ErrorCodeInsteadOfTheS3Message() throws Exception {
+    S3TransferManager manager = mock(S3TransferManager.class);
+    FileUpload upload = mock(FileUpload.class);
+    when(manager.uploadFile(any(UploadFileRequest.class))).thenReturn(upload);
+    when(upload.completionFuture()).thenReturn(CompletableFuture.failedFuture(noSuchBucket()));
+    RecordFleakData bad = (RecordFleakData) FleakData.wrap(Map.of("message", "no raw"));
+    BatchS3Flusher sink =
+        unboundedFlusher(
+            manager,
+            EncodingCompiler.fileWriter(
+                encoding("[]", TEXT_LINE), S3SinkConfigValidator.CAPABILITY));
+
+    try {
+      DestinationFailureException thrown =
+          assertThrows(
+              DestinationFailureException.class,
+              () -> sink.flushNow(events(nineLinesAndOneBad(bad)), Map.of()));
+      assertEquals("S3 upload failed (NoSuchBucket, HTTP 404)", thrown.getMessage());
+    } finally {
+      sink.abort();
+    }
   }
 }

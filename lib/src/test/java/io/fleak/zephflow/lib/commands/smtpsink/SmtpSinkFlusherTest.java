@@ -269,7 +269,8 @@ class SmtpSinkFlusherTest {
               SmtpSinkFlusher.messageSizeBytes(events.preparedList().getFirst()),
               List.of(
                   new ErrorOutput(
-                      events.rawAndPreparedList().get(1).getLeft(), noSuchUser.getMessage()))),
+                      events.rawAndPreparedList().get(1).getLeft(),
+                      "SMTP server rejected the email (SMTP 550)"))),
           result);
     }
   }
@@ -319,7 +320,8 @@ class SmtpSinkFlusherTest {
               0,
               List.of(
                   new ErrorOutput(
-                      events.rawAndPreparedList().getFirst().getLeft(), tooMany.getMessage()))),
+                      events.rawAndPreparedList().getFirst().getLeft(),
+                      "SMTP server rejected the email (SMTP 452)"))),
           result);
     }
   }
@@ -334,5 +336,82 @@ class SmtpSinkFlusherTest {
               "from@test.com", List.of(recipient), List.of(), "Subject", "Body", "text/plain"));
     }
     return events;
+  }
+
+  private static DestinationFailureException flushNowFailure(Exception sendFailure) {
+    SmtpSinkFlusher smtp = new SmtpSinkFlusher(smtpSession(), "user", "pass");
+    try (MockedStatic<Transport> transport = mockStatic(Transport.class)) {
+      transport
+          .when(() -> Transport.send(any(Message.class), anyString(), anyString()))
+          .thenThrow(sendFailure);
+      return assertThrows(
+          DestinationFailureException.class, () -> smtp.flushNow(emails("a@test.com"), Map.of()));
+    }
+  }
+
+  private static Session smtpSession() {
+    Properties props = new Properties();
+    props.setProperty("mail.smtp.host", "localhost");
+    return Session.getInstance(props);
+  }
+
+  private static SendFailedException recipientRejected() throws Exception {
+    return new SendFailedException(
+        "Invalid Addresses",
+        new SMTPAddressFailedException(
+            new InternetAddress("a@test.com"),
+            "RCPT TO",
+            550,
+            "550 5.1.1 <a@test.com>: Recipient address rejected at mx.collector.internal.example"));
+  }
+
+  @Test
+  void destinationFailuresNameTheReplyCodeInsteadOfTheServerMessage() {
+    assertEquals(
+        List.of("SMTP send failed", "SMTP send failed (SMTP 451)", "SMTP server refused the login"),
+        List.of(
+            flushNowFailure(
+                    new MessagingException(
+                        "Couldn't connect to host, port: smtp.collector.internal.example, 587;"
+                            + " timeout -1",
+                        new ConnectException("Connection refused")))
+                .getMessage(),
+            flushNowFailure(
+                    new SMTPSendFailedException(
+                        "DATA",
+                        451,
+                        "451 4.3.0 Try again later at mx.collector.internal.example",
+                        null,
+                        null,
+                        null,
+                        null))
+                .getMessage(),
+            flushNowFailure(
+                    new AuthenticationFailedException(
+                        "535 5.7.8 Authentication failed for collector@collector.internal.example"))
+                .getMessage()));
+  }
+
+  @Test
+  void aRejectedEmailNamesTheReplyCodeInsteadOfTheServerMessage() throws Exception {
+    SendFailedException rejected = recipientRejected();
+    SimpleSinkCommand.PreparedInputEvents<PreparedEmail> events = emails("a@test.com");
+    try (MockedStatic<Transport> transport = mockStatic(Transport.class)) {
+      transport
+          .when(() -> Transport.send(any(Message.class), anyString(), anyString()))
+          .thenThrow(rejected);
+
+      SimpleSinkCommand.FlushResult flushedNow = flusher.flushNow(events, Map.of());
+      SimpleSinkCommand.FlushResult flushed = flusher.flush(events, Map.of());
+
+      List<ErrorOutput> expected =
+          List.of(
+              new ErrorOutput(
+                  events.rawAndPreparedList().getFirst().getLeft(),
+                  "SMTP server rejected the email (SMTP 550)"));
+      assertEquals(
+          List.of(expected, expected),
+          List.of(flushedNow.errorOutputList(), flushed.errorOutputList()));
+    }
   }
 }

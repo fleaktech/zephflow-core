@@ -21,6 +21,7 @@ import com.google.pubsub.v1.PublishRequest;
 import com.google.pubsub.v1.PubsubMessage;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
 import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import java.nio.charset.StandardCharsets;
@@ -32,6 +33,8 @@ import org.apache.commons.lang3.tuple.Pair;
 
 @Slf4j
 public class PubSubSinkFlusher implements SimpleSinkCommand.Flusher<PubSubOutboundMessage> {
+
+  private static final String PUBLISH_FAILED = "Pub/Sub publish failed";
 
   private final PublisherStub publisherStub;
   private final String topicPath;
@@ -90,14 +93,14 @@ public class PubSubSinkFlusher implements SimpleSinkCommand.Flusher<PubSubOutbou
       return new SimpleSinkCommand.FlushResult(messages.size(), bodyBytes(messages), List.of());
     } catch (ApiException e) {
       if (e.getStatusCode().getCode() != StatusCode.Code.INVALID_ARGUMENT) {
-        throw new DestinationFailureException(e, List.of());
+        throw new DestinationFailureException(publishFailed(e), e, List.of());
       }
       if (messages.size() > 1) {
         return SimpleSinkCommand.flushEachAlone(preparedInputEvents, this, metricTags);
       }
       return failedPublish(preparedInputEvents, e);
     } catch (Exception e) {
-      throw new DestinationFailureException(e, List.of());
+      throw new DestinationFailureException(publishFailed(e), e, List.of());
     }
   }
 
@@ -144,13 +147,21 @@ public class PubSubSinkFlusher implements SimpleSinkCommand.Flusher<PubSubOutbou
   private static SimpleSinkCommand.FlushResult failedPublish(
       SimpleSinkCommand.PreparedInputEvents<PubSubOutboundMessage> preparedInputEvents,
       Exception failure) {
+    String message = publishFailed(failure);
     List<ErrorOutput> errorOutputs = new ArrayList<>();
     for (Pair<RecordFleakData, PubSubOutboundMessage> pair :
         preparedInputEvents.rawAndPreparedList()) {
-      errorOutputs.add(
-          new ErrorOutput(pair.getLeft(), "Pub/Sub publish failed: " + failure.getMessage()));
+      errorOutputs.add(new ErrorOutput(pair.getLeft(), message));
     }
     return new SimpleSinkCommand.FlushResult(0, 0, errorOutputs);
+  }
+
+  /** The status code when Pub/Sub answered, never its message. */
+  private static String publishFailed(Exception failure) {
+    if (!(failure instanceof ApiException apiFailure)) {
+      return PUBLISH_FAILED;
+    }
+    return DestinationErrors.describe(PUBLISH_FAILED, apiFailure.getStatusCode().getCode().name());
   }
 
   @Override
