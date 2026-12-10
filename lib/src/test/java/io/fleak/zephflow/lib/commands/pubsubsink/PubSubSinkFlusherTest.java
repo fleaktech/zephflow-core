@@ -239,7 +239,7 @@ class PubSubSinkFlusherTest {
             List.of(
                 new ErrorOutput(
                     prepared.rawAndPreparedList().getFirst().getLeft(),
-                    "Pub/Sub publish failed: " + invalid.getMessage()))),
+                    "Pub/Sub publish failed (INVALID_ARGUMENT)"))),
         result);
   }
 
@@ -260,7 +260,7 @@ class PubSubSinkFlusherTest {
         new SimpleSinkCommand.FlushResult(
             1,
             "{\"d\":\"v1\"}".length(),
-            List.of(new ErrorOutput(second, "Pub/Sub publish failed: " + invalid.getMessage()))),
+            List.of(new ErrorOutput(second, "Pub/Sub publish failed (INVALID_ARGUMENT)"))),
         result);
   }
 
@@ -278,5 +278,69 @@ class PubSubSinkFlusherTest {
         new RecordFleakData(Map.of("d", new StringPrimitiveFleakData("v1"))),
         new PubSubOutboundMessage("{\"d\":\"v1\"}", null));
     return prepared;
+  }
+
+  private static ApiException apiException(StatusCode.Code code, String detail) {
+    return ApiExceptionFactory.createException(
+        new RuntimeException(detail), GrpcStatusCode.of(Status.Code.valueOf(code.name())), false);
+  }
+
+  @Test
+  void flushNowNamesTheStatusCodeInsteadOfThePubSubMessage() {
+    when(publishCallable.call(any(PublishRequest.class)))
+        .thenThrow(
+            apiException(
+                StatusCode.Code.PERMISSION_DENIED,
+                "User collector@project.iam.gserviceaccount.com not authorized on"
+                    + " projects/collector/topics/logs at pubsub.collector.internal.example"));
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class, () -> flusher.flushNow(oneMessage(), Map.of()));
+
+    assertEquals("Pub/Sub publish failed (PERMISSION_DENIED)", failure.getMessage());
+  }
+
+  @Test
+  void flushNowReportsTheStatusCodeOfARejectedMessageInsteadOfThePubSubMessage() throws Exception {
+    when(publishCallable.call(any(PublishRequest.class)))
+        .thenThrow(
+            apiException(
+                StatusCode.Code.INVALID_ARGUMENT,
+                "Message failed schema validation for projects/collector/schemas/logs at"
+                    + " pubsub.collector.internal.example"));
+    SimpleSinkCommand.PreparedInputEvents<PubSubOutboundMessage> prepared = oneMessage();
+
+    SimpleSinkCommand.FlushResult result = flusher.flushNow(prepared, Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0,
+            0,
+            List.of(
+                new ErrorOutput(
+                    prepared.rawAndPreparedList().getFirst().getLeft(),
+                    "Pub/Sub publish failed (INVALID_ARGUMENT)"))),
+        result);
+  }
+
+  @Test
+  void flushNamesNoHostWhenPubSubCannotBeReached() throws Exception {
+    when(publishCallable.call(any(PublishRequest.class)))
+        .thenThrow(
+            new IllegalStateException(
+                "Connection refused: pubsub.collector.internal.example/203.0.113.9:443"));
+    SimpleSinkCommand.PreparedInputEvents<PubSubOutboundMessage> prepared = oneMessage();
+
+    SimpleSinkCommand.FlushResult result = flusher.flush(prepared, Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0,
+            0,
+            List.of(
+                new ErrorOutput(
+                    prepared.rawAndPreparedList().getFirst().getLeft(), "Pub/Sub publish failed"))),
+        result);
   }
 }

@@ -224,11 +224,13 @@ class SimpleHttpClientBoundedExecutionTest {
     try (var logs = new Logs()) {
       var failure =
           assertThrows(
-              RuntimeException.class,
+              HttpStatusException.class,
               () ->
                   client.callHttpEndpoint(
                       URL, SimpleHttpClient.HttpMethodType.POST, ROW, HEADERS, hooks(() -> {})));
-      assertEquals("HTTP request failed with status " + status, failure.getMessage());
+      assertEquals(
+          List.of("HTTP request failed with status " + status, status),
+          List.of(failure.getMessage(), failure.getStatusCode()));
       var request = org.mockito.ArgumentCaptor.forClass(HttpRequest.class);
       verify(http, times(1)).send(request.capture(), eq(handler));
       assertEquals(HttpClient.Version.HTTP_2, request.getValue().version().orElseThrow());

@@ -21,10 +21,12 @@ import static org.mockito.Mockito.when;
 import com.google.cloud.storage.BlobInfo;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageException;
+import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.api.structure.StringPrimitiveFleakData;
 import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -46,5 +48,53 @@ class GcsSinkFlusherTest {
         assertThrows(DestinationFailureException.class, () -> flusher.flushNow(events, Map.of()));
 
     assertSame(unavailable, failure.getCause());
+  }
+
+  private static final StorageException FORBIDDEN =
+      new StorageException(
+          403,
+          "collector@project.iam.gserviceaccount.com does not have storage.objects.create access"
+              + " to the Google Cloud Storage object collector-bucket/prefix/2026/12/09.jsonl at"
+              + " https://storage.collector.internal.example");
+
+  private static SimpleSinkCommand.PreparedInputEvents<GcsOutboundMessage> oneEvent() {
+    SimpleSinkCommand.PreparedInputEvents<GcsOutboundMessage> events =
+        new SimpleSinkCommand.PreparedInputEvents<>();
+    events.add(
+        new RecordFleakData(Map.of("d", new StringPrimitiveFleakData("v"))),
+        new GcsOutboundMessage("{\"d\":\"v\"}"));
+    return events;
+  }
+
+  @Test
+  void flushNowNamesTheStatusInsteadOfTheGcsMessage() {
+    Storage storage = mock(Storage.class);
+    when(storage.create(any(BlobInfo.class), any(byte[].class))).thenThrow(FORBIDDEN);
+    GcsSinkFlusher flusher = new GcsSinkFlusher(storage, "collector-bucket", "prefix/");
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class, () -> flusher.flushNow(oneEvent(), Map.of()));
+
+    assertEquals("GCS upload failed (HTTP 403)", failure.getMessage());
+  }
+
+  @Test
+  void flushReportsTheStatusInsteadOfTheGcsMessage() throws Exception {
+    Storage storage = mock(Storage.class);
+    when(storage.create(any(BlobInfo.class), any(byte[].class))).thenThrow(FORBIDDEN);
+    GcsSinkFlusher flusher = new GcsSinkFlusher(storage, "collector-bucket", "prefix/");
+
+    SimpleSinkCommand.FlushResult result = flusher.flush(oneEvent(), Map.of());
+
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0,
+            0,
+            List.of(
+                new ErrorOutput(
+                    new RecordFleakData(Map.of("d", new StringPrimitiveFleakData("v"))),
+                    "GCS upload failed (HTTP 403)"))),
+        result);
   }
 }
