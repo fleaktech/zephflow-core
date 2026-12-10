@@ -67,7 +67,9 @@ class KafkaSinkBadConfigTimingTest {
 
     // A single bounded metadata lookup, not one max.block.ms wait per event.
     assertTrue(elapsedMs < 20_000, "expected fail-fast (<20s) but took " + elapsedMs + " ms");
-    assertTrue(ex.getMessage().contains(UNREACHABLE_BROKER), ex.getMessage());
-    assertTrue(ex.getMessage().contains("bolei_output"), ex.getMessage());
+    assertEquals(
+        "Failed to reach Kafka broker for topic 'bolei_output'. Check the broker address,"
+            + " credentials, and security/SASL settings.",
+        ex.getMessage());
   }
 }

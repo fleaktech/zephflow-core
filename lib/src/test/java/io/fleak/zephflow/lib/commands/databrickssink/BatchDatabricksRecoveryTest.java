@@ -413,8 +413,34 @@ class BatchDatabricksRecoveryTest {
       assertEquals(3, result.errorOutputList().size());
       assertTrue(
           result.errorOutputList().get(0).errorMessage().contains("Parquet conversion failed"));
-      assertTrue(result.errorOutputList().get(1).errorMessage().contains("disk full"));
+      assertEquals("Parquet generation failed", result.errorOutputList().get(1).errorMessage());
       verifyNoInteractions(fixture.uploader, fixture.sql);
+    }
+  }
+
+  @Test
+  void aRejectedRecordNamesTheErrorCodeInsteadOfTheServiceMessage() throws Exception {
+    try (Fixture fixture = new Fixture(1, true)) {
+      fixture.validationBehavior =
+          ids -> {
+            throw new StatementExecutionException(
+                "statement",
+                StatementState.FAILED,
+                "22023",
+                "BAD_REQUEST",
+                "Cannot cast 'abc' in /Volumes/catalog/schema/volume/batch-1/part-0.parquet",
+                false,
+                null);
+          };
+
+      var result = fixture.flush(List.of(record(1, 1)));
+
+      assertEquals(
+          List.of(
+              new ErrorOutput(
+                  (RecordFleakData) FleakData.wrap(record(1, 1)),
+                  "COPY INTO validation rejected the record (BAD_REQUEST, SQLSTATE 22023)")),
+          result.errorOutputList());
     }
   }
 
@@ -552,7 +578,7 @@ class BatchDatabricksRecoveryTest {
       assertEquals(List.of(1), fixture.committed);
       assertEquals(1, result.successCount());
       assertEquals(2, result.errorOutputList().size());
-      assertTrue(result.errorOutputList().getFirst().errorMessage().contains("upload denied"));
+      assertEquals("Databricks upload failed", result.errorOutputList().getFirst().errorMessage());
       assertEquals(1, fixture.copies.size());
       assertEquals(fixture.committedBytes, result.flushedDataSize());
     }

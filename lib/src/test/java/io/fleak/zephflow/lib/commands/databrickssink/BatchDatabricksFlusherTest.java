@@ -17,10 +17,12 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+import com.databricks.sdk.core.DatabricksError;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
+import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
@@ -460,7 +462,8 @@ class BatchDatabricksFlusherTest {
             null)) {
 
       when(parquetWriter.writeParquetFiles(anyList(), any(Path.class)))
-          .thenThrow(new RuntimeException("Parquet write failed"));
+          .thenThrow(
+              new IOException("No space left on device: /tmp/databricks/attempt-1/part-0.parquet"));
 
       SimpleSinkCommand.PreparedInputEvents<Map<String, Object>> events =
           new SimpleSinkCommand.PreparedInputEvents<>();
@@ -472,7 +475,11 @@ class BatchDatabricksFlusherTest {
 
       assertEquals(0, result.successCount());
       assertEquals(1, result.errorOutputList().size());
-      assertTrue(result.errorOutputList().get(0).errorMessage().contains("Parquet"));
+      assertEquals(
+          List.of(
+              new ErrorOutput(
+                  events.rawAndPreparedList().getFirst().getLeft(), "Parquet generation failed")),
+          result.errorOutputList());
 
       verifyNoInteractions(volumeUploader, sqlExecutor);
     }
@@ -509,7 +516,9 @@ class BatchDatabricksFlusherTest {
       when(parquetWriter.writeParquetFiles(anyList(), any(Path.class)))
           .thenReturn(List.of(mockFile));
 
-      doThrow(new RuntimeException("Upload failed"))
+      doThrow(
+              new RuntimeException(
+                  "Failed to reach https://adb-123.azuredatabricks.net/api/2.0/fs/files"))
           .when(volumeUploader)
           .uploadFile(any(File.class), anyString());
 
@@ -523,9 +532,11 @@ class BatchDatabricksFlusherTest {
 
       assertEquals(0, result.successCount());
       assertEquals(1, result.errorOutputList().size());
-      String errorMessage = result.errorOutputList().get(0).errorMessage();
-      assertTrue(errorMessage.startsWith("Databricks upload failed: "));
-      assertTrue(errorMessage.contains("Upload failed"));
+      assertEquals(
+          List.of(
+              new ErrorOutput(
+                  events.rawAndPreparedList().getFirst().getLeft(), "Databricks upload failed")),
+          result.errorOutputList());
 
       verifyNoInteractions(sqlExecutor);
     }
@@ -562,12 +573,13 @@ class BatchDatabricksFlusherTest {
       when(parquetWriter.writeParquetFiles(anyList(), any(Path.class)))
           .thenReturn(List.of(mockFile));
 
-      // Mimics what DatabricksVolumeUploader.uploadFile throws when the
-      // Databricks SDK reports a PERMISSION_DENIED on the target volume.
       doThrow(
               new IOException(
-                  "Upload failed: User does not have WRITE VOLUME privilege on VOLUME"
-                      + " 'test.catalog.vol'."))
+                  "Databricks upload failed",
+                  new DatabricksError(
+                      "PERMISSION_DENIED",
+                      "User does not have WRITE VOLUME privilege on VOLUME 'test.catalog.vol'.",
+                      403)))
           .when(volumeUploader)
           .uploadFile(any(File.class), anyString());
 
@@ -581,16 +593,12 @@ class BatchDatabricksFlusherTest {
 
       assertEquals(0, result.successCount());
       assertEquals(1, result.errorOutputList().size());
-      String errorMessage = result.errorOutputList().get(0).errorMessage();
-      assertTrue(
-          errorMessage.startsWith("Databricks upload failed: "),
-          "expected prefix 'Databricks upload failed: ' but got: " + errorMessage);
-      assertTrue(
-          errorMessage.contains("WRITE VOLUME"),
-          "expected 'WRITE VOLUME' in message but got: " + errorMessage);
-      assertTrue(
-          errorMessage.contains("test.catalog.vol"),
-          "expected volume name in message but got: " + errorMessage);
+      assertEquals(
+          List.of(
+              new ErrorOutput(
+                  events.rawAndPreparedList().getFirst().getLeft(),
+                  "Databricks upload failed (PERMISSION_DENIED, HTTP 403)")),
+          result.errorOutputList());
 
       verifyNoInteractions(sqlExecutor);
     }
@@ -634,7 +642,7 @@ class BatchDatabricksFlusherTest {
                   com.databricks.sdk.service.sql.StatementState.FAILED,
                   "42501",
                   "PERMISSION_DENIED",
-                  "COPY INTO failed",
+                  "Permission denied on /Volumes/catalog/schema/volume/batch-1/part-0.parquet",
                   false,
                   null));
 
@@ -648,11 +656,16 @@ class BatchDatabricksFlusherTest {
 
       assertEquals(0, result.successCount());
       assertEquals(1, result.errorOutputList().size());
-      assertTrue(result.errorOutputList().get(0).errorMessage().contains("COPY INTO failed"));
+      assertEquals(
+          List.of(
+              new ErrorOutput(
+                  events.rawAndPreparedList().getFirst().getLeft(),
+                  "COPY INTO delivery outcome unknown: COPY INTO failed with state FAILED"
+                      + " (PERMISSION_DENIED, SQLSTATE 42501)")),
+          result.errorOutputList());
 
       verify(volumeUploader).uploadFile(any(File.class), anyString());
       verify(volumeUploader, never()).deleteDirectory(anyString());
-      assertTrue(result.errorOutputList().get(0).errorMessage().contains("outcome unknown"));
       verify(sqlExecutor).validateCopyInto(anyString(), anyString(), anyMap(), anyMap());
     }
   }

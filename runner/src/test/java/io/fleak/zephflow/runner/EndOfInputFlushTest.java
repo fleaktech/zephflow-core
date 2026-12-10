@@ -405,6 +405,32 @@ class EndOfInputFlushTest {
   }
 
   @Test
+  void aFlushThatAClientFailsNamesNoneOfItsText() throws Exception {
+    RunSummaryMetricClientProvider summaryProvider =
+        new RunSummaryMetricClientProvider(new MetricClientProvider.NoopMetricClientProvider());
+    IllegalStateException clientFailure =
+        IllegalStateException.class
+            .getConstructor(String.class)
+            .newInstance("Connection refused: db.internal.example.com:5432");
+    NoSourceDagRunner runner =
+        new NoSourceDagRunner(
+            List.of(edge(SOURCE, "bad")),
+            new Dag<>(
+                List.of(node("bad", new FailingFlushCommand("bad", clientFailure))), List.of()),
+            new MetricClientProvider.NoopMetricClientProvider(),
+            DagRunCounters.createPipelineCounters(summaryProvider, Map.of()),
+            false);
+
+    DagResult result = runner.run(events("a", 1), USER, DEBUG_CONFIG, true);
+
+    assertEquals(
+        List.of(
+            new DagResult.NodeFailure("bad", "failingflush", "Flushing the node failed"),
+            "Flushing the node failed"),
+        List.of(result.getFirstFailure(), summaryProvider.summarize().processingErrorSample()));
+  }
+
+  @Test
   void createForTestRun_allowsSampleAndThrottle() {
     Map<String, CommandFactory> factories =
         Map.of("sample", new SampleCommandFactory(), "throttle", new ThrottleCommandFactory());
@@ -577,8 +603,15 @@ class EndOfInputFlushTest {
   }
 
   static class FailingFlushCommand extends ScalarCommand implements EndOfInputFlushable {
+    private final RuntimeException failure;
+
     FailingFlushCommand(String nodeId) {
+      this(nodeId, new IllegalStateException("flush failed"));
+    }
+
+    FailingFlushCommand(String nodeId, RuntimeException failure) {
       super(nodeId, null, new NoopConfigParser(), new NoopConfigValidator());
+      this.failure = failure;
     }
 
     @Override
@@ -603,7 +636,7 @@ class EndOfInputFlushTest {
 
     @Override
     public List<RecordFleakData> flushAtEndOfInput(String callingUser, ExecutionContext context) {
-      throw new IllegalStateException("flush failed");
+      throw failure;
     }
   }
 

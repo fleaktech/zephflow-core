@@ -36,6 +36,7 @@ import io.fleak.zephflow.api.execution.ExecutionObserver.Phase;
 import io.fleak.zephflow.api.execution.ExecutionObserver.Side;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.FleakErrorText;
 import io.fleak.zephflow.lib.commands.NodeExecutionException;
 import io.fleak.zephflow.runner.dag.Dag;
 import io.fleak.zephflow.runner.dag.Edge;
@@ -615,7 +616,11 @@ public class NoSourceDagRunner {
     } catch (NodeExecutionException e) {
       throw e;
     } catch (Exception e) {
-      throw new NodeExecutionException(currentNodeId, command.commandName(), e.getMessage(), e);
+      throw new NodeExecutionException(
+          currentNodeId,
+          command.commandName(),
+          FleakErrorText.of(e).orElse("Processing the events failed"),
+          e);
     }
     throw new IllegalStateException(
         String.format(
@@ -842,7 +847,10 @@ public class NoSourceDagRunner {
       if (failure instanceof NodeExecutionException nodeFailure) throw nodeFailure;
       if (failure != null)
         throw new NodeExecutionException(
-            node.getId(), command.commandName(), failure.getMessage(), failure);
+            node.getId(),
+            command.commandName(),
+            FleakErrorText.of(failure).orElse("Initialization failed"),
+            failure);
       // Read after publishing the command, so termination either sees it or is seen here
       Instant deadline = terminationDeadline.get();
       if (deadline != null) {
@@ -944,12 +952,13 @@ public class NoSourceDagRunner {
       output = flush.flush(command, runContext.callingUser);
     } catch (Exception e) {
       log.error("flush failed at node {}", nodeId, e);
-      runContext.dagResult.recordFailure(nodeId, command.commandName(), e.getMessage(), 1);
+      String message = FleakErrorText.of(e).orElse("Flushing the node failed");
+      runContext.dagResult.recordFailure(nodeId, command.commandName(), message, 1);
       Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
       tags.put(METRIC_TAG_NODE_ID, nodeId);
       tags.put(METRIC_TAG_COMMAND_NAME, command.commandName());
       counters.increaseErrorEventCounter(1, tags);
-      recordProcessingErrorSample(command, e.getMessage());
+      recordProcessingErrorSample(command, message);
       return List.of();
     }
     if (CollectionUtils.isEmpty(output)) {

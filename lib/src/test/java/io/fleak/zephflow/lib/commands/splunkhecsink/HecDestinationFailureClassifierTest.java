@@ -103,11 +103,11 @@ class HecDestinationFailureClassifierTest {
     Map<String, Parsed> expected =
         Map.of(
             "json",
-            new Parsed(400, 6, "Splunk HEC error 400: Invalid data format", false),
+            new Parsed(400, 6, "Splunk HEC request failed (HEC code 6, HTTP 400)", false),
             "non-json",
-            new Parsed(503, null, "Splunk HEC error 503: busy", true),
+            new Parsed(503, null, "Splunk HEC request failed (HTTP 503)", true),
             "empty",
-            new Parsed(429, null, "Splunk HEC error 429: ", true));
+            new Parsed(429, null, "Splunk HEC request failed (HTTP 429)", true));
 
     Map<String, Parsed> actual =
         Map.of(

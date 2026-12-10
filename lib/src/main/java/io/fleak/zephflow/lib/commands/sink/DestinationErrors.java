@@ -13,8 +13,11 @@
  */
 package io.fleak.zephflow.lib.commands.sink;
 
+import io.fleak.zephflow.lib.commands.FleakErrorText;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 import lombok.experimental.UtilityClass;
 import org.apache.commons.lang3.StringUtils;
 
@@ -25,6 +28,36 @@ import org.apache.commons.lang3.StringUtils;
  */
 @UtilityClass
 public class DestinationErrors {
+  public static final String WRITE_FAILED = "Write to the destination failed";
+  private static final Pattern ERROR_CODE = Pattern.compile("[A-Za-z][A-Za-z0-9_.:-]{0,63}");
+
+  /**
+   * The text users see for a write that threw {@code failure}: the sentence Fleak code wrote for
+   * it, or a fixed sentence with the SQL state a driver gave.
+   */
+  public static String describe(Throwable failure) {
+    return FleakErrorText.of(failure).orElseGet(() -> describe(WRITE_FAILED, sqlState(failure)));
+  }
+
+  /**
+   * {@code value} when it reads as a provider error code, such as {@code InvalidStream} or {@code
+   * invalid_client}; null for anything else a response put in its code field.
+   */
+  public static String errorCodeOrNull(String value) {
+    return value != null && ERROR_CODE.matcher(value).matches() ? value : null;
+  }
+
+  private static String sqlState(Throwable failure) {
+    for (Throwable current = failure;
+        current != null && current != current.getCause();
+        current = current.getCause()) {
+      if (current instanceof SQLException driverFailure
+          && StringUtils.isNotBlank(driverFailure.getSQLState())) {
+        return "SQLSTATE " + driverFailure.getSQLState();
+      }
+    }
+    return null;
+  }
 
   /**
    * @param code the provider's error code, or null when it gave none

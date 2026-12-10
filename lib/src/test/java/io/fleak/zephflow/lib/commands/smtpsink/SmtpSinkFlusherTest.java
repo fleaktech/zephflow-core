@@ -414,4 +414,20 @@ class SmtpSinkFlusherTest {
           List.of(flushedNow.errorOutputList(), flushed.errorOutputList()));
     }
   }
+
+  @Test
+  void anInvalidAddressQuotesNoneOfTheAddressParsersText() throws Exception {
+    SimpleSinkCommand.PreparedInputEvents<PreparedEmail> events = emails("not an address@@");
+    List<ErrorOutput> expected =
+        List.of(
+            new ErrorOutput(
+                events.rawAndPreparedList().getFirst().getLeft(),
+                "The email has an invalid address"));
+
+    assertEquals(
+        List.of(expected, expected),
+        List.of(
+            flusher.flushNow(events, Map.of()).errorOutputList(),
+            flusher.flush(events, Map.of()).errorOutputList()));
+  }
 }

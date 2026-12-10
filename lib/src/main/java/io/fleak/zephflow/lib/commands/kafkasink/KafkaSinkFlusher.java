@@ -331,7 +331,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         metricTags,
         failure -> {
           if (bufferBatchOnConnectivityFailure) {
-            rethrowIfConnectivity(failure);
+            rethrowIfConnectivity(failure, sendFailed(failure));
           }
         });
   }
@@ -356,14 +356,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
     if (events.isEmpty()) {
       return new SimpleSinkCommand.FlushResult(0, 0, List.of());
     }
-    try {
-      ensureBrokerReachable();
-    } catch (RuntimeException unreachable) {
-      throw new DestinationFailureException(
-          DestinationErrors.describe("Kafka broker could not be reached", errorCode(unreachable)),
-          unreachable,
-          List.of());
-    }
+    ensureBrokerReachable();
     Consumer<Throwable> throwUnlessAboutTheRecord =
         failure -> {
           if (!isPermanentRecordFailure(failure)) {
@@ -484,17 +477,21 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
             "No partition metadata available for topic " + topic);
       }
     } catch (Exception e) {
-      rethrowIfConnectivity(e);
+      rethrowIfConnectivity(
+          e, DestinationErrors.describe("Kafka broker could not be reached", errorCode(e)));
       // Not a connectivity failure: let the per-record send loop surface it as needed.
     }
   }
 
-  private void rethrowIfConnectivity(Throwable t) {
-    if (connectionFailureClassifier != null && connectionFailureClassifier.isConnectionFailure(t)) {
-      if (t instanceof RuntimeException re) {
-        throw re;
-      }
-      throw new RuntimeException(t);
+  /**
+   * Throws a connectivity failure as a {@link DestinationFailureException} with {@code message},
+   * which names the Kafka error and never the client's text; the failure stays its cause, so the
+   * store still classifies it.
+   */
+  private void rethrowIfConnectivity(Throwable failure, String message) {
+    if (connectionFailureClassifier != null
+        && connectionFailureClassifier.isConnectionFailure(failure)) {
+      throw new DestinationFailureException(message, failure, List.of());
     }
   }
 
