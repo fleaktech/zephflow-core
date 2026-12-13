@@ -284,23 +284,27 @@ class JdbcSinkFlusherHungDatabaseTest {
    * first.
    */
   @Test
-  void aLoginTheDriverEndsAtTheDeadlineFailsAsTheDeadlineDoes() {
+  void aLoginTheDriverEndsAtTheDeadlineFailsAsTheDeadlineDoes() throws Exception {
     Instant deadline = Instant.parse("2026-01-01T00:00:02Z");
     SQLException driverTimeout = new SQLException("Connection attempt timed out");
+    JdbcSinkFlusher open = flusher(POSTGRES.getJdbcUrl(), TIMEOUT);
+    JdbcSinkFlusher closed = flusher(POSTGRES.getJdbcUrl(), TIMEOUT);
+    closed.close();
 
     assertEquals(
         List.of(
             new LoginFailure(LOGIN_DEADLINE_FAILURE, "Connection attempt timed out"),
             new LoginFailure(LOGIN_DEADLINE_FAILURE, "Connection attempt timed out"),
             new LoginFailure("SQLException: Connection attempt timed out", null),
-            new LoginFailure("SQLException: Connection attempt timed out", null)),
+            new LoginFailure("SQLException: Connection attempt timed out", null),
+            new LoginFailure(
+                "SQLException: The JDBC sink is closed", "Connection attempt timed out")),
         List.of(
-            LoginFailure.of(JdbcSinkFlusher.loginFailure(driverTimeout, deadline, deadline)),
-            LoginFailure.of(
-                JdbcSinkFlusher.loginFailure(driverTimeout, deadline, deadline.plusMillis(5))),
-            LoginFailure.of(
-                JdbcSinkFlusher.loginFailure(driverTimeout, deadline, deadline.minusMillis(5))),
-            LoginFailure.of(JdbcSinkFlusher.loginFailure(driverTimeout, null, deadline))));
+            LoginFailure.of(open.loginFailure(driverTimeout, deadline, deadline)),
+            LoginFailure.of(open.loginFailure(driverTimeout, deadline, deadline.plusMillis(5))),
+            LoginFailure.of(open.loginFailure(driverTimeout, deadline, deadline.minusMillis(5))),
+            LoginFailure.of(open.loginFailure(driverTimeout, null, deadline)),
+            LoginFailure.of(closed.loginFailure(driverTimeout, deadline, deadline))));
   }
 
   @Test
