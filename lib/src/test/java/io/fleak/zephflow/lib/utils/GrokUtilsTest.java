@@ -52,12 +52,12 @@ class GrokUtilsTest {
     assertNull(assertTimeoutPreemptively(TEST_DEADLINE, () -> grok.captures(input)));
   }
 
-  @Test
-  void pathNoMatchOnLongPathReturnsQuickly() {
+  // Not covered: a failed search over thousands of "/" stays quadratic in the UNIXPATH override.
+  @ParameterizedTest
+  @ValueSource(strings = {"", "/"})
+  void pathNoMatchOnLongLetterRunReturnsQuickly(String prefix) {
     var grok = GrokUtils.compile("%{PATH:path} END", s -> {});
-    // %{PATH} stays quadratic on a failed search, so a much longer input can reach the match limit
-    // on a cold JVM. The library's UNIXPATH is exponential well before this length.
-    var input = "/" + "a".repeat(64) + " x END";
+    var input = prefix + "a".repeat(16 * 1024) + " x END";
 
     assertNull(assertTimeoutPreemptively(TEST_DEADLINE, () -> grok.captures(input)));
   }
@@ -89,10 +89,41 @@ class GrokUtilsTest {
         "/ünï/cödé END"
       })
   void unixPathCapturesMatchBuiltinDefinition(String input) {
-    var builtin = new Grok(Grok.BUILTIN_PATTERNS, "%{UNIXPATH:path} END", s -> {});
-    var actual = GrokUtils.compile("%{UNIXPATH:path} END", s -> {});
+    for (var pattern : new String[] {"%{UNIXPATH:path} END", "%{PATH:path} END"}) {
+      var builtin = new Grok(Grok.BUILTIN_PATTERNS, pattern, s -> {});
+      var actual = GrokUtils.compile(pattern, s -> {});
 
-    assertEquals(builtin.captures(input), actual.captures(input));
+      assertEquals(builtin.captures(input), actual.captures(input), pattern);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "C:\\Windows\\System32",
+        "xC:\\a",
+        "abc:\\d\\e",
+        "foo \\\\srv\\share",
+        "C:/a",
+        "a:b:\\c",
+        "C:\\a b\\c",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:\\x"
+      })
+  void windowsPathCapturesMatchBuiltinDefinition(String input) {
+    for (var pattern : new String[] {"%{PATH:path}", "%{WINPATH:path}"}) {
+      var builtin = new Grok(Grok.BUILTIN_PATTERNS, pattern, s -> {});
+      var actual = GrokUtils.compile(pattern, s -> {});
+
+      assertEquals(builtin.captures(input), actual.captures(input), pattern);
+    }
+    assertNotNull(GrokUtils.compile("%{PATH:path}", s -> {}).captures(input));
+  }
+
+  @Test
+  void windowsPathPrefixLongerThanBoundCapturesOnlyItsLastLetters() {
+    var grok = GrokUtils.compile("%{WINPATH:path}", s -> {});
+
+    assertEquals(Map.of("path", "a".repeat(32) + ":\\x"), grok.captures("a".repeat(33) + ":\\x"));
   }
 
   @Test
