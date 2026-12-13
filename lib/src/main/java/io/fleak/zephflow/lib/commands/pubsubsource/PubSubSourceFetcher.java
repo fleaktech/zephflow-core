@@ -14,6 +14,7 @@
 package io.fleak.zephflow.lib.commands.pubsubsource;
 
 import com.google.cloud.pubsub.v1.stub.SubscriberStub;
+import com.google.common.collect.Lists;
 import com.google.pubsub.v1.AcknowledgeRequest;
 import com.google.pubsub.v1.ModifyAckDeadlineRequest;
 import com.google.pubsub.v1.PubsubMessage;
@@ -25,9 +26,13 @@ import io.fleak.zephflow.lib.commands.source.CommitStrategy;
 import io.fleak.zephflow.lib.commands.source.FetchProgress;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
@@ -36,14 +41,23 @@ public class PubSubSourceFetcher implements Fetcher<PubSubReceivedMessage> {
   private static final int ACK_CHUNK_SIZE = 1000;
   // Acks handled messages in one request per second at most, and at the end of each pull.
   private static final CommitStrategy COMMIT_STRATEGY = BatchCommitStrategy.ofInterval(1000);
+  // The subscriber stub's default pull timeout, plus a margin
+  private static final int PULL_SECONDS = 65;
+  // Time left after the coming pull to handle what it returns before the next extension
+  private static final int LEASE_HEADROOM_SECONDS = 60;
+  // Pub/Sub's shortest ack deadline, assumed when the subscription's own is not known
+  private static final int MIN_ACK_DEADLINE_SECONDS = 10;
 
   private final SubscriberStub subscriberStub;
   private final String subscriptionPath;
   private final int maxMessages;
   private final boolean returnImmediately;
   private final int ackDeadlineExtensionSeconds;
-  private final ConcurrentLinkedQueue<String> pendingAckIds = new ConcurrentLinkedQueue<>();
-  private final FetchProgress<String> progress = new FetchProgress<>();
+  private final LongSupplier nanoClock;
+  private final ConcurrentLinkedQueue<Received> pendingReceived = new ConcurrentLinkedQueue<>();
+  private final FetchProgress<Received> progress = new FetchProgress<>();
+  // Messages whose ack waits for the sinks, by ack id, with when their lease ends
+  private final Map<String, Long> leaseEndNanosAwaitingAck = new LinkedHashMap<>();
 
   public PubSubSourceFetcher(
       SubscriberStub subscriberStub,
@@ -51,15 +65,35 @@ public class PubSubSourceFetcher implements Fetcher<PubSubReceivedMessage> {
       int maxMessages,
       boolean returnImmediately,
       int ackDeadlineExtensionSeconds) {
+    this(
+        subscriberStub,
+        subscriptionPath,
+        maxMessages,
+        returnImmediately,
+        ackDeadlineExtensionSeconds,
+        System::nanoTime);
+  }
+
+  PubSubSourceFetcher(
+      SubscriberStub subscriberStub,
+      String subscriptionPath,
+      int maxMessages,
+      boolean returnImmediately,
+      int ackDeadlineExtensionSeconds,
+      LongSupplier nanoClock) {
     this.subscriberStub = subscriberStub;
     this.subscriptionPath = subscriptionPath;
     this.maxMessages = maxMessages;
     this.returnImmediately = returnImmediately;
     this.ackDeadlineExtensionSeconds = ackDeadlineExtensionSeconds;
+    this.nanoClock = nanoClock;
   }
+
+  private record Received(String ackId, long leaseEndNanos) {}
 
   @Override
   public List<PubSubReceivedMessage> fetch() {
+    extendLeasesOfMessagesAwaitingAck();
     PullRequest request =
         PullRequest.newBuilder()
             .setSubscription(subscriptionPath)
@@ -72,29 +106,16 @@ public class PubSubSourceFetcher implements Fetcher<PubSubReceivedMessage> {
 
     if (received.isEmpty()) {
       log.debug("No messages received from Pub/Sub subscription: {}", subscriptionPath);
-      pendingAckIds.addAll(progress.next(List.of()));
+      pendingReceived.addAll(progress.next(List.of()));
       return List.of();
     }
 
-    if (ackDeadlineExtensionSeconds > 0) {
-      List<String> ackIds = received.stream().map(ReceivedMessage::getAckId).toList();
-      try {
-        subscriberStub
-            .modifyAckDeadlineCallable()
-            .call(
-                ModifyAckDeadlineRequest.newBuilder()
-                    .setSubscription(subscriptionPath)
-                    .addAllAckIds(ackIds)
-                    .setAckDeadlineSeconds(ackDeadlineExtensionSeconds)
-                    .build());
-      } catch (Exception e) {
-        log.warn(
-            "Failed to extend ack deadline for {} messages on subscription {}",
-            ackIds.size(),
-            subscriptionPath,
-            e);
-      }
+    List<String> ackIds = received.stream().map(ReceivedMessage::getAckId).toList();
+    int leaseSeconds = MIN_ACK_DEADLINE_SECONDS;
+    if (ackDeadlineExtensionSeconds > 0 && modifyAckDeadline(ackIds, ackDeadlineExtensionSeconds)) {
+      leaseSeconds = ackDeadlineExtensionSeconds;
     }
+    long leaseEndNanos = nanoClock.getAsLong() + Duration.ofSeconds(leaseSeconds).toNanos();
 
     List<PubSubReceivedMessage> result = new ArrayList<>(received.size());
     for (ReceivedMessage rm : received) {
@@ -103,7 +124,8 @@ public class PubSubSourceFetcher implements Fetcher<PubSubReceivedMessage> {
           new PubSubReceivedMessage(
               message.getData().toByteArray(), message.getMessageId(), rm.getAckId()));
     }
-    pendingAckIds.addAll(progress.next(received.stream().map(ReceivedMessage::getAckId).toList()));
+    pendingReceived.addAll(
+        progress.next(ackIds.stream().map(ackId -> new Received(ackId, leaseEndNanos)).toList()));
 
     log.debug("Fetched {} messages from Pub/Sub subscription: {}", result.size(), subscriptionPath);
     return result;
@@ -116,37 +138,94 @@ public class PubSubSourceFetcher implements Fetcher<PubSubReceivedMessage> {
 
   @Override
   public Committer committer() {
-    return new Committer() {
+    return new PositionCommitter() {
       @Override
       public void commit() {
-        pendingAckIds.addAll(progress.rest());
-        ackPending();
+        pendingReceived.addAll(progress.rest());
+        acknowledge(takePending().stream().map(Received::ackId).toList());
       }
 
       @Override
-      public void commitThrough(int handledRecords) {
-        pendingAckIds.addAll(progress.through(handledRecords));
-        ackPending();
+      public Position positionThrough(int handledRecords) {
+        pendingReceived.addAll(progress.through(handledRecords));
+        List<Received> handled = takePending();
+        handled.forEach(
+            message -> leaseEndNanosAwaitingAck.put(message.ackId(), message.leaseEndNanos()));
+        List<String> ackIds = handled.stream().map(Received::ackId).toList();
+        return () -> {
+          ackIds.forEach(leaseEndNanosAwaitingAck::remove);
+          acknowledge(ackIds);
+        };
       }
     };
   }
 
-  private void ackPending() {
-    List<String> ackIds = new ArrayList<>();
-    String ackId;
-    while ((ackId = pendingAckIds.poll()) != null) {
-      ackIds.add(ackId);
-      if (ackIds.size() >= ACK_CHUNK_SIZE) {
-        ackChunk(ackIds);
-        ackIds.clear();
-      }
+  /**
+   * Keeps the messages whose ack waits for the sinks leased through the coming pull, so Pub/Sub
+   * does not deliver them again while the sinks still hold them.
+   */
+  private void extendLeasesOfMessagesAwaitingAck() {
+    if (leaseEndNanosAwaitingAck.isEmpty()) {
+      return;
     }
-    if (!ackIds.isEmpty()) {
-      ackChunk(ackIds);
+    int extensionSeconds =
+        Math.min(
+            PubSubSourceDto.MAX_ACK_DEADLINE_EXTENSION_SECONDS,
+            Math.max(ackDeadlineExtensionSeconds, PULL_SECONDS + LEASE_HEADROOM_SECONDS));
+    long now = nanoClock.getAsLong();
+    // An ended lease cannot be extended: Pub/Sub may already have delivered the message again
+    leaseEndNanosAwaitingAck.values().removeIf(leaseEndNanos -> leaseEndNanos <= now);
+    long pullEndsNanos = now + Duration.ofSeconds(PULL_SECONDS).toNanos();
+    List<String> lapsing =
+        leaseEndNanosAwaitingAck.entrySet().stream()
+            .filter(entry -> entry.getValue() <= pullEndsNanos)
+            .map(Map.Entry::getKey)
+            .toList();
+    long leaseEndNanos = now + Duration.ofSeconds(extensionSeconds).toNanos();
+    for (List<String> chunk : Lists.partition(lapsing, ACK_CHUNK_SIZE)) {
+      if (modifyAckDeadline(chunk, extensionSeconds)) {
+        chunk.forEach(ackId -> leaseEndNanosAwaitingAck.put(ackId, leaseEndNanos));
+      }
     }
   }
 
-  private void ackChunk(List<String> ackIds) {
+  private boolean modifyAckDeadline(List<String> ackIds, int ackDeadlineSeconds) {
+    try {
+      subscriberStub
+          .modifyAckDeadlineCallable()
+          .call(
+              ModifyAckDeadlineRequest.newBuilder()
+                  .setSubscription(subscriptionPath)
+                  .addAllAckIds(ackIds)
+                  .setAckDeadlineSeconds(ackDeadlineSeconds)
+                  .build());
+      return true;
+    } catch (Exception e) {
+      log.warn(
+          "Failed to extend ack deadline for {} messages on subscription {}",
+          ackIds.size(),
+          subscriptionPath,
+          e);
+      return false;
+    }
+  }
+
+  private List<Received> takePending() {
+    List<Received> taken = new ArrayList<>();
+    Received received;
+    while ((received = pendingReceived.poll()) != null) {
+      taken.add(received);
+    }
+    return taken;
+  }
+
+  private void acknowledge(List<String> ackIds) {
+    for (List<String> chunk : Lists.partition(ackIds, ACK_CHUNK_SIZE)) {
+      acknowledgeChunk(chunk);
+    }
+  }
+
+  private void acknowledgeChunk(List<String> ackIds) {
     try {
       subscriberStub
           .acknowledgeCallable()

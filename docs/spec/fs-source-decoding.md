@@ -132,8 +132,9 @@ instead of reading a file that cannot be read (3.2); its value is empty too.
 | Downstream failure: any exception from `accept`, such as a node failing a record while a DLQ is configured, or a node failing to initialize, with or without a DLQ | No DLQ entry, as before. Logged at error. The file ends early (3.1) and is counted as `downstream_error`. Without a DLQ, the runner drops and counts failed records without throwing, as before |
 | A parquet file that does not fit in `localSpoolMaxBytes` (3.2) | One entry, first line `FILE_TOO_LARGE <format> file`, value empty, metadata `__md_fs_source_urn`. The file is checkpointed as done |
 
-The shared run takes a policy. The S3 realtime source keeps its own: read failures, downstream
-failures and outcomes that end the object become summary entries. FsSource ends the file early on
+The shared run takes a policy. The S3 realtime source keeps its own: read failures and outcomes
+that end the object become summary entries, and each record of a batch that fails downstream gets
+its own entry holding the record's JSON. FsSource ends the file early on
 read and downstream failures. When a file ends early, batches already emitted and record entries
 already written stand; the next run emits and writes them again.
 
@@ -474,8 +475,13 @@ The first plan is the version of this design that was agreed before implementati
   avro block can need 150–250 times `maxDocumentBytes`, and a protobuf message about 300 times its
   limit. Parquet's footer and row group budget becomes `maxFileBytes`, with rows up to that size. A
   large `maxFileBytes` needs a heap to match.
-- A file is checkpointed while its DLQ entries may still be in the DLQ writer's buffer. A crash at
-  that moment loses them, as before.
+- A file is checkpointed only after its DLQ entries are uploaded, so the checkpoint waits for one
+  DLQ upload when the file has entries. An entry whose upload fails after the writer's retries is
+  counted as not written and the file is still checkpointed, as before.
+- A file is checkpointed only once the sinks have delivered its records. A sink that holds records
+  in memory (S3, Databricks, Splunk HEC) delays the checkpoint until it flushes them; a crash before
+  that reads the file again on the next run, so its records can reach the sink twice. A write the
+  sink gives up on while the pipeline stops is not delivered either, so the file is read again.
 - Several replicas on one machine each use up to `localSpoolMaxBytes` of its disk.
 - The memory limits of the S3 realtime spec 9 (tree documents near the limit, the DLQ writer's
   buffer) apply here too.

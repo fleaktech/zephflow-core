@@ -25,12 +25,23 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.NodeExecutionException;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
+import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
+import java.io.Serializable;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.mockito.MockedStatic;
 
 class SimpleSourceCommandTest {
 
@@ -38,6 +49,7 @@ class SimpleSourceCommandTest {
   private static class TestSimpleSourceCommand extends SimpleSourceCommand<SerializedEvent> {
     private final String commandName;
     private final SourceExecutionContext<SerializedEvent> testExecutionContext;
+    DlqWriter sampleWriter;
 
     TestSimpleSourceCommand(
         String nodeId,
@@ -69,6 +81,11 @@ class SimpleSourceCommandTest {
         String nodeId) {
       return testExecutionContext;
     }
+
+    @Override
+    DlqWriter createSampleWriter(JobContext.DlqConfig dlqConfig, String keyPrefix) {
+      return sampleWriter == null ? super.createSampleWriter(dlqConfig, keyPrefix) : sampleWriter;
+    }
   }
 
   private static final String TEST_NODE_ID = "testNode";
@@ -77,6 +94,7 @@ class SimpleSourceCommandTest {
   private static final byte[] JSON = "{\"a\":1}".getBytes();
   private static final RecordFleakData RECORD = (RecordFleakData) FleakData.wrap(Map.of("a", 1));
   private static final byte[] NOT_JSON = "test data".getBytes();
+  private static final String SAMPLE_KEY_PREFIX = "dev/pipeline/deployment/run";
 
   private JobContext mockJobContext;
   private ConfigParser mockConfigParser;
@@ -340,12 +358,90 @@ class SimpleSourceCommandTest {
   }
 
   @Test
-  void aBatchEmittingConverterSamplesOneItemPerInterval() {
-    RawDataConverter<SerializedEvent> plain = mock();
-    BatchEmittingConverter<SerializedEvent> batching = mock();
+  void plainConverterSamplesTheFetchedMessages() throws Exception {
+    when(mockJobContext.getDlqConfig()).thenReturn(JobContext.S3DlqConfig.builder().build());
+    List<SerializedEvent> samples = new ArrayList<>();
+    command.sampleWriter = mock(DlqWriter.class);
+    doAnswer(
+            invocation -> {
+              samples.add(invocation.getArgument(1));
+              return null;
+            })
+        .when(command.sampleWriter)
+        .writeToDlq(anyLong(), any(), anyString(), anyString());
+    when(mockEncoder.serialize(any()))
+        .thenAnswer(
+            invocation -> {
+              SerializedEvent raw = invocation.getArgument(0);
+              return new SerializedEvent(
+                  null,
+                  ("encoded " + new String(raw.value(), StandardCharsets.UTF_8)).getBytes(),
+                  null);
+            });
+    List<SerializedEvent> fetched =
+        IntStream.range(0, 15)
+            .mapToObj(i -> new SerializedEvent(null, ("{\"a\":" + i + "}").getBytes(), null))
+            .toList();
+    when(mockFetcher.fetch())
+        .thenAnswer(
+            i -> {
+              command.terminate();
+              return fetched;
+            });
+    when(mockCommitStrategy.getCommitMode()).thenReturn(CommitStrategy.CommitMode.BATCH);
+    when(mockCommitStrategy.shouldCommitNow(anyInt(), anyLong())).thenReturn(false);
 
-    assertEquals(
-        RawDataSampler.SAMPLES_PER_INTERVAL, SimpleSourceCommand.samplesPerInterval(plain));
-    assertEquals(1, SimpleSourceCommand.samplesPerInterval(batching));
+    command.initialize(mockMetricClientProvider);
+    command.execute("testUser", mockSourceEventAcceptor);
+
+    Set<String> sampled = new HashSet<>();
+    samples.forEach(sample -> sampled.add(new String(sample.value(), StandardCharsets.UTF_8)));
+    Set<String> encoded = new HashSet<>();
+    IntStream.range(0, 15).forEach(i -> encoded.add("encoded {\"a\":" + i + "}"));
+    assertEquals(10, samples.size());
+    assertEquals(10, sampled.size());
+    assertTrue(encoded.containsAll(sampled), sampled.toString());
+  }
+
+  @Test
+  void aJobThatSkipsRawDataSamplingGetsTheNoOpSampler() {
+    givenADlq(Map.of(JobContext.FLAG_SKIP_RAW_DATA_SAMPLING, true));
+    try (MockedStatic<DlqWriterFactory> factory = mockStatic(DlqWriterFactory.class)) {
+      RawDataSampler<SerializedEvent> sampler = command.createRawDataSampler(mockEncoder);
+
+      assertSame(RawDataSampler.noOp(), sampler);
+      factory.verify(() -> DlqWriterFactory.createSampleWriter(any(), any()), never());
+    }
+  }
+
+  static List<Map<String, Serializable>> propertiesOfAJobThatSamples() {
+    return List.of(Map.of(), Map.of(JobContext.FLAG_SKIP_RAW_DATA_SAMPLING, false));
+  }
+
+  @ParameterizedTest
+  @MethodSource("propertiesOfAJobThatSamples")
+  void aJobWithADlqSamplesRawData(Map<String, Serializable> otherProperties) {
+    JobContext.DlqConfig dlqConfig = givenADlq(otherProperties);
+    try (MockedStatic<DlqWriterFactory> factory = mockStatic(DlqWriterFactory.class)) {
+      factory
+          .when(() -> DlqWriterFactory.createSampleWriter(dlqConfig, SAMPLE_KEY_PREFIX))
+          .thenReturn(mockDlqWriter);
+
+      RawDataSampler<SerializedEvent> sampler = command.createRawDataSampler(mockEncoder);
+
+      assertNotSame(RawDataSampler.noOp(), sampler);
+      factory.verify(
+          () -> DlqWriterFactory.createSampleWriter(dlqConfig, SAMPLE_KEY_PREFIX), times(1));
+    }
+  }
+
+  private JobContext.DlqConfig givenADlq(Map<String, Serializable> otherProperties) {
+    JobContext.DlqConfig dlqConfig =
+        JobContext.S3DlqConfig.builder().region("us-east-1").bucket("dlq-bucket").build();
+    Map<String, Serializable> properties = new HashMap<>(otherProperties);
+    properties.put(JobContext.DATA_KEY_PREFIX, SAMPLE_KEY_PREFIX);
+    when(mockJobContext.getDlqConfig()).thenReturn(dlqConfig);
+    when(mockJobContext.getOtherProperties()).thenReturn(properties);
+    return dlqConfig;
   }
 }

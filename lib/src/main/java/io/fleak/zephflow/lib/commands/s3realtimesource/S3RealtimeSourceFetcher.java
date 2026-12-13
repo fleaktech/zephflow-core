@@ -17,6 +17,8 @@ import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.lib.commands.source.CommitStrategy;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.PerRecordCommitStrategy;
+import io.fleak.zephflow.lib.commands.sqssource.SqsMessagesAwaitingDelete;
+import io.fleak.zephflow.lib.dlq.DlqMetadata;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import java.nio.charset.StandardCharsets;
@@ -24,6 +26,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
+import java.util.function.LongSupplier;
 import lombok.extern.slf4j.Slf4j;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
@@ -56,6 +59,8 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
   // adds to this queue on success; the committer drains it. Failed messages are never added, so
   // they are left undeleted for SQS redelivery.
   private final Queue<String> confirmedReceiptHandles;
+  private final SqsMessagesAwaitingDelete awaitingDelete;
+  private long visibleAgainNanosOfLatestReceive;
 
   public S3RealtimeSourceFetcher(
       SqsClient sqsClient,
@@ -69,6 +74,34 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
       String nodeId,
       FleakCounter deserializeFailureCounter,
       Queue<String> confirmedReceiptHandles) {
+    this(
+        sqsClient,
+        s3Clients,
+        queueUrl,
+        maxNumberOfMessages,
+        waitTimeSeconds,
+        visibilityTimeoutSeconds,
+        maxRetries,
+        dlqWriter,
+        nodeId,
+        deserializeFailureCounter,
+        confirmedReceiptHandles,
+        System::nanoTime);
+  }
+
+  S3RealtimeSourceFetcher(
+      SqsClient sqsClient,
+      S3RegionalClientProvider s3Clients,
+      String queueUrl,
+      int maxNumberOfMessages,
+      int waitTimeSeconds,
+      int visibilityTimeoutSeconds,
+      int maxRetries,
+      DlqWriter dlqWriter,
+      String nodeId,
+      FleakCounter deserializeFailureCounter,
+      Queue<String> confirmedReceiptHandles,
+      LongSupplier nanoClock) {
     this.sqsClient = sqsClient;
     this.s3Clients = s3Clients;
     this.queueUrl = queueUrl;
@@ -80,10 +113,14 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
     this.nodeId = nodeId;
     this.deserializeFailureCounter = deserializeFailureCounter;
     this.confirmedReceiptHandles = confirmedReceiptHandles;
+    this.awaitingDelete =
+        new SqsMessagesAwaitingDelete(
+            sqsClient, queueUrl, waitTimeSeconds, visibilityTimeoutSeconds, nanoClock);
   }
 
   @Override
   public List<S3EventMessage> fetch() {
+    awaitingDelete.extendVisibilityThroughReceive();
     ReceiveMessageRequest request =
         ReceiveMessageRequest.builder()
             .queueUrl(queueUrl)
@@ -94,32 +131,39 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
             .build();
 
     ReceiveMessageResponse response = sqsClient.receiveMessage(request);
+    visibleAgainNanosOfLatestReceive = awaitingDelete.visibleAgainNanosOfReceiveNow();
     List<Message> messages = response.messages();
     if (messages == null || messages.isEmpty()) {
       return List.of();
     }
 
     List<S3EventMessage> result = new ArrayList<>(messages.size());
+    // Deleted only once their dead letters are stored, so a crash cannot lose them
+    List<String> deadLetteredReceiptHandles = new ArrayList<>();
     for (Message message : messages) {
       List<S3ObjectRef> refs;
       try {
         refs = S3EventNotificationParser.parse(message.body());
       } catch (S3EventNotificationParser.NotS3NotificationException e) {
-        reject(
+        if (reject(
             message,
             "NOT_S3_NOTIFICATION sqs message\nAction: this queue receives messages that are not S3"
                 + " event notifications: to read ordinary events from it use the AWS SQS source"
                 + " instead; for S3 events routed through EventBridge, send S3 event notifications"
                 + " to this queue directly or through SNS; otherwise stop whatever sends them here\n"
-                + e.getMessage());
+                + e.getMessage())) {
+          deadLetteredReceiptHandles.add(message.receiptHandle());
+        }
         continue;
       } catch (Exception e) {
-        reject(
+        if (reject(
             message,
             "MALFORMED s3 notification\nAction: check that only S3 event notifications in S3's JSON format are sent to"
                 + " this queue, and fix what sends the others\nfailed to parse S3 event"
                 + " notification: "
-                + e.getMessage());
+                + e.getMessage())) {
+          deadLetteredReceiptHandles.add(message.receiptHandle());
+        }
         continue;
       }
 
@@ -140,16 +184,23 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
                 + receiveCount(message)
                 + " times, over maxRetries="
                 + maxRetries;
-        if (!deadLetter(message, retriesError)) {
+        if (deadLetter(message, retriesError)) {
+          deadLetteredReceiptHandles.add(message.receiptHandle());
+        } else {
           log.warn(
               "dropping SQS message {} (no DLQ configured): {}", message.messageId(), retriesError);
+          deleteMessage(message.receiptHandle());
         }
-        deleteMessage(message.receiptHandle());
         continue;
       }
 
       result.add(
           new S3EventMessage(message.messageId(), message.receiptHandle(), message.body(), refs));
+    }
+
+    if (!deadLetteredReceiptHandles.isEmpty()) {
+      dlqWriter.flush();
+      deadLetteredReceiptHandles.forEach(this::deleteMessage);
     }
 
     log.debug("fetched {} S3 event messages from queue {}", result.size(), queueUrl);
@@ -161,14 +212,40 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
     return false;
   }
 
+  /**
+   * The source commits after each acknowledged message, before the next receive, so the confirmed
+   * receipt handles all belong to the latest receive.
+   */
   @Override
   public Committer committer() {
-    return () -> {
-      String receiptHandle;
-      while ((receiptHandle = confirmedReceiptHandles.poll()) != null) {
-        deleteMessage(receiptHandle);
+    return new PositionCommitter() {
+      @Override
+      public void commit() {
+        takeConfirmed().forEach(S3RealtimeSourceFetcher.this::deleteMessage);
+      }
+
+      @Override
+      public Position positionThrough(int handledRecords) {
+        List<String> confirmed = takeConfirmed();
+        confirmed.forEach(
+            receiptHandle -> awaitingDelete.add(receiptHandle, visibleAgainNanosOfLatestReceive));
+        return () ->
+            confirmed.forEach(
+                receiptHandle -> {
+                  awaitingDelete.remove(receiptHandle);
+                  deleteMessage(receiptHandle);
+                });
       }
     };
+  }
+
+  private List<String> takeConfirmed() {
+    List<String> confirmed = new ArrayList<>();
+    String receiptHandle;
+    while ((receiptHandle = confirmedReceiptHandles.poll()) != null) {
+      confirmed.add(receiptHandle);
+    }
+    return confirmed;
   }
 
   @Override
@@ -217,17 +294,18 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
   }
 
   // Counted so the panel shows an error; without a DLQ the message stays queued for redelivery.
-  private void reject(Message message, String errorMsg) {
+  // Returns whether it was dead-lettered, so the caller deletes it once the DLQ has it.
+  private boolean reject(Message message, String errorMsg) {
     deserializeFailureCounter.increase(Map.of());
     if (deadLetter(message, errorMsg)) {
       log.warn("dead-lettered SQS message {}: {}", message.messageId(), errorMsg);
-      deleteMessage(message.receiptHandle());
-    } else {
-      log.warn(
-          "keeping SQS message {} in the queue (no DLQ configured): {}",
-          message.messageId(),
-          errorMsg);
+      return true;
     }
+    log.warn(
+        "keeping SQS message {} in the queue (no DLQ configured): {}",
+        message.messageId(),
+        errorMsg);
+    return false;
   }
 
   private boolean deadLetter(Message message, String errorMsg) {
@@ -240,7 +318,7 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
                 ? null
                 : message.messageId().getBytes(StandardCharsets.UTF_8),
             message.body().getBytes(StandardCharsets.UTF_8),
-            null);
+            DlqMetadata.SOURCE_DATA_FLAG);
     dlqWriter.writeToDlq(System.currentTimeMillis(), raw, errorMsg, nodeId);
     return true;
   }

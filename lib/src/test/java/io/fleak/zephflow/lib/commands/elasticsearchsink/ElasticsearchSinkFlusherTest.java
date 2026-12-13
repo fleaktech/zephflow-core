@@ -16,10 +16,12 @@ package io.fleak.zephflow.lib.commands.elasticsearchsink;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.sun.net.httpserver.HttpServer;
+import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.execution.*;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -127,6 +129,10 @@ class ElasticsearchSinkFlusherTest {
   private record FakeEs(HttpServer server, AtomicReference<byte[]> lastBody, AtomicInteger requests)
       implements AutoCloseable {
     static FakeEs serving(String bulkResponseJson) throws IOException {
+      return serving(200, bulkResponseJson);
+    }
+
+    static FakeEs serving(int status, String bulkResponseJson) throws IOException {
       HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
       AtomicReference<byte[]> lastBody = new AtomicReference<>();
       AtomicInteger requests = new AtomicInteger();
@@ -136,7 +142,7 @@ class ElasticsearchSinkFlusherTest {
             requests.incrementAndGet();
             lastBody.set(exchange.getRequestBody().readAllBytes());
             byte[] out = bulkResponseJson.getBytes(StandardCharsets.UTF_8);
-            exchange.sendResponseHeaders(200, out.length);
+            exchange.sendResponseHeaders(status, out.length);
             try (OutputStream os = exchange.getResponseBody()) {
               os.write(out);
             }
@@ -152,6 +158,90 @@ class ElasticsearchSinkFlusherTest {
     @Override
     public void close() {
       server.stop(0);
+    }
+  }
+
+  @Test
+  void flushNowThrowsWhenElasticsearchRejectsADocumentWithTooManyRequests() throws Exception {
+    try (FakeEs es =
+        FakeEs.serving(
+            "{\"errors\":true,\"items\":[{\"index\":{\"status\":201}},"
+                + "{\"index\":{\"status\":429,\"error\":{\"reason\":\"rejected execution\"}}}]}")) {
+      ElasticsearchSinkFlusher flusher =
+          new ElasticsearchSinkFlusher(es.host(), "idx", null, null, Map.of());
+
+      DestinationFailureException failure =
+          assertThrows(
+              DestinationFailureException.class, () -> flusher.flushNow(twoDocs(), Map.of()));
+
+      assertEquals("Elasticsearch could not index a document (HTTP 429)", failure.getMessage());
+    }
+  }
+
+  @Test
+  void flushNowThrowsWhenTheBulkRequestIsUnavailable() throws Exception {
+    try (FakeEs es = FakeEs.serving(503, "unavailable")) {
+      ElasticsearchSinkFlusher flusher =
+          new ElasticsearchSinkFlusher(es.host(), "idx", null, null, Map.of());
+
+      DestinationFailureException failure =
+          assertThrows(
+              DestinationFailureException.class, () -> flusher.flushNow(twoDocs(), Map.of()));
+
+      assertEquals("Elasticsearch bulk request failed (HTTP 503)", failure.getMessage());
+    }
+  }
+
+  @Test
+  void flushNowThrowsWhenElasticsearchCannotBeReached() throws Exception {
+    String host;
+    try (FakeEs es = FakeEs.serving("{}")) {
+      host = es.host();
+    }
+    ElasticsearchSinkFlusher flusher =
+        new ElasticsearchSinkFlusher(host, "idx", null, null, Map.of());
+
+    assertThrows(DestinationFailureException.class, () -> flusher.flushNow(twoDocs(), Map.of()));
+  }
+
+  @Test
+  void flushNowReturnsADocumentElasticsearchCannotMap() throws Exception {
+    try (FakeEs es =
+        FakeEs.serving(
+            "{\"errors\":true,\"items\":[{\"index\":{\"status\":201}},"
+                + "{\"index\":{\"status\":400,\"error\":{\"reason\":\"failed to parse\"}}}]}")) {
+      ElasticsearchSinkFlusher flusher =
+          new ElasticsearchSinkFlusher(es.host(), "idx", null, null, Map.of());
+
+      RecordFleakData first = (RecordFleakData) FleakData.wrap(Map.of("doc", "a"));
+      RecordFleakData second = (RecordFleakData) FleakData.wrap(Map.of("doc", "b"));
+      SimpleSinkCommand.PreparedInputEvents<ElasticsearchOutboundDoc> docs =
+          new SimpleSinkCommand.PreparedInputEvents<>();
+      docs.add(first, new ElasticsearchOutboundDoc(DOC_A));
+      docs.add(second, new ElasticsearchOutboundDoc(DOC_B));
+
+      SimpleSinkCommand.FlushResult result = flusher.flushNow(docs, Map.of());
+
+      assertEquals(
+          new SimpleSinkCommand.FlushResult(
+              1,
+              ("{\"index\":{\"_index\":\"idx\"}}\n" + DOC_A + "\n").length(),
+              List.of(new ErrorOutput(second, "Elasticsearch rejected the document (HTTP 400)"))),
+          result);
+    }
+  }
+
+  @Test
+  void flushNowThrowsWhenElasticsearchReturnsNoResultForADocument() throws Exception {
+    try (FakeEs es = FakeEs.serving("{\"errors\":false,\"items\":[]}")) {
+      ElasticsearchSinkFlusher flusher =
+          new ElasticsearchSinkFlusher(es.host(), "idx", null, null, Map.of());
+
+      DestinationFailureException failure =
+          assertThrows(
+              DestinationFailureException.class, () -> flusher.flushNow(twoDocs(), Map.of()));
+
+      assertEquals("Elasticsearch returned 0 results for 2 documents", failure.getMessage());
     }
   }
 
@@ -204,6 +294,132 @@ class ElasticsearchSinkFlusherTest {
       assertEquals(expected, result.flushedDataSize());
       assertTrue(
           result.flushedDataSize() < fullBody, "must not credit bytes for the rejected document");
+    }
+  }
+
+  private static final String MAPPING_REJECTION =
+      "{\"errors\":true,\"items\":[{\"index\":{\"status\":201}},"
+          + "{\"index\":{\"status\":400,\"error\":{\"type\":\"mapper_parsing_exception\","
+          + "\"reason\":\"failed to parse field [host] on node es-1.collector.internal.example\"}}}]}";
+
+  @Test
+  void flushNowNamesTheStatusAndErrorTypeInsteadOfTheResponseBody() throws Exception {
+    try (FakeEs es =
+        FakeEs.serving(
+            503,
+            "{\"error\":{\"type\":\"cluster_block_exception\",\"reason\":\"index [logs] blocked"
+                + " on node es-1.collector.internal.example\"},\"status\":503}")) {
+      ElasticsearchSinkFlusher flusher =
+          new ElasticsearchSinkFlusher(es.host(), "idx", null, null, Map.of());
+
+      DestinationFailureException failure =
+          assertThrows(
+              DestinationFailureException.class, () -> flusher.flushNow(twoDocs(), Map.of()));
+
+      assertEquals(
+          "Elasticsearch bulk request failed (cluster_block_exception, HTTP 503)",
+          failure.getMessage());
+    }
+  }
+
+  @Test
+  void flushNowNamesTheErrorTypeOfADocumentInsteadOfItsReason() throws Exception {
+    try (FakeEs es =
+        FakeEs.serving(
+            "{\"errors\":true,\"items\":[{\"index\":{\"status\":429,\"error\":{\"type\":"
+                + "\"es_rejected_execution_exception\",\"reason\":\"rejected execution on node"
+                + " es-1.collector.internal.example\"}}},{\"index\":{\"status\":201}}]}")) {
+      ElasticsearchSinkFlusher flusher =
+          new ElasticsearchSinkFlusher(es.host(), "idx", null, null, Map.of());
+
+      DestinationFailureException failure =
+          assertThrows(
+              DestinationFailureException.class, () -> flusher.flushNow(twoDocs(), Map.of()));
+
+      assertEquals(
+          "Elasticsearch could not index a document (es_rejected_execution_exception, HTTP 429)",
+          failure.getMessage());
+    }
+  }
+
+  @Test
+  void flushNowSaysElasticsearchCouldNotBeReached() throws Exception {
+    String host;
+    try (FakeEs es = FakeEs.serving("{}")) {
+      host = es.host();
+    }
+    ElasticsearchSinkFlusher flusher =
+        new ElasticsearchSinkFlusher(host, "idx", null, null, Map.of());
+
+    DestinationFailureException failure =
+        assertThrows(
+            DestinationFailureException.class, () -> flusher.flushNow(twoDocs(), Map.of()));
+
+    assertEquals("Elasticsearch could not be reached", failure.getMessage());
+  }
+
+  @Test
+  void aRejectedDocumentNamesTheErrorTypeInsteadOfItsReason() throws Exception {
+    try (FakeEs es = FakeEs.serving(MAPPING_REJECTION)) {
+      ElasticsearchSinkFlusher flusher =
+          new ElasticsearchSinkFlusher(es.host(), "idx", null, null, Map.of());
+      SimpleSinkCommand.PreparedInputEvents<ElasticsearchOutboundDoc> docs = twoDocs();
+      RecordFleakData second = docs.rawAndPreparedList().get(1).getLeft();
+      List<ErrorOutput> expected =
+          List.of(
+              new ErrorOutput(
+                  second,
+                  "Elasticsearch rejected the document (mapper_parsing_exception, HTTP 400)"));
+
+      assertEquals(
+          List.of(expected, expected, expected),
+          List.of(
+              flusher.flushNow(docs, Map.of()).errorOutputList(),
+              flusher.flush(docs, Map.of()).errorOutputList(),
+              flusher.flushBounded(docs, Map.of(), hooks(() -> {})).errorOutputList()));
+    }
+  }
+
+  @Test
+  void aFailedBulkRequestNamesTheStatusInsteadOfTheResponseBody() throws Exception {
+    try (FakeEs es =
+        FakeEs.serving(400, "<html>Bad request from proxy.collector.internal.example</html>")) {
+      ElasticsearchSinkFlusher flusher =
+          new ElasticsearchSinkFlusher(es.host(), "idx", null, null, Map.of());
+      SimpleSinkCommand.PreparedInputEvents<ElasticsearchOutboundDoc> docs = twoDocs();
+      String failed = "Elasticsearch bulk request failed (HTTP 400)";
+      List<ErrorOutput> expected =
+          List.of(
+              new ErrorOutput(docs.rawAndPreparedList().get(0).getLeft(), failed),
+              new ErrorOutput(docs.rawAndPreparedList().get(1).getLeft(), failed));
+
+      assertEquals(
+          List.of(expected, expected, expected),
+          List.of(
+              flusher.flushNow(docs, Map.of()).errorOutputList(),
+              flusher.flush(docs, Map.of()).errorOutputList(),
+              flusher.flushBounded(docs, Map.of(), hooks(() -> {})).errorOutputList()));
+    }
+  }
+
+  @Test
+  void anUnreadableSuccessResponseQuotesNoneOfItsBody() throws Exception {
+    try (FakeEs es = FakeEs.serving("<html>Served by proxy.collector.internal.example</html>")) {
+      ElasticsearchSinkFlusher flusher =
+          new ElasticsearchSinkFlusher(es.host(), "idx", null, null, Map.of());
+      SimpleSinkCommand.PreparedInputEvents<ElasticsearchOutboundDoc> docs = twoDocs();
+
+      List<String> messages =
+          List.of(
+              assertThrows(IllegalStateException.class, () -> flusher.flush(docs, Map.of()))
+                  .getMessage(),
+              assertThrows(
+                      IllegalStateException.class,
+                      () -> flusher.flushBounded(docs, Map.of(), hooks(() -> {})))
+                  .getMessage());
+
+      String unreadable = "Elasticsearch returned an unreadable response";
+      assertEquals(List.of(unreadable, unreadable), messages);
     }
   }
 }

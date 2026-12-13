@@ -21,8 +21,10 @@ import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.api.structure.StringPrimitiveFleakData;
 import io.fleak.zephflow.lib.commands.NodeExecutionException;
+import io.fleak.zephflow.lib.commands.NodeExecutionException.FailedRecord;
 import io.fleak.zephflow.lib.commands.filedecode.DlqTexts.OversizedText;
 import io.fleak.zephflow.lib.commands.source.BatchEmittingConverter.Emitter;
+import io.fleak.zephflow.lib.commands.source.RecordJsonEncoder;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import io.fleak.zephflow.lib.serdes.decode.DecodeOutcome;
@@ -31,6 +33,8 @@ import io.fleak.zephflow.lib.serdes.decode.RawSpan;
 import io.fleak.zephflow.lib.serdes.decode.SourceReadException;
 import io.fleak.zephflow.lib.serdes.decode.internal.UndeclaredCompressionException;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -42,13 +46,16 @@ import software.amazon.awssdk.awscore.exception.AwsServiceException;
  * Handles the decoder outcomes of one unit (an object or a file): emits its records in bounded
  * batches while it is decoded, dead-letters a bad record that carries at most 128 KiB with its own
  * bytes, and summarizes every other failure once per unit and kind. Depending on the {@link
- * Policy}, a read or downstream failure is summarized too, or ends the unit early without its
- * summaries so that it can be read again.
+ * Policy}, a read failure is summarized too and the records of a batch that fails downstream (all
+ * of them when the runner cannot name the failed ones) are dead-lettered as their JSON, or either
+ * failure ends the unit early without its summaries so that it can be read again.
  */
 @Slf4j
 public final class UnitRun {
 
   public static final int MAX_RECORD_ENTRY_BYTES = 128 * 1024;
+  public static final String RECORD_OVER_CAP =
+      "; the record's JSON is over 128 KiB, so the notification stands for it";
   public static final int MAX_BATCH_RECORDS = 1000;
   private static final long VALUE_BYTES = 8;
   private static final String UNKNOWN_NODE = "unknown";
@@ -69,7 +76,7 @@ public final class UnitRun {
    *
    * @param endEarly whether a read failure, a downstream failure, a terminal {@code
    *     CORRUPT_COMPRESSION} and compressed input with no compression configured end the unit
-   *     early, without its summaries, instead of being summarized
+   *     early, without its summaries, instead of being summarized or dead-lettered record by record
    * @param keepSmallDocuments whether a terminal {@code Failed} of a whole document (record index
    *     -1) is dead-lettered with its bytes when they fit, like a bad record
    * @param summarizeWithoutDlq whether, without a DLQ, bad records are counted into summaries and
@@ -137,14 +144,11 @@ public final class UnitRun {
     }
   }
 
-  /** The downstream failures at one node for one unit. */
-  private static final class Downstream {
-    final String stackTrace;
-    final RecordRanges ranges = new RecordRanges();
-    long batches;
-
-    Downstream(String stackTrace) {
-      this.stackTrace = stackTrace;
+  private record NodeError(String nodeId, String commandName, String message) {
+    String stackTrace() {
+      return ExceptionUtils.getStackTrace(
+          new NodeExecutionException(
+              nodeId, commandName, message, new IllegalArgumentException(message)));
     }
   }
 
@@ -154,11 +158,9 @@ public final class UnitRun {
   private final Unit unit;
   private final Emitter emitter;
   private final Map<String, Summary> summaries = new LinkedHashMap<>();
-  private final Map<String, Downstream> downstream = new LinkedHashMap<>();
   private List<RecordFleakData> batch = new ArrayList<>();
+  private List<Long> batchIndexes = new ArrayList<>();
   private long batchSize;
-  private long batchFirstIndex = -1;
-  private long batchLastIndex = -1;
   private long lastSpanEnd = -1;
   private long batchSpanEnd = -1;
   private long emittedSpanEnd = -1;
@@ -231,14 +233,11 @@ public final class UnitRun {
     switch (outcome) {
       case DecodeOutcome.Decoded decoded -> {
         track(decoded.span());
-        if (batch.isEmpty()) {
-          batchFirstIndex = decoded.recordIndex();
-        }
-        batchLastIndex = decoded.recordIndex();
         if (decoded.span() != null && decoded.span().length() >= 0) {
           batchSpanEnd = Math.max(batchSpanEnd, decoded.span().offset() + decoded.span().length());
         }
         batch.add(decoded.record());
+        batchIndexes.add(decoded.recordIndex());
         batchSize += estimate(decoded.record());
         if (firstRecord == null) {
           firstRecord = decoded.record();
@@ -382,9 +381,9 @@ public final class UnitRun {
       return;
     }
     List<RecordFleakData> emitting = batch;
-    long first = batchFirstIndex;
-    long last = batchLastIndex;
+    List<Long> indexes = batchIndexes;
     batch = new ArrayList<>();
+    batchIndexes = new ArrayList<>();
     batchSize = 0;
     emittedSpanEnd = Math.max(emittedSpanEnd, batchSpanEnd);
     counters
@@ -397,14 +396,63 @@ public final class UnitRun {
         endedEarly = new DownstreamFailed(e);
         return;
       }
-      // After a stop the summaries are never written, so this one is dropped with them.
-      String failingNode = e instanceof NodeExecutionException nee ? nee.getNodeId() : UNKNOWN_NODE;
-      Downstream failure =
-          downstream.computeIfAbsent(
-              failingNode, n -> new Downstream(ExceptionUtils.getStackTrace(e)));
-      failure.batches++;
-      failure.ranges.add(first, last, null);
+      if (!emitter.stopped()) {
+        writeFailedRecords(emitting, indexes, e);
+      }
     }
+  }
+
+  private void writeFailedRecords(List<RecordFleakData> records, List<Long> indexes, Exception e) {
+    if (settings.dlqWriter() == null) {
+      log.warn(
+          "dropping {} failed records of {} (no DLQ configured): {}",
+          records.size(),
+          unit.location(),
+          ExceptionUtils.getStackTrace(e).lines().findFirst().orElse(""));
+      return;
+    }
+    SerializedEvent notification = unit.summaryValue();
+    Map<RecordFleakData, Integer> positions = new IdentityHashMap<>();
+    for (int i = 0; i < records.size(); i++) {
+      positions.put(records.get(i), i);
+    }
+    List<FailedRecord> identified =
+        e instanceof NodeExecutionException nee ? nee.getFailedRecords() : null;
+    if (identified == null
+        || identified.isEmpty()
+        || !identified.stream().allMatch(f -> positions.containsKey(f.record()))) {
+      String stackTrace = ExceptionUtils.getStackTrace(e);
+      String nodeId = e instanceof NodeExecutionException nee ? nee.getNodeId() : UNKNOWN_NODE;
+      for (int i = 0; i < records.size(); i++) {
+        writeFailedRecord(notification, records.get(i), indexes.get(i), stackTrace, nodeId);
+      }
+      return;
+    }
+    Map<NodeError, String> stackTraces = new HashMap<>();
+    for (FailedRecord failed : identified) {
+      NodeError error = new NodeError(failed.nodeId(), failed.commandName(), failed.errorMessage());
+      writeFailedRecord(
+          notification,
+          failed.record(),
+          indexes.get(positions.get(failed.record())),
+          stackTraces.computeIfAbsent(error, NodeError::stackTrace),
+          failed.nodeId());
+    }
+  }
+
+  private void writeFailedRecord(
+      SerializedEvent notification,
+      RecordFleakData record,
+      long index,
+      String stackTrace,
+      String nodeId) {
+    String text = stackTrace + "\n" + unit.name() + ", recordIndex " + index;
+    byte[] json = RecordJsonEncoder.encodeWithin(record, MAX_RECORD_ENTRY_BYTES);
+    if (json == null) {
+      write(notification, text + RECORD_OVER_CAP, nodeId);
+      return;
+    }
+    write(new SerializedEvent(notification.key(), json, null), text, nodeId);
   }
 
   private Summary summary(String key, String firstLine, String action, String detail) {
@@ -453,19 +501,6 @@ public final class UnitRun {
         }
       }
       writeSummary(text.toString());
-    }
-    for (Map.Entry<String, Downstream> entry : downstream.entrySet()) {
-      Downstream failure = entry.getValue();
-      String text =
-          failure.stackTrace
-              + "\n"
-              + unit.name()
-              + "; "
-              + failure.batches
-              + (failure.batches == 1 ? " batch" : " batches")
-              + " failed; "
-              + failure.ranges.describe();
-      write(unit.summaryValue(), text, entry.getKey());
     }
   }
 

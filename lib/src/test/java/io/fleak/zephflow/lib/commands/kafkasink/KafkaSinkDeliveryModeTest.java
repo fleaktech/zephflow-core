@@ -24,6 +24,7 @@ import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.TestUtils;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.serdes.encode.EncodeTestSupport;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -341,7 +342,9 @@ class KafkaSinkDeliveryModeTest {
     command.writeToSink(EVENTS, "test_user", command.getExecutionContext());
 
     Exception thrown = assertThrows(Exception.class, command::awaitDeliveryConfirmation);
-    assertInstanceOf(TimeoutException.class, thrown.getCause());
+    assertEquals(
+        List.of(DestinationFailureException.class, TimeoutException.class),
+        List.of(thrown.getCause().getClass(), thrown.getCause().getCause().getClass()));
   }
 
   @Test

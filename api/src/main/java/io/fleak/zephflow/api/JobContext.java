@@ -38,6 +38,7 @@ public class JobContext implements Serializable {
   public static final String FLAG_TEST_MODE = "TEST_MODE";
   public static final String FLAG_BOUNDED_MODE = "BOUNDED_MODE";
   public static final String DATA_KEY_PREFIX = "DATA_KEY_PREFIX";
+  public static final String FLAG_SKIP_RAW_DATA_SAMPLING = "SKIP_RAW_DATA_SAMPLING";
   public static final String CHECKPOINT_URL = "CHECKPOINT_URL";
   public static final String CHECKPOINT_SCOPE = "CHECKPOINT_SCOPE";
   public static final String REPLICA_INDEX = "REPLICA_INDEX";

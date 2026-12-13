@@ -13,8 +13,12 @@
  */
 package io.fleak.zephflow.lib.commands.azuremonitorsink;
 
+import static io.fleak.zephflow.lib.utils.JsonUtils.OBJECT_MAPPER;
+
 import io.fleak.zephflow.api.ErrorOutput;
+import io.fleak.zephflow.lib.commands.FleakErrorText;
 import io.fleak.zephflow.lib.commands.azure.EntraIdTokenProvider;
+import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -32,6 +36,8 @@ public class AzureMonitorSinkFlusher
     implements SimpleSinkCommand.Flusher<AzureMonitorSinkOutboundEvent> {
 
   private static final String API_VERSION = "2023-01-01";
+  private static final String REQUEST_FAILED = "Azure Monitor request failed";
+  private static final String SEND_FAILED = "Failed to send events to Azure Monitor";
 
   private final String dceEndpoint;
   private final String dcrImmutableId;
@@ -100,40 +106,44 @@ public class AzureMonitorSinkFlusher
       if (response.statusCode() == 204) {
         log.debug("Successfully sent {} events to Azure Monitor", events.size());
         return new SimpleSinkCommand.FlushResult(events.size(), bodyBytes.length, List.of());
-      } else {
-        final int statusCode = response.statusCode();
-        final String responseBody = response.body();
-        if (!bounded)
-          log.error("Azure Monitor API returned status {}: {}", statusCode, responseBody);
-        List<ErrorOutput> errors =
-            preparedInputEvents.rawAndPreparedList().stream()
-                .map(
-                    p ->
-                        new ErrorOutput(
-                            p.getLeft(),
-                            "Azure Monitor API error " + statusCode + ": " + responseBody))
-                .toList();
-        if (bounded && statusCode >= 400 && statusCode < 500 && statusCode != 408) {
-          return new SimpleSinkCommand.FlushResult(
-              0,
-              0,
-              errors,
-              io.fleak.zephflow.api.execution.EffectOutcome.counted(
-                  events.size(), 0, events.size(), 0, 0, "http_rejected_" + statusCode));
-        }
-        return new SimpleSinkCommand.FlushResult(0, 0, errors);
       }
+      int statusCode = response.statusCode();
+      if (!bounded)
+        log.error("Azure Monitor API returned status {}: {}", statusCode, response.body());
+      String message =
+          DestinationErrors.describe(REQUEST_FAILED, errorCode(response.body()), statusCode);
+      List<ErrorOutput> errors =
+          preparedInputEvents.rawAndPreparedList().stream()
+              .map(p -> new ErrorOutput(p.getLeft(), message))
+              .toList();
+      if (bounded && statusCode >= 400 && statusCode < 500 && statusCode != 408) {
+        return new SimpleSinkCommand.FlushResult(
+            0,
+            0,
+            errors,
+            io.fleak.zephflow.api.execution.EffectOutcome.counted(
+                events.size(), 0, events.size(), 0, 0, "http_rejected_" + statusCode));
+      }
+      return new SimpleSinkCommand.FlushResult(0, 0, errors);
     } catch (Exception e) {
-      // The cause (e.g. "Failed to obtain Entra ID token: HTTP 401") goes in the line itself, so
-      // it's readable without expanding the stack trace.
-      String cause = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-      String errorMessage = "Failed to send events to Azure Monitor: " + cause;
-      if (!bounded) log.error(errorMessage, e);
+      if (!bounded) log.error(SEND_FAILED, e);
+      String errorMessage =
+          FleakErrorText.of(e).map(text -> SEND_FAILED + ": " + text).orElse(SEND_FAILED);
       List<ErrorOutput> errors =
           preparedInputEvents.rawAndPreparedList().stream()
               .map(p -> new ErrorOutput(p.getLeft(), errorMessage))
               .toList();
       return new SimpleSinkCommand.FlushResult(0, 0, errors);
+    }
+  }
+
+  /** The {@code error.code} of an Azure Monitor error response, or null. */
+  private static String errorCode(String body) {
+    try {
+      return DestinationErrors.errorCodeOrNull(
+          OBJECT_MAPPER.readTree(body).path("error").path("code").textValue());
+    } catch (Exception notJson) {
+      return null;
     }
   }
 

@@ -14,13 +14,14 @@
 package io.fleak.zephflow.lib.commands.s3realtimesource;
 
 import io.fleak.zephflow.lib.commands.source.RawDataEncoder;
+import io.fleak.zephflow.lib.dlq.DlqMetadata;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import java.nio.charset.StandardCharsets;
 
 /**
  * Serializes an {@link S3EventMessage} as the original SQS message body (the S3 event
- * notification), keyed by message id — the same shape the fetcher writes to the DLQ, so the DLQ and
- * raw-data sampling share one schema.
+ * notification), keyed by message id and flagged as source data — the same shape the fetcher writes
+ * to the DLQ.
  */
 public class S3RealtimeRawDataEncoder implements RawDataEncoder<S3EventMessage> {
   @Override
@@ -33,6 +34,6 @@ public class S3RealtimeRawDataEncoder implements RawDataEncoder<S3EventMessage> 
         sourceRecord.rawBody() == null
             ? new byte[0]
             : sourceRecord.rawBody().getBytes(StandardCharsets.UTF_8);
-    return new SerializedEvent(key, value, null);
+    return new SerializedEvent(key, value, DlqMetadata.SOURCE_DATA_FLAG);
   }
 }

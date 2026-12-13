@@ -18,6 +18,7 @@ import static io.fleak.zephflow.lib.utils.MiscUtils.threadSleep;
 import io.fleak.zephflow.api.*;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.NodeExecutionException;
+import io.fleak.zephflow.lib.commands.filedecode.UnitRun;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
@@ -61,9 +62,16 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     Fetcher.Committer committer = fetcher.committer();
 
     DlqWriter dlqWriter = sourceInitializedConfig.dlqWriter();
-    RawDataSampler<T> rawDataSampler = createRawDataSampler(encoder, converter);
+    boolean batchEmitting = converter instanceof BatchEmittingConverter<T>;
+    RawDataSampler<T> rawDataSampler =
+        batchEmitting ? RawDataSampler.noOp() : createRawDataSampler(encoder);
+    RawDataSampler<RecordFleakData> recordSampler =
+        batchEmitting
+            ? createRawDataSampler(new RecordJsonEncoder(UnitRun.MAX_RECORD_ENTRY_BYTES))
+            : RawDataSampler.noOp();
     try {
       rawDataSampler.open();
+      recordSampler.open();
       int sleep = SLEEP_INIT;
       while (!finished.get()) {
         // Also runs while input is idle, so delivered positions do not wait for the next record
@@ -93,7 +101,8 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         rawDataSampler.maybeSample(fetchedData);
 
         if (converter instanceof BatchEmittingConverter<T> batching) {
-          emitEach(fetchedData, batching, sourceInitializedConfig, sourceEventAcceptor);
+          emitEach(
+              fetchedData, batching, sourceInitializedConfig, sourceEventAcceptor, recordSampler);
           continue;
         }
 
@@ -112,6 +121,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     } finally {
       try {
         rawDataSampler.close();
+        recordSampler.close();
       } catch (Exception e) {
         log.debug("failed to close raw data sampler", e);
       }
@@ -168,7 +178,8 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
   /**
    * Hands each fetched record to a {@link BatchEmittingConverter}, one at a time. A record is done
    * when {@code emit} returns, or when it throws and the record is dead-lettered (or there is no
-   * DLQ); then it is acknowledged and committed, before the next one starts. After a stop, the
+   * DLQ); then it is acknowledged and committed (or, for a position committer, its position is
+   * taken and committed once the sinks deliver it), before the next one starts. After a stop, the
    * current record is neither acknowledged nor committed and the rest are left for redelivery. A
    * failed DLQ write ends the source, as a downstream failure's does on the other path. This path
    * commits after every record, whatever the fetcher's commit strategy.
@@ -177,12 +188,14 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       List<T> fetchedData,
       BatchEmittingConverter<T> converter,
       SourceExecutionContext<T> context,
-      SourceEventAcceptor sourceEventAcceptor) {
+      SourceEventAcceptor sourceEventAcceptor,
+      RawDataSampler<RecordFleakData> recordSampler) {
     Fetcher.Committer committer = context.fetcher().committer();
     BatchEmittingConverter.Emitter emitter =
         new BatchEmittingConverter.Emitter() {
           @Override
           public void accept(List<RecordFleakData> batch) {
+            recordSampler.maybeSample(batch);
             try {
               sourceEventAcceptor.accept(batch);
             } catch (PipelineTerminatedException e) {
@@ -196,7 +209,8 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
             return stopping.get();
           }
         };
-    for (T sourceRecord : fetchedData) {
+    for (int index = 0; index < fetchedData.size(); index++) {
+      T sourceRecord = fetchedData.get(index);
       if (stopping.get()) {
         return;
       }
@@ -215,12 +229,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       }
       converter.acknowledge(sourceRecord);
       if (committer != null) {
-        sourceEventAcceptor.beforeCommit();
-        try {
-          committer.commit();
-        } catch (Exception e) {
-          log.error("failed to commit", e);
-        }
+        commitOrDefer(committer, sourceEventAcceptor, context.dlqWriter(), index + 1);
       }
     }
   }
@@ -297,7 +306,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
 
       if (committer != null
           && commitStrategy.shouldCommitNow(recordCount, timeSinceLastCommit)
-          && commitOrDefer(committer, sourceEventAcceptor, handledRecords)) {
+          && commitOrDefer(committer, sourceEventAcceptor, dlqWriter, handledRecords)) {
         committedThrough = handledRecords;
         recordCount = 0;
         lastCommitTime = currentTime;
@@ -311,13 +320,17 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         && anySucceeded
         && handledRecords > committedThrough
         && commitStrategy.getCommitMode() != CommitStrategy.CommitMode.NONE
-        && commitOrDefer(committer, sourceEventAcceptor, handledRecords)) {
+        && commitOrDefer(committer, sourceEventAcceptor, dlqWriter, handledRecords)) {
       log.debug("Final commit for batch with {} remaining records", recordCount);
     }
   }
 
   private boolean commitOrDefer(
-      Fetcher.Committer committer, SourceEventAcceptor sourceEventAcceptor, int handledRecords) {
+      Fetcher.Committer committer,
+      SourceEventAcceptor sourceEventAcceptor,
+      DlqWriter dlqWriter,
+      int handledRecords) {
+    flushDeadLetters(dlqWriter);
     if (committer instanceof Fetcher.PositionCommitter positions) {
       DeliveryCheck delivery = sourceEventAcceptor.markDelivery();
       deferredCommits.add(delivery, positions.positionThrough(handledRecords));
@@ -330,6 +343,13 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     } catch (Exception e) {
       log.error("failed to commit", e);
       return false;
+    }
+  }
+
+  /** A position past a dead-lettered record is committed only once the dead letter is stored. */
+  private static void flushDeadLetters(DlqWriter dlqWriter) {
+    if (dlqWriter != null) {
+      dlqWriter.flush();
     }
   }
 
@@ -400,25 +420,26 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     super.terminate();
   }
 
-  static int samplesPerInterval(RawDataConverter<?> converter) {
-    return converter instanceof BatchEmittingConverter<?> ? 1 : RawDataSampler.SAMPLES_PER_INTERVAL;
-  }
-
-  RawDataSampler<T> createRawDataSampler(RawDataEncoder<T> encoder, RawDataConverter<T> converter) {
+  <E> RawDataSampler<E> createRawDataSampler(RawDataEncoder<E> encoder) {
     JobContext.DlqConfig dlqConfig = jobContext.getDlqConfig();
-    if (dlqConfig == null) {
+    if (dlqConfig == null
+        || Boolean.TRUE.equals(
+            jobContext.getOtherProperties().get(JobContext.FLAG_SKIP_RAW_DATA_SAMPLING))) {
       return RawDataSampler.noOp();
     }
     long sampleIntervalMs = getSampleIntervalMs(dlqConfig);
     String keyPrefix = (String) jobContext.getOtherProperties().get(JobContext.DATA_KEY_PREFIX);
-    DlqWriter sampleWriter = DlqWriterFactory.createSampleWriter(dlqConfig, keyPrefix);
     return new RawDataSampler<>(
         encoder,
-        sampleWriter,
+        createSampleWriter(dlqConfig, keyPrefix),
         nodeId,
         sampleIntervalMs,
-        samplesPerInterval(converter),
+        RawDataSampler.SAMPLES_PER_INTERVAL,
         RawDataSampler.THREAD_LOCAL_RANDOM);
+  }
+
+  DlqWriter createSampleWriter(JobContext.DlqConfig dlqConfig, String keyPrefix) {
+    return DlqWriterFactory.createSampleWriter(dlqConfig, keyPrefix);
   }
 
   private static long getSampleIntervalMs(JobContext.DlqConfig dlqConfig) {

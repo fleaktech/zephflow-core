@@ -363,6 +363,8 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
             return false;
           }
         };
+    DeferredCheckpoints deferredCheckpoints =
+        new DeferredCheckpoints(executionContext.checkpointClient);
     try (FsFileAccess access =
         new FsFileAccess(
             executionContext.reader,
@@ -370,8 +372,9 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
             executionContext.localSpoolMaxBytes)) {
       for (PendingFile pending : pendingFiles) {
         if (terminated) break;
-        // Every finished file is checkpointed by now.
+        deferredCheckpoints.saveDelivered();
         if (pause.requested()) {
+          deferredCheckpoints.saveAll(eventAcceptor);
           log.info("fs_source paused");
           if (!pause.hold(() -> terminated)) break;
           log.info("fs_source resumed");
@@ -399,7 +402,7 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
           case DONE -> emittedFileCount++;
         }
 
-        // Checkpointing is what keeps a retry from re-emitting the records already emitted.
+        // Saved once the sinks have delivered the file, so a retry neither loses nor re-emits it.
         FsCheckpoint updated =
             checkpointByBucket
                 .get(bucket)
@@ -408,10 +411,15 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
                     pending.timestamp(),
                     ceilingByBucket.getOrDefault(bucket, Instant.MAX));
         checkpointByBucket.put(bucket, updated);
-        FsCheckpointStore.save(
-            executionContext.checkpointClient, sourceIdByBucket.get(bucket), updated);
+        // The file's dead letters are stored before the checkpoint passes it
+        if (executionContext.dlqWriter != null) {
+          executionContext.dlqWriter.flush();
+        }
+        deferredCheckpoints.add(
+            eventAcceptor.markDelivery(), sourceIdByBucket.get(bucket), updated);
       }
     }
+    deferredCheckpoints.saveAll(eventAcceptor);
 
     if (abandonedFileCount > 0) {
       log.error(

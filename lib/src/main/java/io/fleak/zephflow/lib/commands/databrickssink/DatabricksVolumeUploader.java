@@ -45,10 +45,7 @@ public record DatabricksVolumeUploader(WorkspaceClient workspaceClient, boolean 
             e.getClass().getName(),
             e.getMessage(),
             e);
-      if (e instanceof IOException) {
-        throw (IOException) e;
-      }
-      throw new IOException("Upload failed: " + e.getMessage(), e);
+      throw new IOException("Databricks upload failed", e);
     }
   }
 

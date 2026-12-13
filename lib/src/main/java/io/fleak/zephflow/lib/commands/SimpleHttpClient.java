@@ -42,6 +42,14 @@ import org.apache.commons.lang3.tuple.Pair;
 public class SimpleHttpClient {
 
   public static final int MAX_RESPONSE_SIZE_BYTES = 10 * 1024 * 1024;
+
+  /** The refusal names no URL: an error message reaches the user, and a URL can name a host. */
+  public static final String DISALLOWED_URL =
+      "The URL is not valid or its host is not an allowed address";
+
+  /** Names no host: the text of an I/O failure can name the one it could not reach. */
+  private static final String HTTP_REQUEST_FAILED = "HTTP request failed";
+
   private static final Duration DEFAULT_HTTP_TIMEOUT =
       Duration.of(1, MINUTES); // TODO make it configurable
   private static SimpleHttpClient instance;
@@ -94,7 +102,7 @@ public class SimpleHttpClient {
       String requestBody,
       @NonNull List<String> headerEntries) {
     if (!SecurityUtils.isUrlAllowed(url, trustedAddress)) {
-      throw new SecurityException("Unauthorized URL access: " + url);
+      throw new SecurityException(DISALLOWED_URL);
     }
     return callHttpEndpointNoSecureCheck(url, method, requestBody, headerEntries);
   }
@@ -155,7 +163,7 @@ public class SimpleHttpClient {
       List<String> headerEntries,
       HttpClient.Version version) {
     if (!SecurityUtils.isUrlAllowed(url, trustedAddress)) {
-      throw new SecurityException("Unauthorized URL access: " + url);
+      throw new SecurityException(DISALLOWED_URL);
     }
     HttpRequest.Builder requestBuilder =
         HttpRequest.newBuilder()
@@ -176,7 +184,7 @@ public class SimpleHttpClient {
       ExecutionHooks hooks) {
     if (hooks == null) return callHttpEndpoint(url, method, requestBody, headerEntries);
     if (!SecurityUtils.isUrlAllowed(url, trustedAddress)) {
-      throw new SecurityException("Unauthorized URL access: " + url);
+      throw new SecurityException(DISALLOWED_URL);
     }
     HttpRequest request =
         buildRequest(
@@ -190,10 +198,9 @@ public class SimpleHttpClient {
       Thread.currentThread().interrupt();
       throw new ExecutionStoppedException("INTERRUPTED", interrupted);
     } catch (IOException failure) {
-      throw new RuntimeException("HTTP request failed", failure);
+      throw new RuntimeException(HTTP_REQUEST_FAILED, failure);
     }
-    if (response.statusCode() >= 400)
-      throw new RuntimeException("HTTP request failed with status " + response.statusCode());
+    if (response.statusCode() >= 400) throw new HttpStatusException(response.statusCode());
     return response.body();
   }
 
@@ -218,7 +225,7 @@ public class SimpleHttpClient {
             callHttpWithExponentialRetry(request, url, method, requestBody, parsedHeaders);
       } catch (Exception e) {
         log.debug("Try version downgrade to HTTP1 failed {}", url, e);
-        throw new RuntimeException(useHTTP1Exception.getCause());
+        throw new RuntimeException(HTTP_REQUEST_FAILED, useHTTP1Exception.getCause());
       }
     }
 
@@ -232,7 +239,7 @@ public class SimpleHttpClient {
           method,
           requestBody,
           parsedHeaders);
-      throw new RuntimeException(httpResponse.body());
+      throw new HttpStatusException(code);
     }
     return httpResponse.body();
   }
@@ -290,7 +297,7 @@ public class SimpleHttpClient {
       }
     } // If this was the last attempt, re-throw the exception
     Preconditions.checkNotNull(exception);
-    throw new RuntimeException(exception.getMessage(), exception);
+    throw new RuntimeException(HTTP_REQUEST_FAILED, exception);
   }
 
   static Map<String, String> parseHeaders(List<String> headers) {

@@ -26,6 +26,7 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.commands.fssource.api.FsBackendRegistry;
 import io.fleak.zephflow.lib.commands.fssource.backend.local.LocalFsBackend;
+import io.fleak.zephflow.lib.commands.fssource.checkpoint.CheckpointClient;
 import io.fleak.zephflow.lib.deadletter.DeadLetter;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import java.nio.charset.StandardCharsets;
@@ -188,6 +189,57 @@ class FsSourceCommandDeserErrorTest {
     List<RecordFleakData> secondRun = new ArrayList<>();
     command.execute("user", acceptorInto(secondRun));
     assertTrue(secondRun.isEmpty(), "a checkpointed file must not be re-read");
+  }
+
+  @Test
+  void partiallyBadFile_isCheckpointedOnlyAfterItsDeadLettersAreStored(@TempDir Path tempDir)
+      throws Exception {
+    Files.writeString(tempDir.resolve("evt_1.jsonl"), PAYLOAD);
+    FsSourceCommand command = new FsSourceCommand("node-1", JobContext.builder().build());
+    command.parseAndValidateArg(
+        Map.of(
+            "backend",
+            "file",
+            "root",
+            tempDir.toUri().toString(),
+            "fileNameRegex",
+            "evt_(?<ts>\\d+)\\.jsonl",
+            "decoding",
+            Decodings.autoCompressionConfig(Decodings.JSON_LINES)));
+    command.initialize(new RecordingMetricClientProvider());
+    List<String> events = new ArrayList<>();
+    FsSourceExecutionContext executionContext =
+        (FsSourceExecutionContext) command.getExecutionContext();
+    executionContext.dlqWriter =
+        new CapturingDlqWriter() {
+          @Override
+          protected void doWrite(DeadLetter deadLetter) {
+            events.add("dead letter buffered");
+          }
+
+          @Override
+          public void flush() {
+            events.add("dlq flushed");
+          }
+        };
+    CheckpointClient checkpoints = new CheckpointClient.InMemCheckpointClient();
+    executionContext.checkpointClient =
+        new CheckpointClient() {
+          @Override
+          public void checkpoint(String id, String data) {
+            events.add("checkpoint");
+            checkpoints.checkpoint(id, data);
+          }
+
+          @Override
+          public Optional<CheckpointData> loadCheckpoint(String id) {
+            return checkpoints.loadCheckpoint(id);
+          }
+        };
+
+    command.execute("user", acceptorInto(new ArrayList<>()));
+
+    assertEquals(List.of("dead letter buffered", "dlq flushed", "checkpoint"), events);
   }
 
   @Test

@@ -16,15 +16,21 @@ package io.fleak.zephflow.lib.commands.azureeventhubsink;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+import com.azure.core.amqp.exception.AmqpErrorCondition;
+import com.azure.core.amqp.exception.AmqpErrorContext;
+import com.azure.core.amqp.exception.AmqpException;
 import com.azure.messaging.eventhubs.EventDataBatch;
 import com.azure.messaging.eventhubs.EventHubProducerClient;
 import com.azure.messaging.eventhubs.models.CreateBatchOptions;
+import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import io.fleak.zephflow.lib.commands.sink.SinkCommandHarness;
 import io.fleak.zephflow.lib.commands.sink.SinkEncoding;
 import io.fleak.zephflow.lib.pathselect.PathExpression;
 import io.fleak.zephflow.lib.serdes.encode.RecordEncoder;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -269,5 +275,33 @@ class AzureEventHubSinkFlusherTest {
         IllegalStateException.class,
         () -> flusher.flush(prepared(record(Map.of("id", 1))), Map.of()));
     verify(producerClient).close();
+  }
+
+  @Test
+  void aFailedSendNamesTheAmqpConditionInsteadOfTheClientsText() {
+    EventDataBatch batch = mock(EventDataBatch.class);
+    when(producerClient.createBatch()).thenReturn(batch);
+    when(batch.tryAdd(any())).thenReturn(true);
+    when(batch.getCount()).thenReturn(1);
+    doThrow(
+            new AmqpException(
+                false,
+                AmqpErrorCondition.UNAUTHORIZED_ACCESS,
+                "Unauthorized access to sb://collector.servicebus.windows.net/logs",
+                new AmqpErrorContext("collector.servicebus.windows.net")))
+        .when(producerClient)
+        .send(batch);
+    RecordFleakData event = record(Map.of("id", 1));
+
+    var result =
+        SinkCommandHarness.write(
+            new AzureEventHubSinkFlusher(producerClient, serializer, null),
+            (record, timestamp) -> record,
+            List.of(event),
+            null);
+
+    assertEquals(
+        List.of(new ErrorOutput(event, "Event Hubs send failed (amqp:unauthorized-access)")),
+        result.getFailureEvents());
   }
 }

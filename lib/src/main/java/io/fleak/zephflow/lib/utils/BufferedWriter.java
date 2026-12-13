@@ -44,6 +44,8 @@ public class BufferedWriter<T> implements Closeable {
 
   private List<T> buffer = new ArrayList<>();
   private final Object bufferLock;
+  // Held from taking a batch out of the buffer until its flush handler returns
+  private final Object flushLock = new Object();
   private ScheduledExecutorService scheduler;
   private ScheduledFuture<?> flushTask;
   private volatile boolean started = false;
@@ -152,7 +154,7 @@ public class BufferedWriter<T> implements Closeable {
    * @param autoFlush If true, triggers flush when batch size reached or in sync mode
    */
   public void write(List<T> items, boolean autoFlush) {
-    List<T> toFlush = null;
+    boolean full = false;
 
     synchronized (bufferLock) {
       // Checked under the lock close() sets it with, so no write lands after the final flush
@@ -169,12 +171,12 @@ public class BufferedWriter<T> implements Closeable {
             syncMode,
             buffer.size(),
             batchSize);
-        toFlush = takeBatchToFlush();
+        full = true;
       }
     }
 
-    if (toFlush != null) {
-      flushTakenBatch(toFlush);
+    if (full) {
+      flush();
     }
   }
 
@@ -189,7 +191,17 @@ public class BufferedWriter<T> implements Closeable {
     }
   }
 
+  /**
+   * Hands every item written before the call to the flush handler and returns once it is done,
+   * including a batch the timer thread is flushing at that moment.
+   */
   public void flush() {
+    synchronized (flushLock) {
+      flushBuffered();
+    }
+  }
+
+  private void flushBuffered() {
     List<T> toFlush;
     synchronized (bufferLock) {
       if (buffer.isEmpty()) {
@@ -211,16 +223,18 @@ public class BufferedWriter<T> implements Closeable {
 
   private void scheduledFlush() {
     try {
-      List<T> toFlush;
-      synchronized (bufferLock) {
-        if (buffer.isEmpty()) {
-          log.trace("Scheduled flush skipped: buffer empty");
-          return;
+      synchronized (flushLock) {
+        List<T> toFlush;
+        synchronized (bufferLock) {
+          if (buffer.isEmpty()) {
+            log.trace("Scheduled flush skipped: buffer empty");
+            return;
+          }
+          log.info("Scheduled flush triggered: {} items buffered", buffer.size());
+          toFlush = takeBatchToFlush();
         }
-        log.info("Scheduled flush triggered: {} items buffered", buffer.size());
-        toFlush = takeBatchToFlush();
+        flushTakenBatch(toFlush);
       }
-      flushTakenBatch(toFlush);
     } catch (Exception e) {
       log.error("Error during scheduled flush", e);
     } catch (Error e) {
@@ -320,7 +334,8 @@ public class BufferedWriter<T> implements Closeable {
     try {
       long deadline = System.nanoTime() + closeTimeout.toNanos();
       stopScheduler(deadline);
-      flush();
+      // Not under flushLock: a hung flush on another thread is waited for only until the deadline
+      flushBuffered();
       awaitOtherFlushes(deadline);
     } finally {
       closeFinished.countDown();

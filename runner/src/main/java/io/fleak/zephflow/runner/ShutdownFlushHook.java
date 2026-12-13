@@ -15,6 +15,7 @@ package io.fleak.zephflow.runner;
 
 import io.fleak.zephflow.api.SourceCommand;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import lombok.extern.slf4j.Slf4j;
@@ -34,6 +35,9 @@ final class ShutdownFlushHook {
 
   // Grid force-kills the process 10s after SIGTERM.
   static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(8);
+  // Sink writes end by then, leaving time to log what they lost and close the sinks.
+  static final Duration SINK_DEADLINE = Duration.ofSeconds(9);
+  static final Duration GRID_KILL_AFTER = Duration.ofSeconds(10);
 
   private final SourceCommand sourceCommand;
   private final NoSourceDagRunner noSourceDagRunner;
@@ -77,6 +81,8 @@ final class ShutdownFlushHook {
       return;
     }
     log.info("Shutdown requested: stopping the source and flushing pending output");
+    Instant shutdownStarted = Instant.now();
+    noSourceDagRunner.prepareForTermination(shutdownStarted.plus(SINK_DEADLINE));
     boolean stopping = false;
     try {
       stopping = sourceCommand.requestStop();
@@ -99,5 +105,20 @@ final class ShutdownFlushHook {
           sourceCommand.commandName());
     }
     noSourceDagRunner.terminate();
+    awaitTermination(shutdownStarted.plus(GRID_KILL_AFTER));
+  }
+
+  /**
+   * The JVM halts once the hook returns, so wait for a termination the pipeline thread started
+   * first, which the hook's own terminate does not wait for.
+   */
+  private void awaitTermination(Instant killedAt) {
+    try {
+      if (!noSourceDagRunner.awaitTermination(Duration.between(Instant.now(), killedAt))) {
+        log.warn("Pipeline termination did not finish before the process is killed");
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
   }
 }

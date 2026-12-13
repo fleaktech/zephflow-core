@@ -14,6 +14,7 @@
 package io.fleak.zephflow.lib.commands.databrickssink;
 
 import com.databricks.sdk.WorkspaceClient;
+import com.databricks.sdk.core.DatabricksError;
 import com.databricks.sdk.service.sql.StatementState;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -27,7 +28,9 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.databrickssink.DatabricksSqlExecutor.CopyIntoStats;
 import io.fleak.zephflow.lib.commands.sink.AbstractBufferedFlusher;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
+import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import io.fleak.zephflow.lib.commands.sink.TerminationBound.TerminationDeadlineException;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.parquet.ColumnarBatchConverter;
 import io.fleak.zephflow.lib.parquet.InvalidRecordException;
@@ -39,6 +42,7 @@ import java.util.*;
 import java.util.concurrent.locks.ReentrantLock;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.commons.lang3.tuple.Pair;
 
 @Slf4j
@@ -146,7 +150,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
   @Override
   protected SimpleSinkCommand.FlushResult doFlush(
       List<Pair<RecordFleakData, Map<String, Object>>> batch) {
-    return doFlushWithRecovery(batch);
+    return writeBatch(batch);
   }
 
   @Override
@@ -189,8 +193,23 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     return "BatchDatabricksFlusher-Flush";
   }
 
+  /** Ends the write at the termination deadline once termination starts; the batch then fails. */
   @Override
   protected SimpleSinkCommand.FlushResult doFlushWithRecovery(
+      List<Pair<RecordFleakData, Map<String, Object>>> batch) {
+    try {
+      return boundedByTermination(() -> writeBatch(batch));
+    } catch (TerminationDeadlineException cutShort) {
+      return createCompleteFailureResult(batch, cutShort.getMessage());
+    } catch (RuntimeException failure) {
+      throw failure;
+    } catch (Exception unreachable) {
+      // writeBatch throws no checked exception
+      throw new IllegalStateException(unreachable);
+    }
+  }
+
+  private SimpleSinkCommand.FlushResult writeBatch(
       List<Pair<RecordFleakData, Map<String, Object>>> batch) {
     List<IndexedRecord> records = new ArrayList<>(batch.size());
     for (int index = 0; index < batch.size(); index++) {
@@ -224,7 +243,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     } catch (Exception failure) {
       if (boundedHooks != null) log.error("Bounded Databricks Parquet generation failed");
       else log.error("Parquet generation failed for batch {}", batchId, failure);
-      accumulator.fail(records, "Parquet generation failed: " + failure.getMessage());
+      accumulator.fail(records, "Parquet generation failed");
       return false;
     } finally {
       cleanupPreparedFiles(prepared);
@@ -299,7 +318,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     String attemptId = batchId + "-" + UUID.randomUUID();
     AttemptPhase phase = AttemptPhase.UPLOAD;
     boolean preserveRemoteFiles = false;
-    String rejection;
+    DatabricksSqlExecutor.StatementExecutionException rejection;
     try {
       List<File> files = prepared.stream().flatMap(group -> group.files().stream()).toList();
       UploadResult upload =
@@ -313,7 +332,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
                 upload.failedFiles(), attemptId, () -> accumulator.attempt(records));
       }
       if (!upload.failedFiles().isEmpty()) {
-        accumulator.fail(records, "Databricks upload failed: " + upload.lastFailure().getMessage());
+        accumulator.fail(records, failed(AttemptPhase.UPLOAD, upload.lastFailure()));
         return false;
       }
       phase = AttemptPhase.VALIDATE;
@@ -334,7 +353,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
           || failure.state() != StatementState.FAILED
           || failure.outcomeUnknown()) {
         preserveRemoteFiles = phase == AttemptPhase.COPY;
-        accumulator.fail(records, failureMessagePrefix(phase) + failure.getMessage());
+        accumulator.fail(records, failed(phase, failure));
         if (preserveRemoteFiles) {
           if (boundedHooks != null)
             log.warn("Bounded Databricks COPY source retained after uncertain outcome");
@@ -348,13 +367,13 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
         }
         return false;
       }
-      rejection = failure.getMessage();
+      rejection = failure;
     } catch (ExecutionStoppedException stopped) {
       preserveRemoteFiles = phase == AttemptPhase.COPY;
       throw stopped;
     } catch (Exception failure) {
       preserveRemoteFiles = phase == AttemptPhase.COPY;
-      accumulator.fail(records, failureMessagePrefix(phase) + failure.getMessage());
+      accumulator.fail(records, failed(phase, failure));
       if (preserveRemoteFiles) {
         if (boundedHooks != null)
           log.warn("Bounded Databricks COPY source retained after uncertain outcome");
@@ -374,7 +393,10 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     }
 
     if (records.size() == 1) {
-      accumulator.reject(records, "COPY INTO validation rejected record: " + rejection);
+      accumulator.reject(
+          records,
+          DestinationErrors.describe(
+              "COPY INTO validation rejected the record", rejection.statementCodes()));
       return true;
     }
     int midpoint = records.size() / 2;
@@ -455,12 +477,27 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     COPY
   }
 
-  private static String failureMessagePrefix(AttemptPhase phase) {
-    return switch (phase) {
-      case UPLOAD -> "Databricks upload failed: ";
-      case VALIDATE -> "COPY INTO validation failed: ";
-      case COPY -> "COPY INTO delivery outcome unknown: ";
-    };
+  /**
+   * The phase's sentence plus what Fleak or Databricks said about the failure: a statement's own
+   * sentence, or the Databricks error code and HTTP status. Never the service's text, which names
+   * volume paths and workspace URLs.
+   */
+  private static String failed(AttemptPhase phase, Throwable failure) {
+    String sentence =
+        switch (phase) {
+          case UPLOAD -> "Databricks upload failed";
+          case VALIDATE -> "COPY INTO validation failed";
+          case COPY -> "COPY INTO delivery outcome unknown";
+        };
+    if (failure instanceof DatabricksSqlExecutor.StatementExecutionException statementFailure) {
+      return sentence + ": " + statementFailure.getMessage();
+    }
+    DatabricksError serviceFailure = ExceptionUtils.throwableOfType(failure, DatabricksError.class);
+    if (serviceFailure == null) {
+      return sentence;
+    }
+    Integer status = serviceFailure.getStatusCode() > 0 ? serviceFailure.getStatusCode() : null;
+    return DestinationErrors.describe(sentence, serviceFailure.getErrorCode(), status);
   }
 
   private void cleanupPreparedFiles(List<PreparedFiles> prepared) {

@@ -102,7 +102,7 @@ class ZerobusSinkStoreForwardSoakTest {
           for (RecordFleakData r : records) {
             prepared.add(r, preprocessor.preprocess(r, 0L));
           }
-          flusher.flush(prepared, Map.of());
+          flusher.flushNow(prepared, Map.of());
         });
 
     FleakCounter noop = counter(new AtomicLong());

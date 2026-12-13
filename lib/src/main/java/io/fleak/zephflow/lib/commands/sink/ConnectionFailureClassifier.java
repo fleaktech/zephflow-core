@@ -24,4 +24,13 @@ package io.fleak.zephflow.lib.commands.sink;
 @FunctionalInterface
 public interface ConnectionFailureClassifier {
   boolean isConnectionFailure(Throwable t);
+
+  /**
+   * Also keeps a replayed chunk the destination could not take: {@link
+   * SimpleSinkCommand.Flusher#flushNow} throws a {@link DestinationFailureException} for it.
+   */
+  default ConnectionFailureClassifier orDestinationFailure() {
+    return failure ->
+        failure instanceof DestinationFailureException || isConnectionFailure(failure);
+  }
 }

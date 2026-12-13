@@ -19,7 +19,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.execution.*;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
+import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -37,6 +40,10 @@ import org.apache.commons.lang3.StringUtils;
 @Slf4j
 public class ElasticsearchSinkFlusher
     implements SimpleSinkCommand.Flusher<ElasticsearchOutboundDoc> {
+
+  private static final String BULK_FAILED = "Elasticsearch bulk request failed";
+
+  private static final String UNREADABLE_RESPONSE = "Elasticsearch returned an unreadable response";
 
   private final String host;
   private final String index;
@@ -82,6 +89,97 @@ public class ElasticsearchSinkFlusher
     return flushInternal(events, hooks);
   }
 
+  /**
+   * Throws when Elasticsearch could not take the documents: the request failed, its response was
+   * unreadable or did not hold one result per document, or the request or a document got a status
+   * that is not about the document (401, 403, 404, 408, 429 or 5xx). Documents with any other error
+   * status, such as 400 for a document the mapping cannot take or 409, come back as error results,
+   * as does a whole request rejected with such a status (400, 413). A missing ingest pipeline is
+   * also reported per document as 400, so its documents are dropped the same way.
+   */
+  @Override
+  public SimpleSinkCommand.FlushResult flushNow(
+      SimpleSinkCommand.PreparedInputEvents<ElasticsearchOutboundDoc> preparedInputEvents,
+      Map<String, String> metricTags)
+      throws Exception {
+    List<ElasticsearchOutboundDoc> docs = preparedInputEvents.preparedList();
+    if (docs.isEmpty()) {
+      return new SimpleSinkCommand.FlushResult(0, 0, List.of());
+    }
+    BulkPayload payload = prepareBulkPayload(docs);
+    HttpResponse<String> response;
+    try {
+      response =
+          httpClient.send(
+              buildBulkRequest(payload.bodyBytes()).build(), HttpResponse.BodyHandlers.ofString());
+    } catch (IOException unreachable) {
+      throw new DestinationFailureException(
+          "Elasticsearch could not be reached", unreachable, List.of());
+    }
+    int status = response.statusCode();
+    if (status != 200) {
+      if (isDestinationStatus(status)) {
+        throw new DestinationFailureException(bulkFailed(response), null, List.of());
+      }
+      return failedBulkResponse(preparedInputEvents, response, false);
+    }
+    JsonNode bulkResponse;
+    try {
+      bulkResponse = OBJECT_MAPPER.readTree(response.body());
+    } catch (IOException unreadable) {
+      throw new DestinationFailureException(UNREADABLE_RESPONSE, unreadable, List.of());
+    }
+    JsonNode items = bulkResponse.path("items");
+    if (items.size() != docs.size()) {
+      throw new DestinationFailureException(
+          "Elasticsearch returned " + items.size() + " results for " + docs.size() + " documents",
+          null,
+          List.of());
+    }
+    for (JsonNode item : items) {
+      JsonNode indexResult = item.path("index");
+      int documentStatus = indexResult.path("status").asInt(200);
+      if (isDestinationStatus(documentStatus)) {
+        throw new DestinationFailureException(
+            DestinationErrors.describe(
+                "Elasticsearch could not index a document", errorType(indexResult), documentStatus),
+            null,
+            List.of());
+      }
+    }
+    return ordinaryBulkResult(preparedInputEvents, bulkResponse, payload);
+  }
+
+  /** The status and the error type of the response, never its body, which can name hosts. */
+  private static String bulkFailed(HttpResponse<String> response) {
+    JsonNode body;
+    try {
+      body = OBJECT_MAPPER.readTree(response.body());
+    } catch (IOException notJson) {
+      return DestinationErrors.describe(BULK_FAILED, null, response.statusCode());
+    }
+    return DestinationErrors.describe(BULK_FAILED, errorType(body), response.statusCode());
+  }
+
+  private static String documentRejected(JsonNode indexResult, int status) {
+    return DestinationErrors.describe(
+        "Elasticsearch rejected the document", errorType(indexResult), status);
+  }
+
+  /** The {@code error.type} of a response or of a document's result, or null. */
+  private static String errorType(JsonNode result) {
+    return result.path("error").path("type").textValue();
+  }
+
+  private static boolean isDestinationStatus(int status) {
+    return status == 401
+        || status == 403
+        || status == 404
+        || status == 408
+        || status == 429
+        || status >= 500;
+  }
+
   private SimpleSinkCommand.FlushResult flushInternal(
       SimpleSinkCommand.PreparedInputEvents<ElasticsearchOutboundDoc> preparedInputEvents,
       ExecutionHooks hooks)
@@ -121,7 +219,12 @@ public class ElasticsearchSinkFlusher
       return failedBulkResponse(preparedInputEvents, response, hooks != null);
     }
 
-    JsonNode bulkResponse = OBJECT_MAPPER.readTree(response.body());
+    JsonNode bulkResponse;
+    try {
+      bulkResponse = OBJECT_MAPPER.readTree(response.body());
+    } catch (IOException unreadable) {
+      throw new IllegalStateException(UNREADABLE_RESPONSE, unreadable);
+    }
     return hooks != null
         ? boundedItems(preparedInputEvents, bulkResponse, payload.docBytes())
         : ordinaryBulkResult(preparedInputEvents, bulkResponse, payload);
@@ -173,16 +276,10 @@ public class ElasticsearchSinkFlusher
           "Elasticsearch bulk request failed with status {}: {}",
           response.statusCode(),
           response.body());
+    String message = bulkFailed(response);
     List<ErrorOutput> errors =
         preparedInputEvents.rawAndPreparedList().stream()
-            .map(
-                p ->
-                    new ErrorOutput(
-                        p.getLeft(),
-                        "Elasticsearch bulk error "
-                            + response.statusCode()
-                            + ": "
-                            + response.body()))
+            .map(p -> new ErrorOutput(p.getLeft(), message))
             .toList();
     if (bounded) {
       boolean rejected =
@@ -226,11 +323,10 @@ public class ElasticsearchSinkFlusher
         if (i < payload.docBytes().length) {
           flushedDataSize += payload.docBytes()[i];
         }
-      } else {
-        String errorReason = indexResult.path("error").path("reason").asText("unknown error");
-        if (i < rawAndPrepared.size()) {
-          errors.add(new ErrorOutput(rawAndPrepared.get(i).getLeft(), errorReason));
-        }
+      } else if (i < rawAndPrepared.size()) {
+        errors.add(
+            new ErrorOutput(
+                rawAndPrepared.get(i).getLeft(), documentRejected(indexResult, status)));
       }
     }
 
@@ -266,7 +362,7 @@ public class ElasticsearchSinkFlusher
         errors.add(
             new ErrorOutput(
                 events.rawAndPreparedList().get(i).getLeft(),
-                item.path("error").path("reason").asText("Elasticsearch rejected the document")));
+                documentRejected(item, status.intValue())));
       } else {
         errors.add(
             new ErrorOutput(

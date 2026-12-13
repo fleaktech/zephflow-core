@@ -21,6 +21,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.SourceEventAcceptor;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
@@ -126,6 +127,7 @@ class SqsSourceDecodingTest {
             config().decoding(JSON_OBJECT).build(), new TypeReference<>() {}));
     DlqWriter dlqWriter = mock();
     SourceEventAcceptor acceptor = mock();
+    when(acceptor.markDelivery()).thenReturn(DeliveryCheck.DELIVERED);
     List<String> errors;
     try (var dlqFactory = mockStatic(DlqWriterFactory.class)) {
       dlqFactory

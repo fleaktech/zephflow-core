@@ -17,13 +17,17 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
+import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.api.structure.StringPrimitiveFleakData;
 import io.fleak.zephflow.lib.commands.azure.EntraIdTokenProvider;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import io.fleak.zephflow.lib.utils.LibraryExceptions;
+import java.net.ConnectException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -189,41 +193,70 @@ class AzureMonitorSinkFlusherTest {
 
   @Test
   @SuppressWarnings("unchecked")
-  void flush_networkException_returnsErrorPerEvent() throws Exception {
+  void aFailedSendNamesNoHostInsteadOfTheClientsText() throws Exception {
     when(mockTokenProvider.getToken()).thenReturn("test-token");
+    ConnectException clientFailure =
+        LibraryExceptions.create(
+            ConnectException.class,
+            new Class<?>[] {String.class},
+            "Connection refused: my-dce.eastus.ingest.monitor.azure.com/10.0.0.5:443");
     when(mockHttpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
-        .thenThrow(new RuntimeException("Connection refused"));
+        .thenAnswer(
+            invocation -> {
+              throw clientFailure;
+            });
 
-    SimpleSinkCommand.PreparedInputEvents<AzureMonitorSinkOutboundEvent> events =
-        new SimpleSinkCommand.PreparedInputEvents<>();
-    RecordFleakData record =
-        new RecordFleakData(Map.of("msg", new StringPrimitiveFleakData("hello")));
-    events.add(record, new AzureMonitorSinkOutboundEvent("{\"msg\":\"hello\"}"));
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0, 0, List.of(new ErrorOutput(RECORD, "Failed to send events to Azure Monitor"))),
+        flusher.flush(oneEvent(), Map.of()));
+  }
 
-    SimpleSinkCommand.FlushResult result = flusher.flush(events, Map.of());
+  @Test
+  void aTokenFailureKeepsTheTokenProvidersSentence() throws Exception {
+    when(mockTokenProvider.getToken())
+        .thenThrow(new IllegalStateException("Failed to obtain Entra ID token (HTTP 401)"));
 
-    assertEquals(0, result.successCount());
-    assertEquals(1, result.errorOutputList().size());
-    assertTrue(result.errorOutputList().get(0).errorMessage().contains("Connection refused"));
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0,
+            0,
+            List.of(
+                new ErrorOutput(
+                    RECORD,
+                    "Failed to send events to Azure Monitor: Failed to obtain Entra ID token"
+                        + " (HTTP 401)"))),
+        flusher.flush(oneEvent(), Map.of()));
   }
 
   @Test
   @SuppressWarnings("unchecked")
-  void flushNamesExceptionTypeWhenMessageIsNull() throws Exception {
+  void aRejectedRequestNamesTheErrorCodeInsteadOfTheResponseBody() throws Exception {
     when(mockTokenProvider.getToken()).thenReturn("test-token");
+    when(mockResponse.statusCode()).thenReturn(400);
+    when(mockResponse.body())
+        .thenReturn(
+            "{\"error\":{\"code\":\"InvalidStream\",\"message\":\"Stream Custom-X_CL is not"
+                + " declared in rule dcr-abc123 at https://my-dce.eastus.ingest.monitor.azure.com\"}}");
     when(mockHttpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
-        .thenThrow(new NullPointerException());
-
-    SimpleSinkCommand.PreparedInputEvents<AzureMonitorSinkOutboundEvent> events =
-        new SimpleSinkCommand.PreparedInputEvents<>();
-    RecordFleakData record =
-        new RecordFleakData(Map.of("msg", new StringPrimitiveFleakData("hello")));
-    events.add(record, new AzureMonitorSinkOutboundEvent("{\"msg\":\"hello\"}"));
-
-    SimpleSinkCommand.FlushResult result = flusher.flush(events, Map.of());
+        .thenReturn(mockResponse);
 
     assertEquals(
-        "Failed to send events to Azure Monitor: NullPointerException",
-        result.errorOutputList().get(0).errorMessage());
+        new SimpleSinkCommand.FlushResult(
+            0,
+            0,
+            List.of(
+                new ErrorOutput(RECORD, "Azure Monitor request failed (InvalidStream, HTTP 400)"))),
+        flusher.flush(oneEvent(), Map.of()));
+  }
+
+  private static final RecordFleakData RECORD =
+      new RecordFleakData(Map.of("msg", new StringPrimitiveFleakData("hello")));
+
+  private static SimpleSinkCommand.PreparedInputEvents<AzureMonitorSinkOutboundEvent> oneEvent() {
+    SimpleSinkCommand.PreparedInputEvents<AzureMonitorSinkOutboundEvent> events =
+        new SimpleSinkCommand.PreparedInputEvents<>();
+    events.add(RECORD, new AzureMonitorSinkOutboundEvent("{\"msg\":\"hello\"}"));
+    return events;
   }
 }

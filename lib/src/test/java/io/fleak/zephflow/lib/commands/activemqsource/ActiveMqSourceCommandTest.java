@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.commands.activemqsource;
 
 import static io.fleak.zephflow.lib.utils.JsonUtils.OBJECT_MAPPER;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.fleak.zephflow.api.SourceEventAcceptor;
@@ -22,9 +23,11 @@ import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.TestUtils;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
+import io.fleak.zephflow.lib.commands.sink.BufferingSink;
 import jakarta.jms.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.BooleanSupplier;
 import lombok.Getter;
 import org.apache.activemq.ActiveMQConnectionFactory;
 import org.junit.jupiter.api.AfterAll;
@@ -173,6 +176,91 @@ public class ActiveMqSourceCommandTest {
     } finally {
       executor.shutdownNow();
       executor.awaitTermination(5, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
+  void messagesTheSinkStillHoldsWhenTheSourceStopsAreDeliveredAgain() throws Exception {
+    String queueName = "held-queue-" + System.currentTimeMillis();
+    sendMessages(queueName, false);
+    BufferingSink sink = new BufferingSink();
+    ActiveMqSourceCommand command = queueSource(queueName);
+    Thread loop = new Thread(() -> command.execute("test_user", sink));
+    loop.start();
+    try {
+      awaitTrue(() -> sink.acceptedBatches() == 3);
+    } finally {
+      command.requestStop();
+      loop.join(TimeUnit.SECONDS.toMillis(10));
+      sink.close();
+    }
+
+    assertEquals(
+        List.of(
+            "{\"id\":1,\"value\":\"test1\"}",
+            "{\"id\":2,\"value\":\"test2\"}",
+            "{\"id\":3,\"value\":\"test3\"}"),
+        receiveAll(queueName));
+  }
+
+  @Test
+  void messagesTheSinkHasWrittenAreNotDeliveredAgain() throws Exception {
+    String queueName = "written-queue-" + System.currentTimeMillis();
+    sendMessages(queueName, false);
+    BufferingSink sink = new BufferingSink();
+    ActiveMqSourceCommand command = queueSource(queueName);
+    Thread loop = new Thread(() -> command.execute("test_user", sink));
+    loop.start();
+    try {
+      awaitTrue(() -> sink.acceptedBatches() == 3);
+      command.requestPause();
+      awaitTrue(command::isPaused);
+    } finally {
+      command.requestStop();
+      loop.join(TimeUnit.SECONDS.toMillis(10));
+      sink.close();
+    }
+
+    assertEquals(List.of(3), sink.writtenBatchSizes());
+    assertEquals(List.of(), receiveAll(queueName));
+  }
+
+  private ActiveMqSourceCommand queueSource(String queueName) {
+    ActiveMqSourceCommand command =
+        new ActiveMqSourceCommandFactory().createCommand("my_node", TestUtils.JOB_CONTEXT);
+    ActiveMqSourceDto.Config config =
+        ActiveMqSourceDto.Config.builder()
+            .brokerUrl(brokerUrl)
+            .brokerType(ActiveMqSourceDto.BrokerType.CLASSIC)
+            .destination(queueName)
+            .destinationType(ActiveMqSourceDto.DestinationType.QUEUE)
+            .decoding(Decodings.uncompressed(Decodings.JSON_OBJECT))
+            .build();
+    command.parseAndValidateArg(OBJECT_MAPPER.convertValue(config, new TypeReference<>() {}));
+    command.initialize(new MetricClientProvider.NoopMetricClientProvider());
+    return command;
+  }
+
+  private List<String> receiveAll(String queueName) throws Exception {
+    List<String> bodies = new ArrayList<>();
+    ActiveMQConnectionFactory cf = new ActiveMQConnectionFactory(brokerUrl);
+    try (Connection connection = cf.createConnection();
+        Session session = connection.createSession(false, Session.AUTO_ACKNOWLEDGE)) {
+      connection.start();
+      MessageConsumer consumer = session.createConsumer(session.createQueue(queueName));
+      Message message;
+      while ((message = consumer.receive(2000)) != null) {
+        bodies.add(((TextMessage) message).getText());
+      }
+    }
+    return bodies;
+  }
+
+  private static void awaitTrue(BooleanSupplier condition) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (!condition.getAsBoolean()) {
+      assertTrue(System.nanoTime() < deadline, "timed out");
+      Thread.sleep(10);
     }
   }
 

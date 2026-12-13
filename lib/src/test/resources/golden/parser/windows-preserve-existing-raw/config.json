@@ -1,0 +1,12 @@
+{
+  "targetField": "message",
+  "targetFieldPath": [
+    "message"
+  ],
+  "removeTargetField": false,
+  "extractionConfig": {
+    "type": "windows_multiline",
+    "timestampLocationType": "NO_TIMESTAMP",
+    "preserveExistingRaw": true
+  }
+}

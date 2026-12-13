@@ -13,17 +13,33 @@
  */
 package io.fleak.zephflow.lib.commands;
 
+import io.fleak.zephflow.api.structure.RecordFleakData;
+import java.util.List;
 import lombok.Getter;
 
 @Getter
 public class NodeExecutionException extends RuntimeException {
   private final String nodeId;
   private final String commandName;
+  private final transient List<FailedRecord> failedRecords;
 
   public NodeExecutionException(
       String nodeId, String commandName, String message, Throwable cause) {
+    this(nodeId, commandName, message, cause, null);
+  }
+
+  public NodeExecutionException(
+      String nodeId,
+      String commandName,
+      String message,
+      Throwable cause,
+      List<FailedRecord> failedRecords) {
     super(message, cause);
     this.nodeId = nodeId;
     this.commandName = commandName;
+    this.failedRecords = failedRecords;
   }
+
+  public record FailedRecord(
+      RecordFleakData record, String nodeId, String commandName, String errorMessage) {}
 }

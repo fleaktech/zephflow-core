@@ -22,11 +22,15 @@ import io.fleak.zephflow.api.ScalarSinkCommand;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.NumberPrimitiveFleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.NodeExecutionException.FailedRecord;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import lombok.Data;
 import org.apache.commons.collections4.CollectionUtils;
 
@@ -42,6 +46,16 @@ public class DagResult {
   // First node failure seen during the run, tracked independently of the debug-only errorByStep so
   // the DLQ path can reliably fire regardless of runConfig. Null when the run had no failures.
   @JsonIgnore NodeFailure firstFailure;
+
+  @JsonIgnore Map<String, Long> failedRecordsByNode = new LinkedHashMap<>();
+
+  @JsonIgnore String sourceNodeId;
+  @JsonIgnore List<FailedRecord> failedRecords = new ArrayList<>();
+
+  @JsonIgnore
+  Set<RecordFleakData> failedInputs = Collections.newSetFromMap(new IdentityHashMap<>());
+
+  @JsonIgnore boolean failuresUnidentified;
 
   void consolidateSinkResult() {
     sinkResultMap.forEach(
@@ -61,7 +75,19 @@ public class DagResult {
       List<ErrorOutput> failureEvents,
       DagRunCounters pipelineCounters) {
     if (CollectionUtils.isNotEmpty(failureEvents)) {
-      recordFailure(nodeId, commandName, failureEvents.getFirst().errorMessage());
+      recordFailure(
+          nodeId, commandName, failureEvents.getFirst().errorMessage(), failureEvents.size());
+      if (upstreamNodeId.equals(sourceNodeId)) {
+        for (ErrorOutput failure : failureEvents) {
+          if (failedInputs.add(failure.inputEvent())) {
+            failedRecords.add(
+                new FailedRecord(
+                    failure.inputEvent(), nodeId, commandName, failure.errorMessage()));
+          }
+        }
+      } else {
+        failuresUnidentified = true;
+      }
       Map<String, String> tags = new HashMap<>(callingUserTag);
       tags.put(METRIC_TAG_NODE_ID, nodeId);
       tags.put(METRIC_TAG_COMMAND_NAME, commandName);
@@ -79,15 +105,29 @@ public class DagResult {
     }
   }
 
-  /** Remembers the first node failure of the run; later failures don't overwrite it. */
-  void recordFailure(String nodeId, String commandName, String errorMessage) {
+  /**
+   * Remembers the first node failure of the run, which later failures don't overwrite, and adds up
+   * the failed records of each node.
+   */
+  void recordFailure(String nodeId, String commandName, String errorMessage, long failedRecords) {
+    failedRecordsByNode.merge(nodeId, failedRecords, Long::sum);
     if (firstFailure == null) {
       firstFailure = new NodeFailure(nodeId, commandName, errorMessage);
     }
   }
 
+  void recordUnidentifiedFailure(
+      String nodeId, String commandName, String errorMessage, long failedRecords) {
+    recordFailure(nodeId, commandName, errorMessage, failedRecords);
+    failuresUnidentified = true;
+  }
+
   boolean hasFailure() {
     return firstFailure != null;
+  }
+
+  List<FailedRecord> identifiedFailures() {
+    return failuresUnidentified ? null : List.copyOf(failedRecords);
   }
 
   record NodeFailure(String nodeId, String commandName, String errorMessage) {}

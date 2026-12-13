@@ -15,6 +15,8 @@ package io.fleak.zephflow.lib.commands.azureeventhubsink;
 
 import static io.fleak.zephflow.lib.utils.JsonUtils.toJsonString;
 
+import com.azure.core.amqp.exception.AmqpErrorCondition;
+import com.azure.core.amqp.exception.AmqpException;
 import com.azure.messaging.eventhubs.EventData;
 import com.azure.messaging.eventhubs.EventDataBatch;
 import com.azure.messaging.eventhubs.EventHubProducerClient;
@@ -24,6 +26,7 @@ import io.fleak.zephflow.api.execution.EffectOutcome;
 import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
+import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.pathselect.PathExpression;
 import io.fleak.zephflow.lib.serdes.encode.RecordEncoder;
@@ -33,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 
 /**
  * Publishes records to an Azure Event Hub using the native producer client.
@@ -45,7 +49,8 @@ import lombok.extern.slf4j.Slf4j;
  *
  * <p>A record that fails to serialize, or is larger than a whole empty batch, is reported as an
  * {@link ErrorOutput} rather than aborting the flush. A failure from {@link
- * EventHubProducerClient#send} propagates so the caller treats the batch as a complete failure.
+ * EventHubProducerClient#send} propagates so the caller treats the batch as a complete failure,
+ * reported with its AMQP error condition.
  */
 @Slf4j
 public class AzureEventHubSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakData> {
@@ -239,6 +244,18 @@ public class AzureEventHubSinkFlusher implements SimpleSinkCommand.Flusher<Recor
               "event_hub_send_ack");
       return new SimpleSinkCommand.FlushResult(acknowledged, bytes, errors, outcome);
     }
+  }
+
+  /** The AMQP error condition of a failed send, never the client's text, which names the hub. */
+  @Override
+  public String describeFailure(Throwable failure) {
+    AmqpException amqpFailure = ExceptionUtils.throwableOfType(failure, AmqpException.class);
+    if (amqpFailure == null) {
+      return SimpleSinkCommand.Flusher.super.describeFailure(failure);
+    }
+    AmqpErrorCondition condition = amqpFailure.getErrorCondition();
+    return DestinationErrors.describe(
+        "Event Hubs send failed", condition == null ? null : condition.getErrorCondition());
   }
 
   private EventDataBatch newBatch(String partitionKey) {

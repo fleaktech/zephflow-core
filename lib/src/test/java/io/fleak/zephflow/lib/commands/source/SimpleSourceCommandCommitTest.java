@@ -136,7 +136,7 @@ class SimpleSourceCommandCommitTest {
     assertEquals(unconfirmed, thrown.getCause());
     assertEquals(0, commitCount.get());
     assertEquals(List.of("accept", "accept", "accept", "beforeCommit"), calls);
-    verifyNoInteractions(dlqWriter);
+    verify(dlqWriter, never()).writeToDlq(anyLong(), any(), anyString(), anyString());
   }
 
   @Test

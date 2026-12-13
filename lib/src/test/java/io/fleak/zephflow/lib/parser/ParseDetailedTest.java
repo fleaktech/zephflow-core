@@ -21,6 +21,9 @@ import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.parser.extractions.JsonExtractionConfig;
 import io.fleak.zephflow.lib.parser.extractions.KvPairExtractionConfig;
+import io.fleak.zephflow.lib.parser.extractions.WindowsMultilineExtractionConfig;
+import io.fleak.zephflow.lib.utils.JsonUtils;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -257,6 +260,196 @@ class ParseDetailedTest {
     assertEquals(ordinary.getMessage(), detailed.getMessage());
     assertInstanceOf(UnsupportedOperationException.class, detailed.getCause());
     assertEquals(List.of(), detailed.getRulePath());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void windowsPreservesExistingRawByPresenceAndKeepsActualExtractionKeys(boolean remove) {
+    for (Object raw : Arrays.asList(null, "", "original", 42L, Map.of("source", "kept"))) {
+      for (var path :
+          List.of(List.of("message"), List.of("event", "message"), List.of("event.message"))) {
+        var original = new HashMap<String, Object>();
+        original.put("__raw__", raw);
+        original.put("message", "Computer: root");
+        original.put("event", Map.of("message", "Computer: nested", "sibling", "kept"));
+        original.put("event.message", "Computer: literal");
+        var input = record(original);
+        var rule = windows(path, remove, true);
+        var result = rule.parseDetailed(input);
+        var expected = new HashMap<>(original);
+        var computer =
+            path.size() == 2 ? "nested" : path.getFirst().equals("message") ? "root" : "literal";
+        expected.put("Computer", computer);
+        if (remove) {
+          if (path.size() == 2) expected.put("event", Map.of("sibling", "kept"));
+          else expected.remove(path.getFirst());
+        }
+        assertEquals(expected, result.outputRecord().unwrap());
+        assertEquals(rule.parse(input), result.outputRecord());
+        assertEquals(Set.of("Computer"), result.extractedKeys());
+        assertEquals(Set.of("Computer"), result.events().getFirst().extractedKeys());
+        assertEquals(remove, result.events().getFirst().removedTarget());
+        assertEquals(path, result.events().getFirst().targetFieldPath());
+        assertEquals(original, input.unwrap());
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void windowsPreservesRawContainerWhileRemovingOnlySelectedLeaf(boolean remove) {
+    var original = Map.of("__raw__", Map.of("message", "Computer: nested", "sibling", "kept"));
+    var input = record(original);
+    var rule = windows(List.of("__raw__", "message"), remove, true);
+    var result = rule.parseDetailed(input);
+    assertEquals(
+        Map.of(
+            "__raw__",
+            remove ? Map.of("sibling", "kept") : original.get("__raw__"),
+            "Computer",
+            "nested"),
+        result.outputRecord().unwrap());
+    assertEquals(rule.parse(input), result.outputRecord());
+    assertEquals(Set.of("Computer"), result.extractedKeys());
+    assertEquals(original, input.unwrap());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void windowsStillAddsRawMetadataWhenAbsentOrExplicitlySelected(boolean remove) {
+    for (var path : List.of(List.of("message"), List.of("__raw__"))) {
+      var input = record(Map.of(path.getFirst(), "Computer: host"));
+      var rule = windows(path, remove, true);
+      var result = rule.parseDetailed(input);
+      var expected = new HashMap<String, Object>();
+      expected.put("__raw__", "Computer: host");
+      expected.put("Computer", "host");
+      if (!remove) expected.put(path.getFirst(), "Computer: host");
+      assertEquals(expected, result.outputRecord().unwrap());
+      assertEquals(rule.parse(input), result.outputRecord());
+      assertEquals(Set.of("Computer", "__raw__"), result.extractedKeys());
+    }
+  }
+
+  @Test
+  void windowsLegacyConfigurationsKeepMetadataOverwrite() throws Exception {
+    for (String flag :
+        List.of("", ",\"preserveExistingRaw\":null", ",\"preserveExistingRaw\":false")) {
+      var config =
+          JsonUtils.OBJECT_MAPPER.readValue(
+              "{\"targetField\":\"message\",\"extractionConfig\":{\"type\":\"windows_multiline\","
+                  + "\"timestampLocationType\":\"NO_TIMESTAMP\""
+                  + flag
+                  + "}}",
+              ParserConfigs.ParserConfig.class);
+      var rule = new ParserConfigCompiler().compile(config);
+      var input = record(Map.of("message", "Computer: host", "__raw__", "original"));
+      var result = rule.parseDetailed(input);
+      assertEquals(
+          Map.of("message", "Computer: host", "__raw__", "Computer: host", "Computer", "host"),
+          result.outputRecord().unwrap());
+      assertEquals(rule.parse(input), result.outputRecord());
+      assertEquals(Set.of("Computer", "__raw__"), result.extractedKeys());
+    }
+  }
+
+  @ParameterizedTest
+  @MethodSource("skippedInputs")
+  void windowsProtectionDoesNotChangeSkippedTargets(
+      Map<String, Object> payload,
+      CompiledRules.InputKind kind,
+      CompiledRules.TargetOutcome outcome) {
+    var source = new HashMap<>(payload);
+    source.put("__raw__", "original");
+    var input = record(source);
+    var rule = windows(List.of("message"), true, true);
+    assertSame(input, rule.parse(input));
+    var result = rule.parseDetailed(input);
+    assertSame(input, result.outputRecord());
+    assertEquals(outcome, result.targetOutcome());
+    assertEquals(kind, result.events().getFirst().inputKind());
+    assertEquals(Set.of(), result.extractedKeys());
+    assertFalse(result.events().getFirst().removedTarget());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void compiledWindowsDispatchProtectsRawForSubsequentRules(boolean useDefault) throws Exception {
+    var child = windowsConfig(List.of("message"), true, true);
+    child.setDispatchConfig(
+        ParserConfigs.DispatchConfig.builder()
+            .dispatchField("__raw__")
+            .dispatchMap(
+                Map.of(
+                    "host=original",
+                    ParserConfigs.ParserConfig.builder()
+                        .targetField("__raw__")
+                        .extractionConfig(new KvPairExtractionConfig(" ", "="))
+                        .build()))
+            .build());
+    var root =
+        ParserConfigs.ParserConfig.builder()
+            .targetField("route")
+            .extractionConfig(new KvPairExtractionConfig(" ", "="))
+            .dispatchConfig(
+                ParserConfigs.DispatchConfig.builder()
+                    .dispatchField("kind")
+                    .dispatchMap(useDefault ? Map.of() : Map.of("windows", child))
+                    .defaultConfig(useDefault ? child : null)
+                    .build())
+            .build();
+    var roundTripped =
+        JsonUtils.OBJECT_MAPPER.readValue(
+            JsonUtils.toJsonString(root), ParserConfigs.ParserConfig.class);
+    assertEquals(root, roundTripped);
+    var rule = new ParserConfigCompiler().compile(roundTripped);
+    var input =
+        record(
+            Map.of(
+                "route", "kind=windows", "message", "Computer: host", "__raw__", "host=original"));
+    var result = rule.parseDetailed(input);
+    assertEquals(
+        Map.of(
+            "route",
+            "kind=windows",
+            "kind",
+            "windows",
+            "Computer",
+            "host",
+            "__raw__",
+            "host=original",
+            "host",
+            "original"),
+        result.outputRecord().unwrap());
+    assertEquals(rule.parse(input), result.outputRecord());
+    assertEquals(3, result.events().size());
+    assertEquals(Set.of("Computer"), result.events().get(1).extractedKeys());
+    assertEquals(
+        useDefault
+            ? List.of("dispatchConfig", "defaultConfig")
+            : List.of("dispatchConfig", "dispatchMap", "windows"),
+        result.events().get(1).rulePath());
+    assertEquals(Set.of("host"), result.events().getLast().extractedKeys());
+  }
+
+  private static CompiledRules.ParseRule windows(
+      List<String> path, boolean remove, Boolean preserve) {
+    return new ParserConfigCompiler().compile(windowsConfig(path, remove, preserve));
+  }
+
+  private static ParserConfigs.ParserConfig windowsConfig(
+      List<String> path, boolean remove, Boolean preserve) {
+    var extraction =
+        JsonUtils.fromJsonString(
+            "{\"type\":\"windows_multiline\",\"timestampLocationType\":\"NO_TIMESTAMP\"}",
+            WindowsMultilineExtractionConfig.class);
+    extraction.setPreserveExistingRaw(preserve);
+    return ParserConfigs.ParserConfig.builder()
+        .targetField(String.join(".", path))
+        .targetFieldPath(path)
+        .removeTargetField(remove)
+        .extractionConfig(extraction)
+        .build();
   }
 
   private static CompiledRules.ParseRule kv(String target, List<String> path, boolean remove) {

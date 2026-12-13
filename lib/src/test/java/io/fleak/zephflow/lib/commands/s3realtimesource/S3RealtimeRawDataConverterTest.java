@@ -20,23 +20,29 @@ import static org.mockito.Mockito.*;
 import com.github.luben.zstd.Zstd;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.FleakData;
+import io.fleak.zephflow.api.structure.NumberPrimitiveFleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.NodeExecutionException;
+import io.fleak.zephflow.lib.commands.NodeExecutionException.FailedRecord;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.commands.source.BatchEmittingConverter;
 import io.fleak.zephflow.lib.commands.source.SourceExecutionContext;
+import io.fleak.zephflow.lib.dlq.DlqMetadata;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.parquet.TestParquetCodecs;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import io.fleak.zephflow.lib.serdes.decode.DecodeLimits;
 import io.fleak.zephflow.lib.serdes.decode.DecodeOutcome;
+import io.fleak.zephflow.lib.serdes.decode.DecodeResult;
 import io.fleak.zephflow.lib.serdes.decode.ErrorKind;
 import io.fleak.zephflow.lib.serdes.decode.LimitKind;
 import io.fleak.zephflow.lib.serdes.decode.RawSpan;
 import io.fleak.zephflow.lib.serdes.decode.RecordCursor;
 import io.fleak.zephflow.lib.serdes.decode.RecordDecoder;
 import io.fleak.zephflow.lib.serdes.decode.SourceReadException;
+import io.fleak.zephflow.lib.serdes.decode.auto.FormatRecord;
 import io.fleak.zephflow.lib.serdes.decode.config.DecodingConfig;
+import io.fleak.zephflow.lib.serdes.decode.config.DecodingConfigCompiler;
 import io.fleak.zephflow.lib.serdes.decode.config.FormatConfig;
 import io.fleak.zephflow.lib.serdes.decode.config.FramingConfig;
 import io.fleak.zephflow.lib.serdes.decode.config.TextFormatConfig;
@@ -56,6 +62,7 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 import java.util.zip.GZIPOutputStream;
 import org.apache.parquet.conf.PlainParquetConfiguration;
@@ -140,6 +147,7 @@ class S3RealtimeRawDataConverterTest {
   private DlqWriter dlqWriter;
   private final List<Entry> dlq = new ArrayList<>();
   private final List<List<String>> texts = new ArrayList<>();
+  private final List<SerializedEvent> values = new ArrayList<>();
   private FleakCounter skippedObjectCounter;
   private FleakCounter dataSizeCounter;
   private FleakCounter inputEventCounter;
@@ -150,17 +158,28 @@ class S3RealtimeRawDataConverterTest {
   private static final class TestEmitter implements BatchEmittingConverter.Emitter {
     final List<List<RecordFleakData>> batches = new ArrayList<>();
     int failBatch = -1;
-    boolean failEvenBatches;
     int stopAfterBatch = -1;
     boolean stopped;
+    Predicate<RecordFleakData> failing;
 
     @Override
     public void accept(List<RecordFleakData> batch) {
       batches.add(List.copyOf(batch));
+      if (failing != null && batch.stream().anyMatch(failing)) {
+        throw new NodeExecutionException(
+            "eval_1",
+            "eval",
+            "bad value",
+            null,
+            batch.stream()
+                .filter(failing)
+                .map(r -> new FailedRecord(r, "eval_1", "eval", "bad value"))
+                .toList());
+      }
       if (batches.size() - 1 == stopAfterBatch) {
         stopped = true;
       }
-      if (batches.size() - 1 == failBatch || (failEvenBatches && batches.size() % 2 == 0)) {
+      if (batches.size() - 1 == failBatch) {
         if (stopWhenFailing) {
           stopped = true;
         }
@@ -196,6 +215,7 @@ class S3RealtimeRawDataConverterTest {
               String text = invocation.getArgument(2);
               List<String> lines = text.lines().toList();
               texts.add(lines);
+              values.add(value);
               dlq.add(
                   new Entry(
                       new String(value.value(), StandardCharsets.UTF_8),
@@ -666,28 +686,131 @@ class S3RealtimeRawDataConverterTest {
         .getObject(argThat((GetObjectRequest r) -> "invalid.jsonl".equals(r.key())));
   }
 
-  @Test
-  void aDownstreamFailureIsSummarizedPerNodeAndTheNextBatchGoesOn() {
-    StringBuilder lines = new StringBuilder();
-    for (int i = 1; i <= 2500; i++) {
-      lines.append("{\"i\":").append(i).append("}\n");
+  private static List<RecordFleakData> decodeAsJsonObject(byte[] value) {
+    DecodeResult result =
+        DecodingConfigCompiler.compile(Decodings.uncompressed(Decodings.JSON_OBJECT))
+            .decodeAll(value, DecodeLimits.UNLIMITED);
+    assertEquals(List.of(), result.problems());
+    return result.records();
+  }
+
+  private void assertRecordEntries(List<RecordFleakData> expected) {
+    List<SerializedEvent> recordEntries =
+        values.stream().filter(v -> v.metadata() == null).toList();
+    assertEquals(expected.size(), recordEntries.size());
+    for (int i = 0; i < expected.size(); i++) {
+      assertEquals("m1", new String(recordEntries.get(i).key(), StandardCharsets.UTF_8));
+      assertEquals(List.of(expected.get(i)), decodeAsJsonObject(recordEntries.get(i).value()));
     }
-    stub("many.jsonl", utf8(lines.toString()));
+  }
+
+  private S3RealtimeRawDataConverter emitting(RecordFleakData record) {
+    RecordDecoder single =
+        (input, limits) ->
+            new RecordCursor() {
+              private boolean done;
+
+              @Override
+              public DecodeOutcome next() {
+                if (done) {
+                  return null;
+                }
+                done = true;
+                return new DecodeOutcome.Decoded(record, 1, new RawSpan(0, 1));
+              }
+
+              @Override
+              public void close() {}
+            };
+    return new S3RealtimeRawDataConverter(
+        new S3RegionalClientProvider(region -> s3Client),
+        new S3ObjectDecoder(single, DecodeLimits.UNLIMITED, false),
+        "json",
+        MAX_OBJECT_SIZE,
+        spoolDir,
+        4 * MIB,
+        confirmed,
+        dlqWriter,
+        new S3RealtimeRawDataEncoder(),
+        "node",
+        skippedObjectCounter);
+  }
+
+  @Test
+  void recordEntriesAreJsonAndSourceEntriesAreFlagged() {
+    stub(
+        "types.jsonl",
+        utf8(
+            "{\"s\":\"a\",\"l\":1,\"d\":1.5,\"b\":true,\"n\":null,"
+                + "\"o\":{\"x\":[1,\"y\",{\"z\":false}]},\"arr\":[1,2.5]}\n"
+                + "{\"s\":\"ok\"}\n"
+                + "not json\n"
+                + "{\"s\":\"b\",\"l\":-9007199254740993,\"d\":-0.25}\n"));
     TestEmitter emitter = new TestEmitter();
-    emitter.failBatch = 1;
+    emitter.failing = r -> !r.getPayload().get("s").unwrap().equals("ok");
 
-    converter(Decodings.JSON_LINES).emit(message("many.jsonl"), context, emitter);
+    converter(new S3Decoding(Decodings.autoCompression(Decodings.JSON_LINES), true), HEAP, 4 * MIB)
+        .emit(message("types.jsonl"), context, emitter);
 
-    assertEquals(List.of(1000, 1000, 500), emitter.batches.stream().map(List::size).toList());
-    assertEquals(
-        List.of(
-            new Entry(
-                NOTIFICATION,
-                "io.fleak.zephflow.lib.commands.NodeExecutionException: missing field",
-                null,
-                "object s3://b/many.jsonl version v1; 1 batch failed; recordIndex 1001-2000",
-                "eval_1")),
-        dlq);
+    List<RecordFleakData> failed = emitter.records().stream().filter(emitter.failing).toList();
+    assertEquals(2, failed.size());
+    assertEquals("b", failed.getFirst().getPayload().get("__s3_bucket").unwrap());
+    assertRecordEntries(failed);
+    List<SerializedEvent> flagged = values.stream().filter(v -> v.metadata() != null).toList();
+    assertEquals(1, flagged.size());
+    assertEquals(DlqMetadata.SOURCE_DATA_FLAG, flagged.getFirst().metadata());
+    assertEquals("not json", new String(flagged.getFirst().value(), StandardCharsets.UTF_8));
+
+    values.clear();
+    stub("auto.txt", utf8("{\"k\":\"v\"}\nplain text\n"));
+    TestEmitter autoEmitter = new TestEmitter();
+    autoEmitter.failing = r -> true;
+    converter(decoding("{\"format\":{\"type\":\"auto\"}}"), HEAP, 4 * MIB)
+        .emit(message("auto.txt"), context, autoEmitter);
+    assertEquals(2, autoEmitter.records().size());
+    assertTrue(autoEmitter.records().getFirst().getPayload().containsKey(FormatRecord.ENVELOPE));
+    assertRecordEntries(autoEmitter.records());
+
+    values.clear();
+    stub("nan.bin", utf8("x"));
+    Map<String, FleakData> payload = new LinkedHashMap<>();
+    payload.put(
+        "nan",
+        new NumberPrimitiveFleakData(Double.NaN, NumberPrimitiveFleakData.NumberType.DOUBLE));
+    payload.put(
+        "inf",
+        new NumberPrimitiveFleakData(
+            Double.POSITIVE_INFINITY, NumberPrimitiveFleakData.NumberType.DOUBLE));
+    payload.put(
+        "neg",
+        new NumberPrimitiveFleakData(
+            Double.NEGATIVE_INFINITY, NumberPrimitiveFleakData.NumberType.DOUBLE));
+    TestEmitter nanEmitter = new TestEmitter();
+    nanEmitter.failing = r -> true;
+    emitting(new RecordFleakData(payload)).emit(message("nan.bin"), context, nanEmitter);
+    assertRecordEntries(
+        List.of(json("{\"nan\":\"NaN\",\"inf\":\"Infinity\",\"neg\":\"-Infinity\"}")));
+
+    values.clear();
+    when(s3Client.getObject(
+            argThat((GetObjectRequest r) -> r != null && "big.json".equals(r.key()))))
+        .thenReturn(
+            new ResponseInputStream<>(
+                GetObjectResponse.builder()
+                    .contentLength(MAX_OBJECT_SIZE + 1)
+                    .versionId("v2")
+                    .build(),
+                AbortableInputStream.create(new ByteArrayInputStream(new byte[0]))));
+    when(s3Client.getObject(
+            argThat((GetObjectRequest r) -> r != null && "denied.json".equals(r.key()))))
+        .thenThrow(new IllegalStateException("s3 unavailable"));
+    emit(converter(Decodings.JSON_LINES), message("big.json", "denied.json"));
+    assertEquals(2, values.size());
+    for (SerializedEvent value : values) {
+      assertEquals(DlqMetadata.SOURCE_DATA_FLAG, value.metadata());
+      assertEquals(NOTIFICATION, new String(value.value(), StandardCharsets.UTF_8));
+      assertEquals("m1", new String(value.key(), StandardCharsets.UTF_8));
+    }
   }
 
   @Test
@@ -917,28 +1040,6 @@ class S3RealtimeRawDataConverterTest {
                 "object s3://b/k.json; 1 outcome; the object ended",
                 "node")),
         dlq);
-  }
-
-  @Test
-  void aDownstreamSummaryListsAtMost100Ranges() {
-    StringBuilder lines = new StringBuilder();
-    for (int i = 1; i <= 250; i++) {
-      lines.append("{\"i\":").append(i).append("}\n");
-    }
-    stub("many.jsonl", utf8(lines.toString()));
-    TestEmitter emitter = new TestEmitter();
-    emitter.failEvenBatches = true;
-
-    converter(new S3Decoding(Decodings.autoCompression(Decodings.JSON_LINES), false), HEAP, 1)
-        .emit(message("many.jsonl"), context, emitter);
-
-    assertEquals(250, emitter.batches.size());
-    assertEquals(
-        List.of(
-            "object s3://b/many.jsonl version v1; 125 batches failed; recordIndex "
-                + indexes(2, 200, 2)
-                + ", and 25 more ranges"),
-        dlq.stream().map(Entry::lastLine).toList());
   }
 
   @Test

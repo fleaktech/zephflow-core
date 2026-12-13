@@ -137,6 +137,11 @@ public class GcsDlqWriter extends DlqWriter {
   }
 
   @Override
+  public void flush() {
+    bufferedWriter.flush();
+  }
+
+  @Override
   public void close() {
     bufferedWriter.close();
     try {

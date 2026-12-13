@@ -492,7 +492,7 @@ class SplunkHecSinkCommandTest {
         command.terminate();
       }
 
-      String reason = "Splunk HEC error 400: Invalid data format";
+      String reason = "Splunk HEC request failed (HEC code 6, HTTP 400)";
       assertEquals(
           new SinkResult(
               2, 0, List.of(new ErrorOutput(EVENT_A, reason), new ErrorOutput(EVENT_B, reason))),
@@ -601,7 +601,7 @@ class SplunkHecSinkCommandTest {
         command.terminate();
       }
 
-      String reason = "Splunk HEC error 403: Invalid token";
+      String reason = "Splunk HEC request failed (HEC code 4, HTTP 403)";
       assertEquals(
           new SinkResult(
               2, 0, List.of(new ErrorOutput(EVENT_A, reason), new ErrorOutput(EVENT_B, reason))),

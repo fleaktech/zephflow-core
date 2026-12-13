@@ -13,10 +13,13 @@
  */
 package io.fleak.zephflow.lib.parser;
 
+import static io.fleak.zephflow.lib.utils.MiscUtils.FIELD_NAME_RAW;
+
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.api.structure.StringPrimitiveFleakData;
 import io.fleak.zephflow.lib.parser.extractions.ExtractionRule;
+import io.fleak.zephflow.lib.parser.extractions.WindowsMultilineExtractionRule;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -155,6 +158,14 @@ public interface CompiledRules {
       List<String> nextPath = null;
       try {
         var parsedData = extract(targetValue.getStringValue());
+        if (extractionRule instanceof WindowsMultilineExtractionRule windows
+            && windows.preserveExistingRaw()
+            && !(FIELD_NAME_RAW.equals(key)
+                && (targetFieldPath == null || targetFieldPath.size() == 1))
+            && input.getPayload().containsKey(FIELD_NAME_RAW)) {
+          // Only suppress Windows metadata; removal still applies to the exact selected target.
+          parsedData.getPayload().remove(FIELD_NAME_RAW);
+        }
         var extractedKeys = events == null ? null : Set.copyOf(parsedData.getPayload().keySet());
         mergedRecord = merge(input, parsedData);
         if (events != null) {

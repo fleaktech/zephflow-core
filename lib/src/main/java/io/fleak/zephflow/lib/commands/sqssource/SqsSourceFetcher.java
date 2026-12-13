@@ -43,8 +43,9 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
   private final int maxNumberOfMessages;
   private final int waitTimeSeconds;
   private final int visibilityTimeoutSeconds;
-  private final ConcurrentLinkedQueue<String> pendingReceiptHandles = new ConcurrentLinkedQueue<>();
-  private final FetchProgress<String> progress = new FetchProgress<>();
+  private final ConcurrentLinkedQueue<Received> pendingReceived = new ConcurrentLinkedQueue<>();
+  private final FetchProgress<Received> progress = new FetchProgress<>();
+  private final SqsMessagesAwaitingDelete awaitingDelete;
   private final LongSupplier nanoClock;
   private Long lastBacklogReadNanos;
   private volatile SourceBacklog backlog = SourceBacklog.UNKNOWN;
@@ -77,11 +78,17 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
     this.maxNumberOfMessages = maxNumberOfMessages;
     this.waitTimeSeconds = waitTimeSeconds;
     this.visibilityTimeoutSeconds = visibilityTimeoutSeconds;
+    this.awaitingDelete =
+        new SqsMessagesAwaitingDelete(
+            sqsClient, queueUrl, waitTimeSeconds, visibilityTimeoutSeconds, nanoClock);
   }
+
+  private record Received(String receiptHandle, long visibleAgainNanos) {}
 
   @Override
   public List<SqsReceivedMessage> fetch() {
     maybeReadBacklog();
+    awaitingDelete.extendVisibilityThroughReceive();
     ReceiveMessageRequest request =
         ReceiveMessageRequest.builder()
             .queueUrl(queueUrl)
@@ -95,23 +102,24 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
 
     if (messages == null || messages.isEmpty()) {
       log.debug("No messages received from SQS queue: {}", queueUrl);
-      pendingReceiptHandles.addAll(progress.next(List.of()));
+      pendingReceived.addAll(progress.next(List.of()));
       return List.of();
     }
 
+    long visibleAgainNanos = awaitingDelete.visibleAgainNanosOfReceiveNow();
     List<SqsReceivedMessage> result = new ArrayList<>(messages.size());
-    List<String> receiptHandles = new ArrayList<>(messages.size());
+    List<Received> received = new ArrayList<>(messages.size());
     for (Message message : messages) {
       SqsReceivedMessage receivedMessage =
           new SqsReceivedMessage(
               message.body().getBytes(StandardCharsets.UTF_8),
               message.messageId(),
               message.receiptHandle());
-      receiptHandles.add(message.receiptHandle());
+      received.add(new Received(message.receiptHandle(), visibleAgainNanos));
       result.add(receivedMessage);
     }
 
-    pendingReceiptHandles.addAll(progress.next(receiptHandles));
+    pendingReceived.addAll(progress.next(received));
 
     log.debug("Fetched {} messages from SQS queue: {}", result.size(), queueUrl);
     return result;
@@ -155,24 +163,39 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
 
   @Override
   public Committer committer() {
-    return new Committer() {
+    return new PositionCommitter() {
       @Override
       public void commit() {
-        pendingReceiptHandles.addAll(progress.rest());
-        deletePending();
+        pendingReceived.addAll(progress.rest());
+        delete(takePending());
       }
 
       @Override
-      public void commitThrough(int handledRecords) {
-        pendingReceiptHandles.addAll(progress.through(handledRecords));
-        deletePending();
+      public Position positionThrough(int handledRecords) {
+        pendingReceived.addAll(progress.through(handledRecords));
+        List<Received> handled = takePending();
+        handled.forEach(
+            message -> awaitingDelete.add(message.receiptHandle(), message.visibleAgainNanos()));
+        return () -> {
+          handled.forEach(message -> awaitingDelete.remove(message.receiptHandle()));
+          delete(handled);
+        };
       }
     };
   }
 
-  private void deletePending() {
-    String receiptHandle;
-    while ((receiptHandle = pendingReceiptHandles.poll()) != null) {
+  private List<Received> takePending() {
+    List<Received> taken = new ArrayList<>();
+    Received received;
+    while ((received = pendingReceived.poll()) != null) {
+      taken.add(received);
+    }
+    return taken;
+  }
+
+  private void delete(List<Received> messages) {
+    for (Received message : messages) {
+      String receiptHandle = message.receiptHandle();
       try {
         DeleteMessageRequest deleteRequest =
             DeleteMessageRequest.builder().queueUrl(queueUrl).receiptHandle(receiptHandle).build();

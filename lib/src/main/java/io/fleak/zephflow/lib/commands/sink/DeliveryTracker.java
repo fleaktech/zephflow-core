@@ -24,6 +24,7 @@ final class DeliveryTracker<E> {
   private final Map<E, Long> writeByRecord = new IdentityHashMap<>();
   private final TreeMap<Long, Integer> undeliveredByWrite = new TreeMap<>();
   private long lastWrite;
+  private long firstUndeliverableWrite = Long.MAX_VALUE;
 
   synchronized void accepted(List<E> records) {
     if (records.isEmpty()) {
@@ -46,6 +47,17 @@ final class DeliveryTracker<E> {
     notifyAll();
   }
 
+  /** The batch will never be delivered: its records stay undelivered and waiters stop waiting. */
+  synchronized void undeliverable(List<E> batch) {
+    for (E record : batch) {
+      Long write = writeByRecord.get(record);
+      if (write != null) {
+        firstUndeliverableWrite = Math.min(firstUndeliverableWrite, write);
+      }
+    }
+    notifyAll();
+  }
+
   synchronized long mark() {
     return lastWrite;
   }
@@ -54,10 +66,15 @@ final class DeliveryTracker<E> {
     return undeliveredByWrite.isEmpty() || undeliveredByWrite.firstKey() > mark;
   }
 
-  synchronized void awaitDeliveredThrough(long mark) throws InterruptedException {
+  /** Returns false once a write up to {@code mark} can never be delivered. */
+  synchronized boolean awaitDeliveredThrough(long mark) throws InterruptedException {
     while (!isDeliveredThrough(mark)) {
+      if (firstUndeliverableWrite <= mark) {
+        return false;
+      }
       wait();
     }
+    return true;
   }
 
   synchronized int undeliveredRecords() {

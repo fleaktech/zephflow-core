@@ -22,9 +22,11 @@ import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.SourceLoopHarness;
 import io.fleak.zephflow.lib.commands.source.SourceLoopHarness.ProcessKilled;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.services.sqs.SqsClient;
@@ -156,6 +158,160 @@ class SqsSourceFetcherCommitTest {
     assertEquals(
         List.of(List.of("r1"), List.of("r2", "r3", "r4"), List.of("r5"), List.of()),
         deletedPerCommit);
+  }
+
+  @Test
+  void aPositionDeletesItsHandledMessagesOnlyWhenCommitted() throws Exception {
+    List<String> deleted = recordDeletes();
+    when(sqsClient.receiveMessage(any(ReceiveMessageRequest.class)))
+        .thenReturn(received("r1", "r2", "r3"))
+        .thenReturn(received("r4"));
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) fetcher.committer();
+    List<List<String>> deletedPerStep = new ArrayList<>();
+
+    fetcher.fetch();
+    Fetcher.Position first = committer.positionThrough(1);
+    fetcher.fetch();
+    Fetcher.Position second = committer.positionThrough(1);
+    deletedPerStep.add(drain(deleted));
+    first.commit();
+    deletedPerStep.add(drain(deleted));
+    second.commit();
+    deletedPerStep.add(drain(deleted));
+
+    assertEquals(
+        List.of(List.of(), List.of("r1"), List.of("r2", "r3", "r4")),
+        deletedPerStep,
+        "a position covers the messages handled since the one before");
+  }
+
+  @Test
+  void messagesAwaitingDeleteStayInvisibleWhileTheSourceWaitsForTheSinks() throws Exception {
+    AtomicLong nanos = new AtomicLong();
+    List<ChangeMessageVisibilityBatchRequest> extensions = new ArrayList<>();
+    when(sqsClient.changeMessageVisibilityBatch(any(ChangeMessageVisibilityBatchRequest.class)))
+        .thenAnswer(
+            call -> {
+              extensions.add(call.getArgument(0));
+              return ChangeMessageVisibilityBatchResponse.builder().build();
+            });
+    when(sqsClient.receiveMessage(any(ReceiveMessageRequest.class)))
+        .thenReturn(received("r1", "r2", "r3"))
+        .thenReturn(received());
+    SqsSourceFetcher clockedFetcher =
+        new SqsSourceFetcher(sqsClient, QUEUE_URL, 10, 20, 30, nanos::get);
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) clockedFetcher.committer();
+
+    clockedFetcher.fetch();
+    Fetcher.Position position = committer.positionThrough(2);
+    nanos.set(Duration.ofSeconds(4).toNanos());
+    clockedFetcher.fetch();
+    List<ChangeMessageVisibilityBatchRequest> beforeTheyCouldLapse = List.copyOf(extensions);
+    nanos.set(Duration.ofSeconds(6).toNanos());
+    clockedFetcher.fetch();
+    position.commit();
+    nanos.set(Duration.ofSeconds(60).toNanos());
+    clockedFetcher.fetch();
+
+    assertEquals(List.of(), beforeTheyCouldLapse);
+    assertEquals(
+        List.of(
+            ChangeMessageVisibilityBatchRequest.builder()
+                .queueUrl(QUEUE_URL)
+                .entries(visibility("0", "r1"), visibility("1", "r2"))
+                .build()),
+        extensions,
+        "extended once their visibility could lapse during the next receive, not after the delete");
+  }
+
+  @Test
+  void anExtensionLastsAtLeastAsLongAsTheReceiveThatFollowsIt() throws Exception {
+    List<ChangeMessageVisibilityBatchRequest> extensions = recordExtensions();
+    when(sqsClient.receiveMessage(any(ReceiveMessageRequest.class)))
+        .thenReturn(received("r1"))
+        .thenReturn(received());
+    SqsSourceFetcher clockedFetcher =
+        new SqsSourceFetcher(sqsClient, QUEUE_URL, 10, 20, 10, () -> 0L);
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) clockedFetcher.committer();
+
+    clockedFetcher.fetch();
+    committer.positionThrough(1);
+    clockedFetcher.fetch();
+
+    assertEquals(
+        List.of(
+            ChangeMessageVisibilityBatchRequest.builder()
+                .queueUrl(QUEUE_URL)
+                .entries(visibility("0", "r1", 25))
+                .build()),
+        extensions,
+        "extended for the 20-second receive and margin, not the 10-second visibility timeout");
+  }
+
+  @Test
+  void anExtensionThatFailsOnTheServiceSideIsTriedAgain() throws Exception {
+    AtomicLong nanos = new AtomicLong();
+    List<ChangeMessageVisibilityBatchRequest> extensions = new ArrayList<>();
+    when(sqsClient.changeMessageVisibilityBatch(any(ChangeMessageVisibilityBatchRequest.class)))
+        .thenAnswer(
+            call -> {
+              extensions.add(call.getArgument(0));
+              return ChangeMessageVisibilityBatchResponse.builder()
+                  .failed(
+                      BatchResultErrorEntry.builder()
+                          .id("0")
+                          .senderFault(extensions.size() > 1)
+                          .code("error")
+                          .build())
+                  .build();
+            });
+    when(sqsClient.receiveMessage(any(ReceiveMessageRequest.class)))
+        .thenReturn(received("r1"))
+        .thenReturn(received());
+    SqsSourceFetcher clockedFetcher =
+        new SqsSourceFetcher(sqsClient, QUEUE_URL, 10, 20, 30, nanos::get);
+    Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) clockedFetcher.committer();
+
+    clockedFetcher.fetch();
+    committer.positionThrough(1);
+    nanos.set(Duration.ofSeconds(6).toNanos());
+    clockedFetcher.fetch();
+    clockedFetcher.fetch();
+    clockedFetcher.fetch();
+
+    ChangeMessageVisibilityBatchRequest extension =
+        ChangeMessageVisibilityBatchRequest.builder()
+            .queueUrl(QUEUE_URL)
+            .entries(visibility("0", "r1"))
+            .build();
+    assertEquals(
+        List.of(extension, extension),
+        extensions,
+        "a service error is tried on the next receive; a rejected handle is dropped");
+  }
+
+  private List<ChangeMessageVisibilityBatchRequest> recordExtensions() {
+    List<ChangeMessageVisibilityBatchRequest> extensions = new ArrayList<>();
+    when(sqsClient.changeMessageVisibilityBatch(any(ChangeMessageVisibilityBatchRequest.class)))
+        .thenAnswer(
+            call -> {
+              extensions.add(call.getArgument(0));
+              return ChangeMessageVisibilityBatchResponse.builder().build();
+            });
+    return extensions;
+  }
+
+  private static ChangeMessageVisibilityBatchRequestEntry visibility(String id, String handle) {
+    return visibility(id, handle, 30);
+  }
+
+  private static ChangeMessageVisibilityBatchRequestEntry visibility(
+      String id, String handle, int seconds) {
+    return ChangeMessageVisibilityBatchRequestEntry.builder()
+        .id(id)
+        .receiptHandle(handle)
+        .visibilityTimeout(seconds)
+        .build();
   }
 
   private static ReceiveMessageResponse received(String... receiptHandles) {

@@ -71,7 +71,10 @@ public class ParserConfigCompiler {
           createTimestampExtractor(windowsMultilineExtractionConfig);
       String timezone = windowsMultilineExtractionConfig.getTimezone();
       ZoneId zoneId = timezone == null ? ZoneOffset.UTC : ZoneId.of(timezone);
-      return new WindowsMultilineExtractionRule(timestampExtractor, zoneId);
+      return new WindowsMultilineExtractionRule(
+          timestampExtractor,
+          zoneId,
+          Boolean.TRUE.equals(windowsMultilineExtractionConfig.getPreserveExistingRaw()));
     }
 
     if (extractionConfig instanceof SyslogExtractionConfig syslogExtractionConfig) {

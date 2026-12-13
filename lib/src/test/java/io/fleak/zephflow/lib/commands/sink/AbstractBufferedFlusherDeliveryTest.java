@@ -20,6 +20,7 @@ import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -122,6 +123,63 @@ class AbstractBufferedFlusherDeliveryTest {
     assertEquals(0, flusher.undeliveredRecords());
   }
 
+  record CutShortDelivery(boolean delivered, int undeliveredRecords, String awaitFailure) {}
+
+  @Test
+  void aBatchCutShortAtTheTerminationDeadlineIsNeverDelivered() throws Exception {
+    flusher.flush(events(2), Map.of());
+    DeliveryCheck delivery = flusher.markDelivery();
+    flusher.sendGate = new CountDownLatch(1);
+    flusher.prepareForTermination(Instant.now().plusMillis(500));
+
+    flusher.executeScheduledFlush();
+
+    String awaitFailure = "none";
+    try {
+      delivery.awaitDelivered();
+    } catch (Exception e) {
+      awaitFailure = e.getClass().getSimpleName();
+    }
+    assertEquals(
+        new CutShortDelivery(false, 2, "DeliveryNotConfirmedException"),
+        new CutShortDelivery(delivery.isDelivered(), flusher.undeliveredRecords(), awaitFailure));
+  }
+
+  @Test
+  void aBatchThatFailsWhileTheFlusherClosesIsNeverDelivered() throws Exception {
+    flusher.flush(events(2), Map.of());
+    DeliveryCheck delivery = flusher.markDelivery();
+    flusher.sendFailure = new IllegalStateException("destination down");
+
+    flusher.close();
+
+    String awaitFailure = "none";
+    try {
+      delivery.awaitDelivered();
+    } catch (Exception e) {
+      awaitFailure = e.getClass().getSimpleName();
+    }
+    assertEquals(
+        new CutShortDelivery(false, 2, "DeliveryNotConfirmedException"),
+        new CutShortDelivery(delivery.isDelivered(), flusher.undeliveredRecords(), awaitFailure));
+  }
+
+  record StoreOutcome(boolean delivered, int undeliveredRecords) {}
+
+  @Test
+  void recordsTheStoreCouldNotKeepAtTerminationAreNeverDelivered() throws Exception {
+    flusher.enableStoreForward(new FullStore(), failure -> true);
+    flusher.flush(events(2), Map.of());
+    DeliveryCheck delivery = flusher.markDelivery();
+    flusher.prepareForTermination(Instant.now().plusSeconds(5));
+
+    flusher.moveBufferedToStore();
+
+    assertEquals(
+        new StoreOutcome(false, 2),
+        new StoreOutcome(delivery.isDelivered(), flusher.undeliveredRecords()));
+  }
+
   private static SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events(int count) {
     SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events =
         new SimpleSinkCommand.PreparedInputEvents<>();
@@ -130,6 +188,29 @@ class AbstractBufferedFlusherDeliveryTest {
       events.add(record, record);
     }
     return events;
+  }
+
+  private static final class FullStore implements SinkStoreForward {
+    @Override
+    public boolean isBuffering() {
+      return true;
+    }
+
+    @Override
+    public boolean shouldBuffer(Throwable failure) {
+      return true;
+    }
+
+    @Override
+    public int offer(List<RecordFleakData> records) {
+      return 0;
+    }
+
+    @Override
+    public void start(ReplayTarget target) {}
+
+    @Override
+    public void close() {}
   }
 
   private static final class TestFlusher extends AbstractBufferedFlusher<RecordFleakData> {

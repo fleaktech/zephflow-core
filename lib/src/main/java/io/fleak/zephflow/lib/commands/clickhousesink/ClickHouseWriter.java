@@ -14,10 +14,12 @@
 package io.fleak.zephflow.lib.commands.clickhousesink;
 
 import com.clickhouse.client.api.Client;
+import com.clickhouse.client.api.ServerException;
 import com.clickhouse.client.api.data_formats.RowBinaryFormatWriter;
 import com.clickhouse.client.api.insert.InsertSettings;
 import com.clickhouse.client.api.metadata.TableSchema;
 import com.clickhouse.data.*;
+import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import java.io.ByteArrayInputStream;
@@ -30,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 
 @Slf4j
 public class ClickHouseWriter implements SimpleSinkCommand.Flusher<Map<String, Object>> {
@@ -133,8 +136,21 @@ public class ClickHouseWriter implements SimpleSinkCommand.Flusher<Map<String, O
       return new SimpleSinkCommand.FlushResult(
           (int) response.getWrittenRows(), response.getWrittenBytes(), List.of());
     } catch (Exception e) {
-      throw new RuntimeException(e);
+      throw new IllegalStateException(insertFailed(e), e);
     }
+  }
+
+  /** The ClickHouse error code when the server answered, never its message, which names tables. */
+  private static String insertFailed(Exception failure) {
+    ServerException serverFailure = ExceptionUtils.throwableOfType(failure, ServerException.class);
+    if (serverFailure == null) {
+      return "ClickHouse insert failed";
+    }
+    int transportStatus = serverFailure.getTransportProtocolCode();
+    return DestinationErrors.describe(
+        "ClickHouse insert failed",
+        "ClickHouse code " + serverFailure.getCode(),
+        transportStatus >= 400 && transportStatus < 600 ? transportStatus : null);
   }
 
   @Override
