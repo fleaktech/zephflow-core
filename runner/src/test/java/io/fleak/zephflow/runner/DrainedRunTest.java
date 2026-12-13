@@ -29,6 +29,7 @@ import io.fleak.zephflow.lib.commands.source.*;
 import io.fleak.zephflow.runner.dag.AdjacencyListDagDefinition;
 import io.fleak.zephflow.runner.dag.AdjacencyListDagDefinition.DagNode;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -160,8 +161,9 @@ class DrainedRunTest {
     Files.writeString(controlFile, "resume");
     sinkReachable.set(true);
     input.add(event("a"));
-    await(() -> Files.exists(sinkFile));
-    assertEquals(1, Files.readAllLines(sinkFile).size());
+    // The sink creates the file before it writes the line
+    await(() -> !linesOf(sinkFile).isEmpty());
+    assertEquals(List.of("{\"v\":\"a\"}"), linesOf(sinkFile));
 
     Files.writeString(controlFile, "drain");
     assertTrue(run.get(30, TimeUnit.SECONDS));
@@ -184,6 +186,14 @@ class DrainedRunTest {
     while (!condition.getAsBoolean()) {
       assertTrue(System.nanoTime() < deadline, "timed out");
       Thread.sleep(20);
+    }
+  }
+
+  private static List<String> linesOf(Path file) {
+    try {
+      return Files.exists(file) ? Files.readAllLines(file) : List.of();
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
     }
   }
 
