@@ -95,6 +95,8 @@ public class NoSourceDagRunner {
   /** How long sink writes may take once a termination that names no deadline starts. */
   static final Duration DEFAULT_TERMINATION_TIMEOUT = Duration.ofMinutes(2);
 
+  private static final long DEADLINE_CHECK_MILLIS = 100;
+
   private static final DagRunConfig FLUSH_RUN_CONFIG = new DagRunConfig(false, false);
   private static final NodeFlush END_OF_INPUT_FLUSH =
       (command, callingUser) ->
@@ -127,6 +129,11 @@ public class NoSourceDagRunner {
   // Set once, when termination starts; a sink initialized from then on is prepared at once.
   private final AtomicReference<Instant> terminationDeadline = new AtomicReference<>();
   private final CountDownLatch terminationFinished = new CountDownLatch(1);
+  // The thread inside a sink write. A keyed-stateful DAG has at most one, the pipeline lock's
+  // holder.
+  private volatile Thread sinkWriter;
+  // The sink writer termination stopped waiting for: it ends its run as soon as its write returns.
+  private volatile Thread abandonedSinkWriter;
 
   private volatile ScheduledExecutorService flushScheduler;
   private volatile ScheduledFuture<?> flushTask;
@@ -425,6 +432,10 @@ public class NoSourceDagRunner {
     }
     pipelineLock.lock();
     try {
+      // The abandoned writer released the lock while termination works without it
+      if (abandonedSinkWriter != null) {
+        throw new PipelineTerminatedException("Pipeline is terminated");
+      }
       return doRun(events, callingUser, runConfig, routeInput, endOfInput);
     } finally {
       pipelineLock.unlock();
@@ -469,14 +480,17 @@ public class NoSourceDagRunner {
             .metricClientProvider(metricClientProvider)
             .runConfig(runConfig)
             .build();
-    if (routeInput) {
-      routeToDownstream(sourceNodeId, commandName, events, edgesFromSource, runContext);
+    try {
+      if (routeInput) {
+        routeToDownstream(sourceNodeId, commandName, events, edgesFromSource, runContext);
+      }
+      if (endOfInput) {
+        flushEndOfInputNodes(runContext);
+      }
+    } finally {
+      counters.stopStopWatch(tags);
+      MDC.clear();
     }
-    if (endOfInput) {
-      flushEndOfInputNodes(runContext);
-    }
-    counters.stopStopWatch(tags);
-    MDC.clear();
     dagResult.consolidateSinkResult(); // merge all sinkResults and put them into outputEvents
     if (log.isDebugEnabled() && MapUtils.isNotEmpty(dagResult.getErrorByStep())) {
       log.debug("failed to process events: {}", toJsonString(dagResult.errorByStep));
@@ -592,7 +606,7 @@ public class NoSourceDagRunner {
       if (command instanceof ScalarSinkCommand sinkCommand) {
         // Write to sink
         ScalarSinkCommand.SinkResult result =
-            sinkCommand.writeToSink(events, runContext.callingUser, executionContext);
+            writeToSink(currentNodeId, sinkCommand, events, runContext, executionContext);
         claimFailuresOfThisRun(currentNodeId, events, result, runContext);
         RecordFleakData sinkOutputEvent = sinkResultToOutputEvent(result);
         runContext.dagResult.handleNodeResult(
@@ -615,7 +629,7 @@ public class NoSourceDagRunner {
         runContext.dagResult.sinkResultMap.put(currentNodeId, result);
         return;
       }
-    } catch (NodeExecutionException e) {
+    } catch (NodeExecutionException | PipelineTerminatedException e) {
       throw e;
     } catch (Exception e) {
       throw new NodeExecutionException(
@@ -628,6 +642,41 @@ public class NoSourceDagRunner {
         String.format(
             "encountered unsupported command at downstream node: id=%s, commandName=%s",
             currentNodeId, command.commandName()));
+  }
+
+  /**
+   * Writes to a sink on this thread. When termination stopped waiting for this write (see {@link
+   * #lockPipelineUnlessASinkWriteIsStuck}), the state behind it was flushed and closed without the
+   * pipeline lock, so the run ends here, before it touches any of it: the source reads the records
+   * again.
+   */
+  private ScalarSinkCommand.SinkResult writeToSink(
+      String nodeId,
+      ScalarSinkCommand sinkCommand,
+      List<RecordFleakData> events,
+      RunContext runContext,
+      ExecutionContext executionContext) {
+    Thread writer = Thread.currentThread();
+    sinkWriter = writer;
+    ScalarSinkCommand.SinkResult result = null;
+    RuntimeException failure = null;
+    try {
+      result = sinkCommand.writeToSink(events, runContext.callingUser, executionContext);
+    } catch (RuntimeException e) {
+      failure = e;
+    } finally {
+      sinkWriter = null;
+    }
+    // Read after clearing sinkWriter, so termination either saw this write end or is seen here
+    if (abandonedSinkWriter == writer) {
+      PipelineTerminatedException terminated =
+          new PipelineTerminatedException(
+              "Pipeline terminated while node " + nodeId + " was writing records");
+      if (failure != null) terminated.addSuppressed(failure);
+      throw terminated;
+    }
+    if (failure != null) throw failure;
+    return result;
   }
 
   /**
@@ -919,6 +968,10 @@ public class NoSourceDagRunner {
   private void flushDueWindows() {
     pipelineLock.lock();
     try {
+      // The abandoned writer released the lock while termination works without it
+      if (abandonedSinkWriter != null) {
+        return;
+      }
       flushEachReportingLoss(windowedNodes, WINDOW_TIMER_FLUSH, "Window flush");
     } finally {
       pipelineLock.unlock();
@@ -1028,7 +1081,9 @@ public class NoSourceDagRunner {
     if (flushScheduler != null) {
       flushScheduler.shutdown();
       try {
-        if (!flushScheduler.awaitTermination(30, TimeUnit.SECONDS)) {
+        if (!awaitUntilTheTerminationDeadline(
+            Duration.ofSeconds(30),
+            stepMillis -> flushScheduler.awaitTermination(stepMillis, TimeUnit.MILLISECONDS))) {
           log.warn("window flush scheduler did not terminate in time, forcing shutdown");
           flushScheduler.shutdownNow();
         }
@@ -1099,18 +1154,96 @@ public class NoSourceDagRunner {
       // One hold of the lock for both, so no run() can add state after the flush that the close
       // would
       // then discard; a later run() finds the commands closed and reports the pipeline terminated.
-      pipelineLock.lock();
+      boolean locked = lockPipelineUnlessASinkWriteIsStuck();
       try {
         if (!endOfInputNodes.isEmpty()) {
           flushAtTermination();
         }
         closeAllCommands();
       } finally {
-        pipelineLock.unlock();
+        if (locked) {
+          pipelineLock.unlock();
+        }
       }
     } finally {
       terminationFinished.countDown();
     }
+  }
+
+  /**
+   * Waits for the running batch or tick to release the pipeline lock. One still inside a sink write
+   * at the termination deadline is stuck in a destination call that neither ended at the deadline
+   * nor answered its interrupt. Termination stops waiting for it and goes on without the lock: the
+   * stuck thread touches no pipeline state while it writes, and ends its run when the write returns
+   * (see {@link #writeToSink}).
+   *
+   * @return whether this thread holds the pipeline lock
+   */
+  private boolean lockPipelineUnlessASinkWriteIsStuck() {
+    boolean interrupted = false;
+    try {
+      while (true) {
+        try {
+          if (awaitUntilTheTerminationDeadline(
+              null, stepMillis -> pipelineLock.tryLock(stepMillis, TimeUnit.MILLISECONDS))) {
+            return true;
+          }
+          break;
+        } catch (InterruptedException e) {
+          interrupted = true;
+        }
+      }
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
+    Thread writer = sinkWriter;
+    if (writer == null) {
+      pipelineLock.lock();
+      return true;
+    }
+    abandonedSinkWriter = writer;
+    // Read after publishing abandonedSinkWriter, so the writer either is still writing or sees it
+    if (sinkWriter != writer) {
+      abandonedSinkWriter = null;
+      pipelineLock.lock();
+      return true;
+    }
+    log.warn(
+        "A sink write did not end by the termination deadline; terminating without waiting for it");
+    return false;
+  }
+
+  @FunctionalInterface
+  private interface TimedWait {
+    boolean await(long millis) throws InterruptedException;
+  }
+
+  /**
+   * Waits in short steps until {@code wait} succeeds, the termination deadline passes or {@code
+   * atMost} (when given) has passed, so a deadline brought earlier meanwhile is honored.
+   */
+  private boolean awaitUntilTheTerminationDeadline(Duration atMost, TimedWait wait)
+      throws InterruptedException {
+    Instant giveUp = atMost == null ? null : Instant.now().plus(atMost);
+    while (true) {
+      long remaining = millisUntilTheTerminationDeadline();
+      if (giveUp != null) {
+        remaining =
+            Math.min(remaining, Math.max(0, Duration.between(Instant.now(), giveUp).toMillis()));
+      }
+      if (wait.await(Math.min(remaining, DEADLINE_CHECK_MILLIS))) {
+        return true;
+      }
+      if (remaining == 0) {
+        return false;
+      }
+    }
+  }
+
+  private long millisUntilTheTerminationDeadline() {
+    return Math.max(0, Duration.between(Instant.now(), terminationDeadline.get()).toMillis());
   }
 
   /** Waits for a {@link #terminate} under way, on any thread, to finish. */
@@ -1174,6 +1307,8 @@ public class NoSourceDagRunner {
       try {
         List<RecordFleakData> output = flushNode(node, runContext, flush);
         logLostOutput(occasion, node.getId(), output.size(), runContext.dagResult);
+      } catch (PipelineTerminatedException e) {
+        throw e;
       } catch (Exception e) {
         log.error("{} lost output of node {}", occasion, node.getId(), e);
       }

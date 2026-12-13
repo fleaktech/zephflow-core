@@ -342,13 +342,16 @@ class TerminateFlushLossTest {
     }
   }
 
-  /** Waits until {@code thread} blocks on a lock, as terminate does on the pipeline lock. */
+  /**
+   * Waits until {@code thread} blocks on a lock with a time limit, as terminate does on the
+   * pipeline lock until the termination deadline.
+   */
   private static void awaitWaiting(Thread thread) throws InterruptedException {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-    while (thread.getState() != Thread.State.WAITING && System.nanoTime() < deadline) {
+    while (thread.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
       Thread.sleep(10);
     }
-    assertEquals(Thread.State.WAITING, thread.getState());
+    assertEquals(Thread.State.TIMED_WAITING, thread.getState());
   }
 
   @Test
