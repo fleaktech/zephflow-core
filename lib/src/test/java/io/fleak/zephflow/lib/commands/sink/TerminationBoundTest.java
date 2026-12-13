@@ -35,8 +35,10 @@ import org.junit.jupiter.api.Test;
 
 class TerminationBoundTest {
   private static final Duration SHORT = Duration.ofMillis(300);
+  private static final Duration LINGER = Duration.ofSeconds(3);
 
   private final TerminationBound bound = new TerminationBound();
+  private final AtomicReference<Instant> callerWriteEnded = new AtomicReference<>();
   private final CountDownLatch neverReleased = new CountDownLatch(1);
 
   @AfterEach
@@ -235,13 +237,18 @@ class TerminationBoundTest {
   @Test
   void aCallerWriteStillRunningAtTheDeadlineIsCutShortAndLeavesNoInterrupt() throws Exception {
     CompletableFuture<CallerWriteOutcome> outcome = callerWriteInTheBackground(this::waitForever);
+    Instant deadline = Instant.now().plus(SHORT);
 
-    bound.startTermination(Instant.now().plus(SHORT));
+    bound.startTermination(deadline);
 
+    CallerWriteOutcome cutShort = outcome.get(30, TimeUnit.SECONDS);
     assertEquals(
-        new CallerWriteOutcome(null, "TerminationDeadlineException", false),
-        outcome.get(30, TimeUnit.SECONDS));
+        new CutAtTheDeadline(
+            new CallerWriteOutcome(null, "TerminationDeadlineException", false), false),
+        new CutAtTheDeadline(cutShort, callerWriteEnded.get().isBefore(deadline)));
   }
+
+  record CutAtTheDeadline(CallerWriteOutcome outcome, boolean endedBeforeTheDeadline) {}
 
   @Test
   void anEarlierDeadlineCutsACallerWriteWaitingForALaterOne() throws Exception {
@@ -263,9 +270,10 @@ class TerminationBoundTest {
             () -> {
               destinationAnswered.await();
               return "written";
-            });
+            },
+            LINGER);
 
-    bound.startTermination(Instant.now().plus(SHORT));
+    bound.startTermination(Instant.now().plus(LINGER.dividedBy(2)));
     destinationAnswered.countDown();
 
     assertEquals(new CallerWriteOutcome("written", null, false), outcome.get(30, TimeUnit.SECONDS));
@@ -318,6 +326,14 @@ class TerminationBoundTest {
    */
   private CompletableFuture<CallerWriteOutcome> callerWriteInTheBackground(Callable<Object> write)
       throws InterruptedException {
+    return callerWriteInTheBackground(write, SHORT.multipliedBy(2));
+  }
+
+  /**
+   * The caller stays alive for {@code lingerAfterTheWrite}, so an interrupt after the write shows.
+   */
+  private CompletableFuture<CallerWriteOutcome> callerWriteInTheBackground(
+      Callable<Object> write, Duration lingerAfterTheWrite) throws InterruptedException {
     CompletableFuture<CallerWriteOutcome> outcome = new CompletableFuture<>();
     Thread caller =
         Thread.ofPlatform()
@@ -330,9 +346,10 @@ class TerminationBoundTest {
                   } catch (Throwable e) {
                     failure = e.getClass().getSimpleName();
                   }
+                  callerWriteEnded.set(Instant.now());
                   boolean interrupted = Thread.interrupted();
                   try {
-                    Thread.sleep(SHORT.multipliedBy(2));
+                    Thread.sleep(lingerAfterTheWrite);
                   } catch (InterruptedException e) {
                     interrupted = true;
                   }
@@ -403,8 +420,10 @@ class TerminationBoundTest {
   }
 
   private static void awaitState(Thread thread, Thread.State state) throws InterruptedException {
-    while (thread.getState() != state) {
+    Instant giveUp = Instant.now().plusSeconds(30);
+    while (thread.getState() != state && Instant.now().isBefore(giveUp)) {
       Thread.sleep(10);
     }
+    assertEquals(state, thread.getState());
   }
 }

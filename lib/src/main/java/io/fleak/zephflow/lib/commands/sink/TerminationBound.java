@@ -96,13 +96,14 @@ public final class TerminationBound {
     callerWrites.add(onCaller);
     try {
       // Read again after registering, so termination either sees this write or is seen here
-      if (terminationStarted()) {
-        return write(write);
+      if (!terminationStarted()) {
+        return onCaller.call(write);
       }
-      return onCaller.call(write);
     } finally {
       callerWrites.remove(onCaller);
+      onCaller.end(false);
     }
+    return write(write);
   }
 
   private void cutCallerWritesShortAtTheDeadline() {
@@ -225,30 +226,22 @@ public final class TerminationBound {
     private final Thread caller;
     private boolean ended;
     private boolean cutShort;
+    private boolean interruptedByTheWatcher;
 
     CallerWrite(Thread caller) {
       this.caller = caller;
     }
 
     <R> R call(Callable<R> write) throws Exception {
-      R result;
       try {
-        result = write.call();
+        R result = write.call();
+        end(false);
+        return result;
       } catch (InterruptedException e) {
-        if (endedCutShort()) {
-          throw new TerminationDeadlineException(DID_NOT_FINISH);
-        }
-        // As on the worker path, an interrupt of the caller stays with the caller
-        Thread.currentThread().interrupt();
-        throw e;
+        throw end(true) ? new TerminationDeadlineException(DID_NOT_FINISH) : e;
       } catch (Exception e) {
-        if (endedCutShort()) {
-          throw new TerminationDeadlineException(DID_NOT_FINISH);
-        }
-        throw e;
+        throw end(false) ? new TerminationDeadlineException(DID_NOT_FINISH) : e;
       }
-      endedCutShort();
-      return result;
     }
 
     synchronized void cutShort() {
@@ -256,14 +249,25 @@ public final class TerminationBound {
         return;
       }
       cutShort = true;
+      // An interrupt the caller already had is its own and stays with it
+      interruptedByTheWatcher = !caller.isInterrupted();
       caller.interrupt();
     }
 
-    /** Ends the call; when the watcher interrupted it, takes that interrupt back off the caller. */
-    private synchronized boolean endedCutShort() {
+    /**
+     * Ends the call on its caller, once, and returns whether it was cut short. The watcher's
+     * interrupt is taken back off the caller; an interrupt of the caller's own that ended the call
+     * stays with the caller, as on the worker path.
+     */
+    synchronized boolean end(boolean byAnInterruptedException) {
+      if (ended) {
+        return cutShort;
+      }
       ended = true;
-      if (cutShort) {
+      if (interruptedByTheWatcher) {
         Thread.interrupted();
+      } else if (byAnInterruptedException) {
+        Thread.currentThread().interrupt();
       }
       return cutShort;
     }

@@ -226,12 +226,12 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
 
   /**
    * Replays records a store holds through {@link #replay}, ending the call at the termination
-   * deadline once termination starts.
+   * deadline once termination starts, whether or not the client answers interrupts.
    */
   protected final SinkStoreForward.ReplayTarget storedRecordReplay(
       Flusher<T> flusher, SinkMessagePreProcessor<T> preprocessor, SinkCounters counters) {
     return records ->
-        boundedByTermination(
+        boundedByTerminationOnAWorker(
             flusher,
             () -> {
               replay(
@@ -256,6 +256,18 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     return flusher instanceof AbstractBufferedFlusher<?>
         ? call.call()
         : terminationBound.writeOnCaller(call);
+  }
+
+  /**
+   * As {@link #boundedByTermination}, on a worker thread: for a replay, which sends a chunk of
+   * records and whose store has to be free of it at the deadline whether or not the client answers
+   * interrupts.
+   */
+  private <R> R boundedByTerminationOnAWorker(Flusher<?> flusher, Callable<R> call)
+      throws Exception {
+    return flusher instanceof AbstractBufferedFlusher<?>
+        ? call.call()
+        : terminationBound.write(call);
   }
 
   /**

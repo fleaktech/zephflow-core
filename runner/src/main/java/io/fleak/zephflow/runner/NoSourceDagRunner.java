@@ -95,6 +95,8 @@ public class NoSourceDagRunner {
   /** How long sink writes may take once a termination that names no deadline starts. */
   static final Duration DEFAULT_TERMINATION_TIMEOUT = Duration.ofMinutes(2);
 
+  private static final long DEADLINE_CHECK_MILLIS = 100;
+
   private static final DagRunConfig FLUSH_RUN_CONFIG = new DagRunConfig(false, false);
   private static final NodeFlush END_OF_INPUT_FLUSH =
       (command, callingUser) ->
@@ -430,6 +432,10 @@ public class NoSourceDagRunner {
     }
     pipelineLock.lock();
     try {
+      // The abandoned writer released the lock while termination works without it
+      if (abandonedSinkWriter != null) {
+        throw new PipelineTerminatedException("Pipeline is terminated");
+      }
       return doRun(events, callingUser, runConfig, routeInput, endOfInput);
     } finally {
       pipelineLock.unlock();
@@ -474,14 +480,17 @@ public class NoSourceDagRunner {
             .metricClientProvider(metricClientProvider)
             .runConfig(runConfig)
             .build();
-    if (routeInput) {
-      routeToDownstream(sourceNodeId, commandName, events, edgesFromSource, runContext);
+    try {
+      if (routeInput) {
+        routeToDownstream(sourceNodeId, commandName, events, edgesFromSource, runContext);
+      }
+      if (endOfInput) {
+        flushEndOfInputNodes(runContext);
+      }
+    } finally {
+      counters.stopStopWatch(tags);
+      MDC.clear();
     }
-    if (endOfInput) {
-      flushEndOfInputNodes(runContext);
-    }
-    counters.stopStopWatch(tags);
-    MDC.clear();
     dagResult.consolidateSinkResult(); // merge all sinkResults and put them into outputEvents
     if (log.isDebugEnabled() && MapUtils.isNotEmpty(dagResult.getErrorByStep())) {
       log.debug("failed to process events: {}", toJsonString(dagResult.errorByStep));
@@ -649,17 +658,24 @@ public class NoSourceDagRunner {
       ExecutionContext executionContext) {
     Thread writer = Thread.currentThread();
     sinkWriter = writer;
-    ScalarSinkCommand.SinkResult result;
+    ScalarSinkCommand.SinkResult result = null;
+    RuntimeException failure = null;
     try {
       result = sinkCommand.writeToSink(events, runContext.callingUser, executionContext);
+    } catch (RuntimeException e) {
+      failure = e;
     } finally {
       sinkWriter = null;
     }
     // Read after clearing sinkWriter, so termination either saw this write end or is seen here
     if (abandonedSinkWriter == writer) {
-      throw new PipelineTerminatedException(
-          "Pipeline terminated while node " + nodeId + " was writing records");
+      PipelineTerminatedException terminated =
+          new PipelineTerminatedException(
+              "Pipeline terminated while node " + nodeId + " was writing records");
+      if (failure != null) terminated.addSuppressed(failure);
+      throw terminated;
     }
+    if (failure != null) throw failure;
     return result;
   }
 
@@ -952,6 +968,10 @@ public class NoSourceDagRunner {
   private void flushDueWindows() {
     pipelineLock.lock();
     try {
+      // The abandoned writer released the lock while termination works without it
+      if (abandonedSinkWriter != null) {
+        return;
+      }
       flushEachReportingLoss(windowedNodes, WINDOW_TIMER_FLUSH, "Window flush");
     } finally {
       pipelineLock.unlock();
@@ -1061,8 +1081,9 @@ public class NoSourceDagRunner {
     if (flushScheduler != null) {
       flushScheduler.shutdown();
       try {
-        if (!flushScheduler.awaitTermination(
-            Math.min(30_000, millisUntilTheTerminationDeadline()), TimeUnit.MILLISECONDS)) {
+        if (!awaitUntilTheTerminationDeadline(
+            Duration.ofSeconds(30),
+            stepMillis -> flushScheduler.awaitTermination(stepMillis, TimeUnit.MILLISECONDS))) {
           log.warn("window flush scheduler did not terminate in time, forcing shutdown");
           flushScheduler.shutdownNow();
         }
@@ -1159,14 +1180,23 @@ public class NoSourceDagRunner {
    * @return whether this thread holds the pipeline lock
    */
   private boolean lockPipelineUnlessASinkWriteIsStuck() {
+    boolean interrupted = false;
     try {
-      if (pipelineLock.tryLock(millisUntilTheTerminationDeadline(), TimeUnit.MILLISECONDS)) {
-        return true;
+      while (true) {
+        try {
+          if (awaitUntilTheTerminationDeadline(
+              null, stepMillis -> pipelineLock.tryLock(stepMillis, TimeUnit.MILLISECONDS))) {
+            return true;
+          }
+          break;
+        } catch (InterruptedException e) {
+          interrupted = true;
+        }
       }
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      pipelineLock.lock();
-      return true;
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
     }
     Thread writer = sinkWriter;
     if (writer == null) {
@@ -1176,12 +1206,40 @@ public class NoSourceDagRunner {
     abandonedSinkWriter = writer;
     // Read after publishing abandonedSinkWriter, so the writer either is still writing or sees it
     if (sinkWriter != writer) {
+      abandonedSinkWriter = null;
       pipelineLock.lock();
       return true;
     }
     log.warn(
         "A sink write did not end by the termination deadline; terminating without waiting for it");
     return false;
+  }
+
+  @FunctionalInterface
+  private interface TimedWait {
+    boolean await(long millis) throws InterruptedException;
+  }
+
+  /**
+   * Waits in short steps until {@code wait} succeeds, the termination deadline passes or {@code
+   * atMost} (when given) has passed, so a deadline brought earlier meanwhile is honored.
+   */
+  private boolean awaitUntilTheTerminationDeadline(Duration atMost, TimedWait wait)
+      throws InterruptedException {
+    Instant giveUp = atMost == null ? null : Instant.now().plus(atMost);
+    while (true) {
+      long remaining = millisUntilTheTerminationDeadline();
+      if (giveUp != null) {
+        remaining =
+            Math.min(remaining, Math.max(0, Duration.between(Instant.now(), giveUp).toMillis()));
+      }
+      if (wait.await(Math.min(remaining, DEADLINE_CHECK_MILLIS))) {
+        return true;
+      }
+      if (remaining == 0) {
+        return false;
+      }
+    }
   }
 
   private long millisUntilTheTerminationDeadline() {
