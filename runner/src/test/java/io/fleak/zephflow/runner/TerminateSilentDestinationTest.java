@@ -41,6 +41,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -60,8 +61,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A sink write blocked inside one call to a destination that accepted the connection and never
- * answers ends at the termination deadline, whatever the client's own timeout: the batch fails so
- * the source reads it again, and termination finishes.
+ * answers does not hold termination up past its deadline, whatever the client's own timeout:
+ * termination finishes, and the batch fails so the source reads it again.
  */
 class TerminateSilentDestinationTest {
   private static final NoSourceDagRunner.DagRunConfig RUN_CONFIG =
@@ -81,15 +82,59 @@ class TerminateSilentDestinationTest {
     silentDestination.close();
   }
 
-  record StuckWrite(boolean terminateReturnedSoonAfterTheDeadline, String batchFailure) {}
+  @Test
+  void aWriteBeforeTerminationRunsOnTheThreadThatRunsTheBatch() {
+    List<Thread> writers = new ArrayList<>();
+    SimpleSinkCommand.Flusher<RecordFleakData> flusher =
+        new SimpleSinkCommand.Flusher<>() {
+          @Override
+          public SimpleSinkCommand.FlushResult flush(
+              SimpleSinkCommand.PreparedInputEvents<RecordFleakData> preparedInputEvents,
+              Map<String, String> metricTags) {
+            writers.add(Thread.currentThread());
+            return new SimpleSinkCommand.FlushResult(1, 0, List.of());
+          }
+
+          @Override
+          public void close() {}
+        };
+    NoSourceDagRunner runner =
+        new NoSourceDagRunner(
+            List.of(Edge.builder().from("source").to("silent").build()),
+            new Dag<>(List.of(node("silent", new SilentSink(flusher))), List.of()),
+            new MetricClientProvider.NoopMetricClientProvider(),
+            mock(DagRunCounters.class),
+            false);
+
+    runner.run(List.of(event(), event()), "user", RUN_CONFIG);
+
+    assertEquals(List.of(Thread.currentThread(), Thread.currentThread()), writers);
+  }
+
+  record StuckWrite(
+      boolean terminateReturnedSoonAfterTheDeadline,
+      String batchAtTheDeadline,
+      String batchOnceTheDestinationLetsGo) {}
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void aWriteStuckWhenTerminationStartsFailsTheBatchAtTheDeadline(boolean useDlq) throws Exception {
+    UnansweredFlusher flusher = new UnansweredFlusher();
+
+    assertEquals(
+        new StuckWrite(true, "PipelineTerminatedException", "PipelineTerminatedException"),
+        terminateWhileWriting(new SilentSink(flusher), flusher.writing, useDlq));
+  }
+
+  /** The write runs on the batch's thread, which only the client itself can free. */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aWriteStuckInAClientThatIgnoresInterruptsFailsTheBatchOnceTheClientGivesUp(boolean useDlq)
+      throws Exception {
     SilentFlusher flusher = new SilentFlusher(silentDestination);
 
     assertEquals(
-        new StuckWrite(true, "PipelineTerminatedException"),
+        new StuckWrite(true, "still running", "PipelineTerminatedException"),
         terminateWhileWriting(new SilentSink(flusher), flusher.writing, useDlq));
   }
 
@@ -99,7 +144,7 @@ class TerminateSilentDestinationTest {
     flusher.silent = true;
 
     assertEquals(
-        new StuckWrite(true, "PipelineTerminatedException"),
+        new StuckWrite(true, "PipelineTerminatedException", "PipelineTerminatedException"),
         terminateWhileWriting(new SilentSink(flusher), flusher.writing, false));
   }
 
@@ -174,7 +219,11 @@ class TerminateSilentDestinationTest {
       runner.prepareForTermination(Instant.now().plus(DEADLINE));
       Thread terminator = Thread.ofPlatform().daemon().start(runner::terminate);
 
-      return new StuckWrite(terminator.join(DEADLINE.plus(SLACK)), failureOf(batch));
+      boolean terminateReturned = terminator.join(DEADLINE.plus(SLACK));
+      String batchAtTheDeadline = failureOf(batch, Duration.ofSeconds(1));
+      silentDestination.close();
+      return new StuckWrite(
+          terminateReturned, batchAtTheDeadline, failureOf(batch, Duration.ofSeconds(10)));
     } finally {
       batchThread.shutdownNow();
     }
@@ -188,9 +237,9 @@ class TerminateSilentDestinationTest {
     }
   }
 
-  private static String failureOf(Future<?> batch) throws InterruptedException {
+  private static String failureOf(Future<?> batch, Duration wait) throws InterruptedException {
     try {
-      batch.get(1, TimeUnit.SECONDS);
+      batch.get(wait.toMillis(), TimeUnit.MILLISECONDS);
       return "none";
     } catch (ExecutionException e) {
       return e.getCause().getClass().getSimpleName();
@@ -231,6 +280,28 @@ class TerminateSilentDestinationTest {
 
   private static Node<OperatorCommand> node(String id, OperatorCommand command) {
     return Node.<OperatorCommand>builder().id(id).nodeContent(command).build();
+  }
+
+  /** Waits for an answer that never comes, in a client that ends the wait when interrupted. */
+  private static class UnansweredFlusher implements SimpleSinkCommand.Flusher<RecordFleakData> {
+    final CountDownLatch writing = new CountDownLatch(1);
+    private final CountDownLatch answered = new CountDownLatch(1);
+
+    @Override
+    public SimpleSinkCommand.FlushResult flush(
+        SimpleSinkCommand.PreparedInputEvents<RecordFleakData> preparedInputEvents,
+        Map<String, String> metricTags)
+        throws InterruptedException {
+      writing.countDown();
+      answered.await();
+      return new SimpleSinkCommand.FlushResult(
+          preparedInputEvents.preparedList().size(), 0, List.of());
+    }
+
+    @Override
+    public void close() {
+      // The client does not notice a close while a write is blocked.
+    }
   }
 
   private static class SilentFlusher implements SimpleSinkCommand.Flusher<RecordFleakData> {

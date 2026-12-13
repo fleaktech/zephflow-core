@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.commands.sink;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -23,6 +24,7 @@ import io.fleak.zephflow.lib.commands.sink.TerminationBound.TerminationDeadlineE
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -202,6 +204,163 @@ class TerminationBoundTest {
                     }));
 
     assertSame(failure, thrown);
+  }
+
+  @Test
+  void aCallerWriteBeforeTerminationRunsOnTheCaller() throws Exception {
+    assertSame(Thread.currentThread(), bound.writeOnCaller(Thread::currentThread));
+  }
+
+  @Test
+  void aCallerWriteAfterTerminationStartsRunsOnAWorker() throws Exception {
+    bound.startTermination(Instant.now().plus(Duration.ofHours(1)));
+
+    assertNotSame(Thread.currentThread(), bound.writeOnCaller(Thread::currentThread));
+  }
+
+  @Test
+  void aCallerWriteAfterTheDeadlineFailsWithoutStarting() {
+    AtomicBoolean started = new AtomicBoolean();
+    bound.startTermination(Instant.now().minusSeconds(1));
+
+    assertThrows(
+        TerminationDeadlineException.class,
+        () -> bound.writeOnCaller(() -> started.getAndSet(true)));
+
+    assertFalse(started.get());
+  }
+
+  record CallerWriteOutcome(String result, String failure, boolean callerLeftInterrupted) {}
+
+  @Test
+  void aCallerWriteStillRunningAtTheDeadlineIsCutShortAndLeavesNoInterrupt() throws Exception {
+    CompletableFuture<CallerWriteOutcome> outcome = callerWriteInTheBackground(this::waitForever);
+
+    bound.startTermination(Instant.now().plus(SHORT));
+
+    assertEquals(
+        new CallerWriteOutcome(null, "TerminationDeadlineException", false),
+        outcome.get(30, TimeUnit.SECONDS));
+  }
+
+  @Test
+  void anEarlierDeadlineCutsACallerWriteWaitingForALaterOne() throws Exception {
+    CompletableFuture<CallerWriteOutcome> outcome = callerWriteInTheBackground(this::waitForever);
+    bound.startTermination(Instant.now().plus(Duration.ofHours(1)));
+
+    bound.startTermination(Instant.now().plus(SHORT));
+
+    assertEquals(
+        new CallerWriteOutcome(null, "TerminationDeadlineException", false),
+        outcome.get(30, TimeUnit.SECONDS));
+  }
+
+  @Test
+  void aCallerWriteThatEndsBeforeTheDeadlineIsNotInterrupted() throws Exception {
+    CountDownLatch destinationAnswered = new CountDownLatch(1);
+    CompletableFuture<CallerWriteOutcome> outcome =
+        callerWriteInTheBackground(
+            () -> {
+              destinationAnswered.await();
+              return "written";
+            });
+
+    bound.startTermination(Instant.now().plus(SHORT));
+    destinationAnswered.countDown();
+
+    assertEquals(new CallerWriteOutcome("written", null, false), outcome.get(30, TimeUnit.SECONDS));
+  }
+
+  @Test
+  void aCallerWriteThatIgnoresTheInterruptKeepsItsResultAndLeavesNoInterrupt() throws Exception {
+    CountDownLatch interrupted = new CountDownLatch(1);
+    CountDownLatch destinationAnswered = new CountDownLatch(1);
+    CompletableFuture<CallerWriteOutcome> outcome =
+        callerWriteInTheBackground(
+            () -> {
+              try {
+                destinationAnswered.await();
+              } catch (InterruptedException ignoredByTheClient) {
+                interrupted.countDown();
+                Thread.currentThread().interrupt();
+              }
+              awaitUninterruptibly(destinationAnswered);
+              return "written";
+            });
+
+    bound.startTermination(Instant.now().plus(SHORT));
+    assertTrue(interrupted.await(30, TimeUnit.SECONDS), "the write was never interrupted");
+    destinationAnswered.countDown();
+
+    assertEquals(new CallerWriteOutcome("written", null, false), outcome.get(30, TimeUnit.SECONDS));
+  }
+
+  @Test
+  void anInterruptOfACallerWriteStaysWithTheCaller() throws Exception {
+    AtomicReference<Thread> caller = new AtomicReference<>();
+    CompletableFuture<CallerWriteOutcome> outcome =
+        callerWriteInTheBackground(
+            () -> {
+              caller.set(Thread.currentThread());
+              return waitForever();
+            });
+    awaitState(awaitSet(caller), Thread.State.WAITING);
+
+    caller.get().interrupt();
+
+    assertEquals(
+        new CallerWriteOutcome(null, "InterruptedException", true),
+        outcome.get(30, TimeUnit.SECONDS));
+  }
+
+  /**
+   * Completes once the write ended and a wait past the deadline showed whether an interrupt came.
+   */
+  private CompletableFuture<CallerWriteOutcome> callerWriteInTheBackground(Callable<Object> write)
+      throws InterruptedException {
+    CompletableFuture<CallerWriteOutcome> outcome = new CompletableFuture<>();
+    Thread caller =
+        Thread.ofPlatform()
+            .start(
+                () -> {
+                  String result = null;
+                  String failure = null;
+                  try {
+                    result = (String) bound.writeOnCaller(write);
+                  } catch (Throwable e) {
+                    failure = e.getClass().getSimpleName();
+                  }
+                  boolean interrupted = Thread.interrupted();
+                  try {
+                    Thread.sleep(SHORT.multipliedBy(2));
+                  } catch (InterruptedException e) {
+                    interrupted = true;
+                  }
+                  outcome.complete(new CallerWriteOutcome(result, failure, interrupted));
+                });
+    awaitState(caller, Thread.State.WAITING);
+    return outcome;
+  }
+
+  private static void awaitUninterruptibly(CountDownLatch latch) {
+    boolean interrupted = false;
+    while (latch.getCount() > 0) {
+      try {
+        latch.await();
+      } catch (InterruptedException e) {
+        interrupted = true;
+      }
+    }
+    if (interrupted) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private static Thread awaitSet(AtomicReference<Thread> thread) throws InterruptedException {
+    while (thread.get() == null) {
+      Thread.sleep(10);
+    }
+    return thread.get();
   }
 
   private Object waitForever() throws InterruptedException {

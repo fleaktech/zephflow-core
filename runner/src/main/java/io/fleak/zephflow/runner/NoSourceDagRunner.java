@@ -127,6 +127,11 @@ public class NoSourceDagRunner {
   // Set once, when termination starts; a sink initialized from then on is prepared at once.
   private final AtomicReference<Instant> terminationDeadline = new AtomicReference<>();
   private final CountDownLatch terminationFinished = new CountDownLatch(1);
+  // The thread inside a sink write. A keyed-stateful DAG has at most one, the pipeline lock's
+  // holder.
+  private volatile Thread sinkWriter;
+  // The sink writer termination stopped waiting for: it ends its run as soon as its write returns.
+  private volatile Thread abandonedSinkWriter;
 
   private volatile ScheduledExecutorService flushScheduler;
   private volatile ScheduledFuture<?> flushTask;
@@ -592,7 +597,7 @@ public class NoSourceDagRunner {
       if (command instanceof ScalarSinkCommand sinkCommand) {
         // Write to sink
         ScalarSinkCommand.SinkResult result =
-            sinkCommand.writeToSink(events, runContext.callingUser, executionContext);
+            writeToSink(currentNodeId, sinkCommand, events, runContext, executionContext);
         claimFailuresOfThisRun(currentNodeId, events, result, runContext);
         RecordFleakData sinkOutputEvent = sinkResultToOutputEvent(result);
         runContext.dagResult.handleNodeResult(
@@ -615,7 +620,7 @@ public class NoSourceDagRunner {
         runContext.dagResult.sinkResultMap.put(currentNodeId, result);
         return;
       }
-    } catch (NodeExecutionException e) {
+    } catch (NodeExecutionException | PipelineTerminatedException e) {
       throw e;
     } catch (Exception e) {
       throw new NodeExecutionException(
@@ -628,6 +633,34 @@ public class NoSourceDagRunner {
         String.format(
             "encountered unsupported command at downstream node: id=%s, commandName=%s",
             currentNodeId, command.commandName()));
+  }
+
+  /**
+   * Writes to a sink on this thread. When termination stopped waiting for this write (see {@link
+   * #lockPipelineUnlessASinkWriteIsStuck}), the state behind it was flushed and closed without the
+   * pipeline lock, so the run ends here, before it touches any of it: the source reads the records
+   * again.
+   */
+  private ScalarSinkCommand.SinkResult writeToSink(
+      String nodeId,
+      ScalarSinkCommand sinkCommand,
+      List<RecordFleakData> events,
+      RunContext runContext,
+      ExecutionContext executionContext) {
+    Thread writer = Thread.currentThread();
+    sinkWriter = writer;
+    ScalarSinkCommand.SinkResult result;
+    try {
+      result = sinkCommand.writeToSink(events, runContext.callingUser, executionContext);
+    } finally {
+      sinkWriter = null;
+    }
+    // Read after clearing sinkWriter, so termination either saw this write end or is seen here
+    if (abandonedSinkWriter == writer) {
+      throw new PipelineTerminatedException(
+          "Pipeline terminated while node " + nodeId + " was writing records");
+    }
+    return result;
   }
 
   /**
@@ -1028,7 +1061,8 @@ public class NoSourceDagRunner {
     if (flushScheduler != null) {
       flushScheduler.shutdown();
       try {
-        if (!flushScheduler.awaitTermination(30, TimeUnit.SECONDS)) {
+        if (!flushScheduler.awaitTermination(
+            Math.min(30_000, millisUntilTheTerminationDeadline()), TimeUnit.MILLISECONDS)) {
           log.warn("window flush scheduler did not terminate in time, forcing shutdown");
           flushScheduler.shutdownNow();
         }
@@ -1099,18 +1133,59 @@ public class NoSourceDagRunner {
       // One hold of the lock for both, so no run() can add state after the flush that the close
       // would
       // then discard; a later run() finds the commands closed and reports the pipeline terminated.
-      pipelineLock.lock();
+      boolean locked = lockPipelineUnlessASinkWriteIsStuck();
       try {
         if (!endOfInputNodes.isEmpty()) {
           flushAtTermination();
         }
         closeAllCommands();
       } finally {
-        pipelineLock.unlock();
+        if (locked) {
+          pipelineLock.unlock();
+        }
       }
     } finally {
       terminationFinished.countDown();
     }
+  }
+
+  /**
+   * Waits for the running batch or tick to release the pipeline lock. One still inside a sink write
+   * at the termination deadline is stuck in a destination call that neither ended at the deadline
+   * nor answered its interrupt. Termination stops waiting for it and goes on without the lock: the
+   * stuck thread touches no pipeline state while it writes, and ends its run when the write returns
+   * (see {@link #writeToSink}).
+   *
+   * @return whether this thread holds the pipeline lock
+   */
+  private boolean lockPipelineUnlessASinkWriteIsStuck() {
+    try {
+      if (pipelineLock.tryLock(millisUntilTheTerminationDeadline(), TimeUnit.MILLISECONDS)) {
+        return true;
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      pipelineLock.lock();
+      return true;
+    }
+    Thread writer = sinkWriter;
+    if (writer == null) {
+      pipelineLock.lock();
+      return true;
+    }
+    abandonedSinkWriter = writer;
+    // Read after publishing abandonedSinkWriter, so the writer either is still writing or sees it
+    if (sinkWriter != writer) {
+      pipelineLock.lock();
+      return true;
+    }
+    log.warn(
+        "A sink write did not end by the termination deadline; terminating without waiting for it");
+    return false;
+  }
+
+  private long millisUntilTheTerminationDeadline() {
+    return Math.max(0, Duration.between(Instant.now(), terminationDeadline.get()).toMillis());
   }
 
   /** Waits for a {@link #terminate} under way, on any thread, to finish. */
@@ -1174,6 +1249,8 @@ public class NoSourceDagRunner {
       try {
         List<RecordFleakData> output = flushNode(node, runContext, flush);
         logLostOutput(occasion, node.getId(), output.size(), runContext.dagResult);
+      } catch (PipelineTerminatedException e) {
+        throw e;
       } catch (Exception e) {
         log.error("{} lost output of node {}", occasion, node.getId(), e);
       }

@@ -247,14 +247,15 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   }
 
   /**
-   * Ends a call to the destination at the termination deadline once termination starts. Buffered
-   * flushers bound their own sends, including the ones they make for a flush called here.
+   * Ends a call to the destination at the termination deadline once termination starts. The call is
+   * made for every record, so before termination it runs on the caller. Buffered flushers bound
+   * their own sends, including the ones they make for a flush called here.
    */
   protected final <R> R boundedByTermination(Flusher<?> flusher, Callable<R> call)
       throws Exception {
     return flusher instanceof AbstractBufferedFlusher<?>
         ? call.call()
-        : terminationBound.write(call);
+        : terminationBound.writeOnCaller(call);
   }
 
   /**
