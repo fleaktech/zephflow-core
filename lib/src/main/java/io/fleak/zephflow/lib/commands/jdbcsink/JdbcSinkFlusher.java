@@ -45,6 +45,8 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
    */
   static final Duration DESTINATION_TIMEOUT = Duration.ofMinutes(2);
 
+  private static final String LOGIN_DID_NOT_FINISH =
+      "JDBC login did not finish by the termination deadline";
   private static final ScheduledThreadPoolExecutor WRITE_DEADLINES = newWriteDeadlines();
 
   private final String jdbcUrl;
@@ -307,16 +309,21 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
         new InFlightOperation(() -> login.completeExceptionally(loginEndedEarly()));
     Instant deadline = start(operation, destinationTimeout);
     Duration loginTimeout = destinationTimeout;
+    Instant endsAt = null;
     if (deadline != null) {
-      Duration remaining = Duration.between(Instant.now(), deadline);
+      Instant now = Instant.now();
+      Duration remaining = Duration.between(now, deadline);
       loginTimeout = remaining.compareTo(destinationTimeout) < 0 ? remaining : destinationTimeout;
+      // In whole milliseconds, as the driver is given it: its timeout never ends before this
+      endsAt = now.plusMillis(loginTimeout.toMillis());
     }
     Duration driverLoginTimeout = loginTimeout;
+    Instant driverLoginEndsAt = endsAt;
     try {
       Thread.ofPlatform()
           .daemon()
           .name("jdbc-sink-login")
-          .start(() -> openFor(login, driverLoginTimeout));
+          .start(() -> openFor(login, driverLoginTimeout, driverLoginEndsAt));
       return login.get();
     } catch (ExecutionException e) {
       switch (e.getCause()) {
@@ -336,9 +343,7 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
 
   private SQLException loginEndedEarly() {
     synchronized (terminationLock) {
-      return closed
-          ? closedFailure()
-          : new SQLTimeoutException("JDBC login did not finish by the termination deadline");
+      return closed ? closedFailure() : new SQLTimeoutException(LOGIN_DID_NOT_FINISH);
     }
   }
 
@@ -358,15 +363,32 @@ public class JdbcSinkFlusher implements SimpleSinkCommand.Flusher<Map<String, Ob
     }
   }
 
-  private void openFor(CompletableFuture<Connection> login, Duration loginTimeout) {
+  private void openFor(CompletableFuture<Connection> login, Duration loginTimeout, Instant endsAt) {
     try {
       Connection opened = JdbcConnections.open(jdbcUrl, username, password, loginTimeout);
       if (!login.complete(opened)) {
         closeAbandoned(opened);
       }
-    } catch (SQLException | RuntimeException | Error e) {
+    } catch (SQLException e) {
+      login.completeExceptionally(loginFailure(e, endsAt, Instant.now()));
+    } catch (RuntimeException | Error e) {
       login.completeExceptionally(e);
     }
+  }
+
+  /**
+   * The failure of a login the driver ended. The driver's login timeout and the termination
+   * deadline end together and either can be noticed first, so a login the driver ends once that
+   * time has come failed as the deadline, or a close before it, makes it fail.
+   */
+  @VisibleForTesting
+  SQLException loginFailure(SQLException failure, Instant endsAt, Instant now) {
+    if (endsAt == null || now.isBefore(endsAt)) {
+      return failure;
+    }
+    SQLException endedEarly = loginEndedEarly();
+    endedEarly.initCause(failure);
+    return endedEarly;
   }
 
   private Duration networkTimeoutOrDefault(Connection opened) throws SQLException {
