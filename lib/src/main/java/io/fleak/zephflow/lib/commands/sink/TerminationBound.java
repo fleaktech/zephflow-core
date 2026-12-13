@@ -44,7 +44,8 @@ import java.util.concurrent.TimeoutException;
  * <p>Known limits: a write cut short may still reach the destination after its batch failed, so the
  * records read again can arrive twice. A call that {@link #writeOnCaller} started on the caller
  * before termination, in a client that does not answer interrupts, ends only when the client gives
- * up.
+ * up. The deadline's interrupt and one of the caller's own share the thread's one interrupt flag:
+ * when both arrive during the same call, the caller's own can be lost or the deadline's left set.
  */
 public final class TerminationBound {
   private static final String DID_NOT_FINISH =
