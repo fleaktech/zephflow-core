@@ -270,6 +270,39 @@ class JdbcSinkFlusherHungDatabaseTest {
 
   record TerminationLogin(String failure, boolean failedBeforeTheDestinationTimeout) {}
 
+  record LoginFailure(String failure, String cause) {
+
+    static LoginFailure of(SQLException failure) {
+      return new LoginFailure(
+          failure.getClass().getSimpleName() + ": " + failure.getMessage(),
+          failure.getCause() == null ? null : failure.getCause().getMessage());
+    }
+  }
+
+  /**
+   * The driver's login timeout and the termination deadline end together, and either can be noticed
+   * first.
+   */
+  @Test
+  void aLoginTheDriverEndsAtTheDeadlineFailsAsTheDeadlineDoes() {
+    Instant deadline = Instant.parse("2026-01-01T00:00:02Z");
+    SQLException driverTimeout = new SQLException("Connection attempt timed out");
+
+    assertEquals(
+        List.of(
+            new LoginFailure(LOGIN_DEADLINE_FAILURE, "Connection attempt timed out"),
+            new LoginFailure(LOGIN_DEADLINE_FAILURE, "Connection attempt timed out"),
+            new LoginFailure("SQLException: Connection attempt timed out", null),
+            new LoginFailure("SQLException: Connection attempt timed out", null)),
+        List.of(
+            LoginFailure.of(JdbcSinkFlusher.loginFailure(driverTimeout, deadline, deadline)),
+            LoginFailure.of(
+                JdbcSinkFlusher.loginFailure(driverTimeout, deadline, deadline.plusMillis(5))),
+            LoginFailure.of(
+                JdbcSinkFlusher.loginFailure(driverTimeout, deadline, deadline.minusMillis(5))),
+            LoginFailure.of(JdbcSinkFlusher.loginFailure(driverTimeout, null, deadline))));
+  }
+
   @Test
   void aLoginAfterTerminationStartsEndsAtTheTerminationDeadline() throws Exception {
     try (ServerSocket silentServer = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
