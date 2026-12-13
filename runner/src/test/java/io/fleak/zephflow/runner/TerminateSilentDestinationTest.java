@@ -52,7 +52,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.commons.lang3.tuple.Pair;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -139,7 +141,7 @@ class TerminateSilentDestinationTest {
         terminateWhileWriting(new SilentSink(flusher), flusher.writing, useDlq));
   }
 
-  record AbandonedBatch(boolean finalFlushStarted, String batch, int laterBranchWrites) {}
+  record AbandonedBatch(boolean finalFlushStarted, String batch, int laterBranchRecords) {}
 
   /** The batch left behind comes back while termination still flushes without the lock. */
   @Test
@@ -172,7 +174,7 @@ class TerminateSilentDestinationTest {
       assertEquals(
           new AbandonedBatch(true, "PipelineTerminatedException", 0),
           new AbandonedBatch(
-              flushStarted, failureOf(batch, Duration.ofSeconds(10)), laterBranch.writes.get()));
+              flushStarted, failureOf(batch, Duration.ofSeconds(10)), laterBranch.records.get()));
     } finally {
       slowFinalFlush.mayEnd.countDown();
       batchThread.shutdownNow();
@@ -182,7 +184,7 @@ class TerminateSilentDestinationTest {
   record QueuedRun(
       boolean finalFlushStarted,
       String queuedRun,
-      int queuedRunWrites,
+      int queuedRunRecords,
       boolean terminateReturnedOnceTheFlushEnded) {}
 
   /** The batch left behind frees the pipeline lock while termination still works without it. */
@@ -205,12 +207,12 @@ class TerminateSilentDestinationTest {
 
       silentDestination.close();
       String queuedRun = failureOf(queued, Duration.ofSeconds(10));
-      int queuedRunWrites = probe.writes.get();
+      int queuedRunRecords = probe.records.get();
       slowFinalFlush.mayEnd.countDown();
 
       assertEquals(
           new QueuedRun(true, "PipelineTerminatedException", 0, true),
-          new QueuedRun(flushStarted, queuedRun, queuedRunWrites, terminator.join(SLACK)));
+          new QueuedRun(flushStarted, queuedRun, queuedRunRecords, terminator.join(SLACK)));
     } finally {
       slowFinalFlush.mayEnd.countDown();
       batchThreads.shutdownNow();
@@ -283,6 +285,151 @@ class TerminateSilentDestinationTest {
           new FinalFlushIntoTheStuckSink(terminator.join(DEADLINE.plus(SLACK)), writes.get()));
     } finally {
       batchThread.shutdownNow();
+    }
+  }
+
+  record InterruptedTerminate(boolean returnedSoonAfterTheDeadline, boolean keptItsInterrupt) {}
+
+  @Test
+  void anInterruptOfTerminateDoesNotMakeItWaitPastTheDeadline() throws Exception {
+    SilentFlusher flusher = new SilentFlusher(silentDestination);
+    NoSourceDagRunner runner = runnerWithSampleAnd(new SilentSink(flusher));
+    AtomicBoolean keptItsInterrupt = new AtomicBoolean();
+    ExecutorService batchThread = Executors.newSingleThreadExecutor();
+    try {
+      batchThread.submit(() -> runner.run(List.of(event()), "user", RUN_CONFIG));
+      assertTrue(flusher.writing.await(10, TimeUnit.SECONDS), "the write never started");
+      Thread terminator =
+          Thread.ofPlatform()
+              .daemon()
+              .start(
+                  () -> {
+                    runner.terminate();
+                    keptItsInterrupt.set(Thread.currentThread().isInterrupted());
+                  });
+      awaitWaiting(terminator);
+
+      terminator.interrupt();
+      runner.prepareForTermination(Instant.now().plus(DEADLINE));
+
+      assertEquals(
+          new InterruptedTerminate(true, true),
+          new InterruptedTerminate(terminator.join(DEADLINE.plus(SLACK)), keptItsInterrupt.get()));
+    } finally {
+      batchThread.shutdownNow();
+    }
+  }
+
+  record BatchOutsideAWrite(
+      boolean terminateReturnedWhileTheBatchHeldTheLock, boolean terminateReturnedAfterIt) {}
+
+  /** Only a batch inside a sink write is left behind: any other one still works on the state. */
+  @Test
+  void terminateWaitsPastTheDeadlineForABatchThatIsNotInsideASinkWrite() throws Exception {
+    CountDownLatch starting = new CountDownLatch(1);
+    CountDownLatch mayStart = new CountDownLatch(1);
+    SilentSink slowToStart =
+        new SilentSink(new UnansweredFlusher()) {
+          @Override
+          protected ExecutionContext createExecutionContext(
+              MetricClientProvider metricClientProvider,
+              JobContext jobContext,
+              CommandConfig commandConfig,
+              String nodeId) {
+            starting.countDown();
+            awaitUninterruptibly(mayStart);
+            return super.createExecutionContext(
+                metricClientProvider, jobContext, commandConfig, nodeId);
+          }
+        };
+    NoSourceDagRunner runner = runnerWithSampleAnd(slowToStart);
+    ExecutorService batchThread = Executors.newSingleThreadExecutor();
+    try {
+      batchThread.submit(() -> runner.run(List.of(event()), "user", RUN_CONFIG));
+      assertTrue(starting.await(10, TimeUnit.SECONDS), "the sink never started");
+      runner.prepareForTermination(Instant.now().plus(DEADLINE));
+      Thread terminator = Thread.ofPlatform().daemon().start(runner::terminate);
+      boolean returnedWhileTheBatchHeldTheLock =
+          terminator.join(DEADLINE.plus(Duration.ofSeconds(1)));
+
+      mayStart.countDown();
+
+      assertEquals(
+          new BatchOutsideAWrite(false, true),
+          new BatchOutsideAWrite(
+              returnedWhileTheBatchHeldTheLock, terminator.join(Duration.ofSeconds(10))));
+    } finally {
+      mayStart.countDown();
+      batchThread.shutdownNow();
+    }
+  }
+
+  record StuckTick(String stuckThread, boolean terminateReturnedSoonAfterTheDeadline) {}
+
+  @Test
+  void aWindowTickStuckInAWriteDoesNotHoldTerminationUp() throws Exception {
+    SilentFlusher flusher = new SilentFlusher(silentDestination);
+    AtomicReference<Thread> writer = new AtomicReference<>();
+    SilentSink silent =
+        new SilentSink(flusher) {
+          @Override
+          public SinkResult writeToSink(
+              List<RecordFleakData> events, String callingUser, ExecutionContext context) {
+            if (!events.isEmpty()) {
+              writer.set(Thread.currentThread());
+            }
+            return super.writeToSink(events, callingUser, context);
+          }
+        };
+    NoSourceDagRunner runner =
+        new NoSourceDagRunner(
+            List.of(Edge.builder().from("source").to("window").build()),
+            new Dag<>(
+                List.of(
+                    node("window", new WindowCountCommand("window", 100, Long.MAX_VALUE)),
+                    node("silent", silent)),
+                List.of(Edge.builder().from("window").to("silent").build())),
+            new MetricClientProvider.NoopMetricClientProvider(),
+            mock(DagRunCounters.class),
+            false);
+    try {
+      runner.run(List.of(event()), "user", RUN_CONFIG);
+      runner.startFlushScheduler("user", 20);
+      assertTrue(flusher.writing.await(10, TimeUnit.SECONDS), "the window never flushed");
+      runner.prepareForTermination(Instant.now().plus(DEADLINE));
+      Thread terminator = Thread.ofPlatform().daemon().start(runner::terminate);
+
+      assertEquals(
+          new StuckTick("zephflow-window-flush", true),
+          new StuckTick(writer.get().getName(), terminator.join(DEADLINE.plus(SLACK))));
+    } finally {
+      silentDestination.close();
+      assertTrue(writer.get().join(Duration.ofSeconds(10)), "the tick never ended");
+    }
+  }
+
+  private static NoSourceDagRunner runnerWithSampleAnd(SilentSink silent) {
+    return new NoSourceDagRunner(
+        List.of(
+            Edge.builder().from("source").to("sample").build(),
+            Edge.builder().from("source").to("silent").build()),
+        new Dag<>(List.of(node("sample", sample()), node("silent", silent)), List.of()),
+        new MetricClientProvider.NoopMetricClientProvider(),
+        mock(DagRunCounters.class),
+        false);
+  }
+
+  private static void awaitUninterruptibly(CountDownLatch latch) {
+    boolean interrupted = false;
+    while (latch.getCount() > 0) {
+      try {
+        latch.await();
+      } catch (InterruptedException e) {
+        interrupted = true;
+      }
+    }
+    if (interrupted) {
+      Thread.currentThread().interrupt();
     }
   }
 
@@ -571,9 +718,9 @@ class TerminateSilentDestinationTest {
     }
   }
 
-  /** Counts the writes it is handed, whatever the state of termination. */
+  /** Counts the records it is handed, whatever the state of termination. */
   private static class CountingSink extends SilentSink {
-    final AtomicInteger writes = new AtomicInteger();
+    final AtomicInteger records = new AtomicInteger();
 
     CountingSink() {
       super(null);
@@ -582,7 +729,7 @@ class TerminateSilentDestinationTest {
     @Override
     public SinkResult writeToSink(
         List<RecordFleakData> events, String callingUser, ExecutionContext context) {
-      writes.incrementAndGet();
+      records.addAndGet(events.size());
       return new SinkResult();
     }
   }
