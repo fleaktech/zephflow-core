@@ -58,6 +58,9 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
   private static final CommitStrategy COMMIT_STRATEGY = BatchCommitStrategy.ofInterval(1000);
   private static final Duration GRACEFUL_SHUTDOWN_TIMEOUT = Duration.ofSeconds(60);
   private static final Duration RUN_EXIT_TIMEOUT = Duration.ofSeconds(30);
+  // KCL calls shardEnded again after its backoff when the shard end is not checkpointed in time.
+  private static final Duration SHARD_END_WAIT = Duration.ofSeconds(10);
+  private static final Duration SHARD_END_POLL_INTERVAL = Duration.ofMillis(100);
 
   private final AtomicBoolean started = new AtomicBoolean(false);
   private final AtomicReference<SchedulerRunState> runState =
@@ -69,9 +72,13 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
   private volatile Future<?> schedulerRun;
   private final Supplier<Scheduler> schedulerFactory;
   private final Duration runExitTimeout;
+  private final Duration shardEndWait;
   // Set while paused: shard processors drop records instead of queueing them.
   private final AtomicBoolean releasing = new AtomicBoolean(false);
-  private final Map<String, ShardRecord> lastCheckpointedByShard = new ConcurrentHashMap<>();
+  // The last record of each shard whose checkpoint was attempted, whether or not it succeeded.
+  private final Map<String, ShardRecord> lastHandledByShard = new ConcurrentHashMap<>();
+  // Shards that ended while some of their records were not handled yet.
+  private final Set<String> endingShards = ConcurrentHashMap.newKeySet();
 
   private final FetchProgress<ShardRecord> progress = new FetchProgress<>();
   private final Map<String, ShardRecord> latestHandledByShard = new LinkedHashMap<>();
@@ -91,6 +98,7 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
       @NonNull KinesisSourceDto.Config config, AwsCredentialsProvider credentialsProvider) {
     this.schedulerFactory = () -> newScheduler(config, credentialsProvider);
     this.runExitTimeout = RUN_EXIT_TIMEOUT;
+    this.shardEndWait = SHARD_END_WAIT;
     schedulerRef.set(schedulerFactory.get());
   }
 
@@ -100,14 +108,24 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
   }
 
   KinesisSourceFetcher(Supplier<Scheduler> schedulerFactory, Duration runExitTimeout) {
+    this(schedulerFactory, runExitTimeout, SHARD_END_WAIT);
+  }
+
+  KinesisSourceFetcher(
+      Supplier<Scheduler> schedulerFactory, Duration runExitTimeout, Duration shardEndWait) {
     this.schedulerFactory = schedulerFactory;
     this.runExitTimeout = runExitTimeout;
+    this.shardEndWait = shardEndWait;
     schedulerRef.set(schedulerFactory.get());
   }
 
   /** A fetcher with no scheduler; records reach it through {@link #newShardRecordProcessor()}. */
   KinesisSourceFetcher() {
     this(() -> null);
+  }
+
+  KinesisSourceFetcher(Duration shardEndWait) {
+    this(() -> null, RUN_EXIT_TIMEOUT, shardEndWait);
   }
 
   @SneakyThrows
@@ -126,9 +144,7 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
         AwsClientFactory.getCloudWatchAsyncClient(
             region, config.getCloudWatchEndpoint(), credentialsProvider);
 
-    var recordProcessorFactory =
-        new RecordProcessorFactory(
-            recordQueue, millisBehindByShard, releasing, lastCheckpointedByShard);
+    var recordProcessorFactory = new RecordProcessorFactory(this::newShardRecordProcessor);
     ConfigsBuilder configsBuilder =
         new ConfigsBuilder(
             config.getStreamName(),
@@ -159,7 +175,12 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
 
   ShardRecordProcessor newShardRecordProcessor() {
     return new ZephflowShardRecordProcessor(
-        recordQueue, millisBehindByShard, releasing, lastCheckpointedByShard);
+        recordQueue,
+        millisBehindByShard,
+        releasing,
+        lastHandledByShard,
+        endingShards,
+        shardEndWait);
   }
 
   @Override
@@ -322,6 +343,11 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
         List<ShardRecord> handled = takeHandled();
         return () -> checkpoint(handled);
       }
+
+      @Override
+      public boolean awaitsIdleCommit() {
+        return latestHandledByShard.keySet().stream().anyMatch(endingShards::contains);
+      }
     };
   }
 
@@ -344,10 +370,11 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
             .checkpointer()
             .checkpoint(
                 shardRecord.record().sequenceNumber(), shardRecord.record().subSequenceNumber());
-        lastCheckpointedByShard.put(shardRecord.shardId(), shardRecord);
       } catch (Exception e) {
         log.error("Failed to checkpoint shard {}", shardRecord.shardId(), e);
       }
+      // After the attempt, so a waiting shard end never checkpoints ahead of it.
+      lastHandledByShard.put(shardRecord.shardId(), shardRecord);
     }
   }
 
@@ -384,7 +411,8 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
     recordQueue.clear();
     progress.next(List.of());
     latestHandledByShard.clear();
-    lastCheckpointedByShard.clear();
+    lastHandledByShard.clear();
+    endingShards.clear();
     drainedThroughEvent = new int[0];
     millisBehindByShard.clear();
   }
@@ -409,6 +437,7 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
   @SneakyThrows
   @Override
   public void close() throws IOException {
+    releasing.set(true);
     var scheduler = schedulerRef.get();
     if (scheduler != null) {
       scheduler.shutdown();
@@ -421,23 +450,12 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
     started.set(false);
   }
 
-  @Slf4j
   public static class RecordProcessorFactory implements ShardRecordProcessorFactory {
 
-    private final BlockingQueue<ShardRecord> records;
-    private final Map<String, Long> millisBehindByShard;
-    private final AtomicBoolean releasing;
-    private final Map<String, ShardRecord> lastCheckpointedByShard;
+    private final Supplier<ShardRecordProcessor> processors;
 
-    private RecordProcessorFactory(
-        BlockingQueue<ShardRecord> records,
-        Map<String, Long> millisBehindByShard,
-        AtomicBoolean releasing,
-        Map<String, ShardRecord> lastCheckpointedByShard) {
-      this.records = records;
-      this.millisBehindByShard = millisBehindByShard;
-      this.releasing = releasing;
-      this.lastCheckpointedByShard = lastCheckpointedByShard;
+    private RecordProcessorFactory(Supplier<ShardRecordProcessor> processors) {
+      this.processors = processors;
     }
 
     @Override
@@ -447,8 +465,7 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
 
     @Override
     public ShardRecordProcessor shardRecordProcessor() {
-      return new ZephflowShardRecordProcessor(
-          records, millisBehindByShard, releasing, lastCheckpointedByShard);
+      return processors.get();
     }
   }
 
@@ -458,19 +475,26 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
     private final BlockingQueue<ShardRecord> records;
     private final Map<String, Long> millisBehindByShard;
     private final AtomicBoolean releasing;
-    private final Map<String, ShardRecord> lastCheckpointedByShard;
+    private final Map<String, ShardRecord> lastHandledByShard;
+    private final Set<String> endingShards;
+    private final Duration shardEndWait;
     private String shardId;
+    private ShardRecord lastQueued;
 
     private ZephflowShardRecordProcessor(
         BlockingQueue<ShardRecord> records,
         Map<String, Long> millisBehindByShard,
         AtomicBoolean releasing,
-        Map<String, ShardRecord> lastCheckpointedByShard) {
+        Map<String, ShardRecord> lastHandledByShard,
+        Set<String> endingShards,
+        Duration shardEndWait) {
       log.info("Starting ZephflowShardRecordProcessor processor");
       this.records = records;
       this.millisBehindByShard = millisBehindByShard;
       this.releasing = releasing;
-      this.lastCheckpointedByShard = lastCheckpointedByShard;
+      this.lastHandledByShard = lastHandledByShard;
+      this.endingShards = endingShards;
+      this.shardEndWait = shardEndWait;
     }
 
     @Override
@@ -495,6 +519,8 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
         try {
           log.debug("Got record: {}", record);
           ShardRecord shardRecord = new ShardRecord(shardId, checkpointer, record);
+          // Also a dropped record: it is never handled, so this processor never ends the shard.
+          lastQueued = shardRecord;
           do {
             if (releasing.get()) {
               return;
@@ -512,14 +538,25 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
     public void leaseLost(LeaseLostInput leaseLostInput) {
       log.info("Lease lost: {}", leaseLostInput);
       millisBehindByShard.remove(shardId);
-      lastCheckpointedByShard.remove(shardId);
+      lastHandledByShard.remove(shardId);
+      endingShards.remove(shardId);
     }
 
+    /**
+     * Checkpoints the end of the shard only once every record queued from it has been handled, so
+     * that a worker killed before then reads the shard again instead of losing its last records.
+     */
     @Override
     public void shardEnded(ShardEndedInput shardEndedInput) {
       log.info("Shard ended: {}", shardEndedInput);
+      if (!awaitQueuedRecordsHandled()) {
+        log.info(
+            "Shard {} ended with records not handled yet; its end is checkpointed later", shardId);
+        return;
+      }
+      endingShards.remove(shardId);
       millisBehindByShard.remove(shardId);
-      lastCheckpointedByShard.remove(shardId);
+      lastHandledByShard.remove(shardId);
       try {
         shardEndedInput.checkpointer().checkpoint();
       } catch (Exception e) {
@@ -527,12 +564,31 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
       }
     }
 
+    /** False when the wait runs out, or the fetcher releases its shards and drops their records. */
+    private boolean awaitQueuedRecordsHandled() {
+      endingShards.add(shardId);
+      long deadline = System.nanoTime() + shardEndWait.toNanos();
+      while (lastQueued != null && !lastQueued.equals(lastHandledByShard.get(shardId))) {
+        if (releasing.get() || System.nanoTime() >= deadline) {
+          return false;
+        }
+        try {
+          Thread.sleep(SHARD_END_POLL_INTERVAL.toMillis());
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return false;
+        }
+      }
+      lastQueued = null;
+      return true;
+    }
+
     @Override
     public void shutdownRequested(ShutdownRequestedInput shutdownRequestedInput) {
       // Records still queued here are not handled yet; only the last handled one is checkpointed.
       log.info("Shutdown requested: {}", shutdownRequestedInput);
       millisBehindByShard.remove(shardId);
-      ShardRecord handled = lastCheckpointedByShard.get(shardId);
+      ShardRecord handled = lastHandledByShard.get(shardId);
       if (handled == null) {
         return;
       }
