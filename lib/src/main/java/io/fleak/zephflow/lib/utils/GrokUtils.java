@@ -38,6 +38,12 @@ public class GrokUtils {
   private static final String UNIXPATH_WITHOUT_NESTED_QUANTIFIER =
       "(?:/(?:[\\w_%!$@:.,+~-]|\\\\.)*)+";
 
+  // In %{PATH} the built-in "[A-Za-z]+:" prefix rescans the rest of a letter run from every start
+  // position of a failed search, which is quadratic in the run length. Bounding the prefix keeps
+  // each start constant-time; only a prefix longer than the bound matches differently.
+  private static final String WINPATH_WITH_BOUNDED_PREFIX =
+      "(?>[A-Za-z]{1,32}:|\\\\)(?:\\\\[^\\\\?*]*)+";
+
   private static final Map<String, String> PATTERN_BANK = buildPatternBank();
 
   private static final ScheduledExecutorService WATCHDOG_SCHEDULER =
@@ -68,6 +74,7 @@ public class GrokUtils {
   private static Map<String, String> buildPatternBank() {
     Map<String, String> bank = new HashMap<>(Grok.BUILTIN_PATTERNS);
     bank.put("UNIXPATH", UNIXPATH_WITHOUT_NESTED_QUANTIFIER);
+    bank.put("WINPATH", WINPATH_WITH_BOUNDED_PREFIX);
     return Map.copyOf(bank);
   }
 
