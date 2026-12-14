@@ -270,6 +270,43 @@ class JdbcSinkFlusherHungDatabaseTest {
 
   record TerminationLogin(String failure, boolean failedBeforeTheDestinationTimeout) {}
 
+  record LoginFailure(String failure, String cause) {
+
+    static LoginFailure of(SQLException failure) {
+      return new LoginFailure(
+          failure.getClass().getSimpleName() + ": " + failure.getMessage(),
+          failure.getCause() == null ? null : failure.getCause().getMessage());
+    }
+  }
+
+  /**
+   * The driver's login timeout and the termination deadline end together, and either can be noticed
+   * first.
+   */
+  @Test
+  void aLoginTheDriverEndsAtTheDeadlineFailsAsTheDeadlineDoes() throws Exception {
+    Instant deadline = Instant.parse("2026-01-01T00:00:02Z");
+    SQLException driverTimeout = new SQLException("Connection attempt timed out");
+    JdbcSinkFlusher open = flusher(POSTGRES.getJdbcUrl(), TIMEOUT);
+    JdbcSinkFlusher closed = flusher(POSTGRES.getJdbcUrl(), TIMEOUT);
+    closed.close();
+
+    assertEquals(
+        List.of(
+            new LoginFailure(LOGIN_DEADLINE_FAILURE, "Connection attempt timed out"),
+            new LoginFailure(LOGIN_DEADLINE_FAILURE, "Connection attempt timed out"),
+            new LoginFailure("SQLException: Connection attempt timed out", null),
+            new LoginFailure("SQLException: Connection attempt timed out", null),
+            new LoginFailure(
+                "SQLException: The JDBC sink is closed", "Connection attempt timed out")),
+        List.of(
+            LoginFailure.of(open.loginFailure(driverTimeout, deadline, deadline)),
+            LoginFailure.of(open.loginFailure(driverTimeout, deadline, deadline.plusMillis(5))),
+            LoginFailure.of(open.loginFailure(driverTimeout, deadline, deadline.minusMillis(5))),
+            LoginFailure.of(open.loginFailure(driverTimeout, null, deadline)),
+            LoginFailure.of(closed.loginFailure(driverTimeout, deadline, deadline))));
+  }
+
   @Test
   void aLoginAfterTerminationStartsEndsAtTheTerminationDeadline() throws Exception {
     try (ServerSocket silentServer = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {

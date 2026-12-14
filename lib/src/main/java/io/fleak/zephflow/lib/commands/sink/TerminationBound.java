@@ -16,29 +16,48 @@ package io.fleak.zephflow.lib.commands.sink;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /**
- * Runs a sink's calls to its destination on a worker thread, so that once termination starts the
- * caller stops waiting at the termination deadline, whatever timeout the client sets and whether or
- * not it answers interrupts. A write cut short fails with {@link TerminationDeadlineException}, so
- * its batch fails and the source reads it again; its worker is interrupted and left to end on its
- * own. An interrupt of the caller is passed on to the worker, whose outcome the caller then waits
- * for, and the caller keeps its interrupt flag, as when the call ran on the caller.
+ * Ends a sink's calls to its destination at the termination deadline once termination starts. A
+ * write cut short fails with {@link TerminationDeadlineException}, so its batch fails and the
+ * source reads it again.
  *
- * <p>Known limit: a write cut short may still reach the destination after its batch failed, so the
- * records read again can arrive twice.
+ * <p>{@link #write} runs the call on a worker thread, so the caller stops waiting at the deadline
+ * whatever timeout the client sets and whether or not it answers interrupts; the worker is
+ * interrupted and left to end on its own. An interrupt of the caller is passed on to the worker,
+ * whose outcome the caller then waits for, and the caller keeps its interrupt flag, as when the
+ * call ran on the caller. A thread per call costs tens of microseconds: use it for a call that
+ * sends a batch.
+ *
+ * <p>{@link #writeOnCaller} is for a call made for every record. Before termination starts it runs
+ * the call on the caller, at no cost; one still running at the deadline is interrupted there. From
+ * the start of termination on it runs calls as {@link #write} does.
+ *
+ * <p>Known limits: a write cut short may still reach the destination after its batch failed, so the
+ * records read again can arrive twice. A call that {@link #writeOnCaller} started on the caller
+ * before termination, in a client that does not answer interrupts, ends only when the client gives
+ * up. The deadline's interrupt and one of the caller's own share the thread's one interrupt flag:
+ * when both arrive during the same call, the caller's own can be lost or the deadline's left set.
  */
 public final class TerminationBound {
+  private static final String DID_NOT_FINISH =
+      "The sink's destination call did not finish by the termination deadline";
   private static final ThreadFactory WORKERS =
       Thread.ofPlatform().daemon().name("sink-destination-call-", 0).factory();
 
+  private static final ThreadFactory DEADLINE_WATCHERS =
+      Thread.ofPlatform().daemon().name("sink-termination-deadline-", 0).factory();
+
   private volatile Deadline deadline = new Deadline(null, new CompletableFuture<>());
+  private final Set<CallerWrite> callerWrites = ConcurrentHashMap.newKeySet();
 
   /** A later call can only bring the deadline earlier. */
   public synchronized void startTermination(Instant terminationDeadline) {
@@ -48,6 +67,9 @@ public final class TerminationBound {
     }
     deadline = new Deadline(terminationDeadline, new CompletableFuture<>());
     current.replaced().complete(null);
+    if (current.at() == null && !callerWrites.isEmpty()) {
+      DEADLINE_WATCHERS.newThread(this::cutCallerWritesShortAtTheDeadline).start();
+    }
   }
 
   public boolean terminationStarted() {
@@ -60,7 +82,48 @@ public final class TerminationBound {
     if (terminationDeadline != null && !Instant.now().isBefore(terminationDeadline)) {
       throw new TerminationDeadlineException("The termination deadline has passed");
     }
-    return callUntilTheDeadline(write, "did not finish by the termination deadline");
+    return callUntilTheDeadline(write, DID_NOT_FINISH);
+  }
+
+  /**
+   * Runs a write made for every record. Before termination it runs on the caller; one still running
+   * at the deadline is interrupted and fails once the call ends. After, it runs as {@link #write}.
+   */
+  public <R> R writeOnCaller(Callable<R> write) throws Exception {
+    if (terminationStarted()) {
+      return write(write);
+    }
+    CallerWrite onCaller = new CallerWrite(Thread.currentThread());
+    callerWrites.add(onCaller);
+    try {
+      // Read again after registering, so termination either sees this write or is seen here
+      if (!terminationStarted()) {
+        return onCaller.call(write);
+      }
+    } finally {
+      callerWrites.remove(onCaller);
+      onCaller.end(false);
+    }
+    return write(write);
+  }
+
+  private void cutCallerWritesShortAtTheDeadline() {
+    try {
+      while (true) {
+        Deadline current = deadline;
+        long remainingNanos = Duration.between(Instant.now(), current.at()).toNanos();
+        if (remainingNanos <= 0) {
+          break;
+        }
+        // Returns early when the deadline is brought earlier, to wait against the new one
+        current.replaced().get(remainingNanos, TimeUnit.NANOSECONDS);
+      }
+    } catch (TimeoutException atTheDeadline) {
+      // Cut below
+    } catch (InterruptedException | ExecutionException e) {
+      return;
+    }
+    callerWrites.forEach(CallerWrite::cutShort);
   }
 
   /**
@@ -78,7 +141,7 @@ public final class TerminationBound {
             closer.close();
             return null;
           },
-          "was not closed by the termination deadline");
+          "The sink's destination call was not closed by the termination deadline");
     } catch (IOException | RuntimeException e) {
       throw e;
     } catch (Exception e) {
@@ -115,7 +178,7 @@ public final class TerminationBound {
       return resultOf(result);
     } catch (TimeoutException e) {
       worker.interrupt();
-      throw new TerminationDeadlineException("The sink's destination call " + abandoned);
+      throw new TerminationDeadlineException(abandoned);
     } finally {
       if (interrupted) {
         Thread.currentThread().interrupt();
@@ -156,6 +219,58 @@ public final class TerminationBound {
         case Error failure -> throw failure;
         default -> throw e;
       }
+    }
+  }
+
+  /** A call running on its caller, which the deadline watcher interrupts once. */
+  private static final class CallerWrite {
+    private final Thread caller;
+    private boolean ended;
+    private boolean cutShort;
+    private boolean interruptedByTheWatcher;
+
+    CallerWrite(Thread caller) {
+      this.caller = caller;
+    }
+
+    <R> R call(Callable<R> write) throws Exception {
+      try {
+        R result = write.call();
+        end(false);
+        return result;
+      } catch (InterruptedException e) {
+        throw end(true) ? new TerminationDeadlineException(DID_NOT_FINISH) : e;
+      } catch (Exception e) {
+        throw end(false) ? new TerminationDeadlineException(DID_NOT_FINISH) : e;
+      }
+    }
+
+    synchronized void cutShort() {
+      if (ended) {
+        return;
+      }
+      cutShort = true;
+      // An interrupt the caller already had is its own and stays with it
+      interruptedByTheWatcher = !caller.isInterrupted();
+      caller.interrupt();
+    }
+
+    /**
+     * Ends the call on its caller, once, and returns whether it was cut short. The watcher's
+     * interrupt is taken back off the caller; an interrupt of the caller's own that ended the call
+     * stays with the caller, as on the worker path.
+     */
+    synchronized boolean end(boolean byAnInterruptedException) {
+      if (ended) {
+        return cutShort;
+      }
+      ended = true;
+      if (interruptedByTheWatcher) {
+        Thread.interrupted();
+      } else if (byAnInterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      return cutShort;
     }
   }
 
