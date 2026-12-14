@@ -91,6 +91,15 @@ public interface Fetcher<T> extends Closeable {
      */
     Position positionThrough(int handledRecords);
 
+    /**
+     * True when records handled in earlier fetches wait for a commit that no later record may
+     * bring, such as the last records of an input that has ended. The source then takes a position
+     * while its input is idle. Called on the fetching thread.
+     */
+    default boolean awaitsIdleCommit() {
+      return false;
+    }
+
     @Override
     default void commitThrough(int handledRecords) throws Exception {
       positionThrough(handledRecords).commit();

@@ -63,8 +63,9 @@ message naming the key. A rule without `condition` before other rules is allowed
   of the input with the tag merged in (`copyAndMerge`, like throttle); input is never mutated. The
   held candidate is kept by reference, relying on the runner's no-mutation contract for events
   shared across fan-out branches.
-- **Runner integration.** Implements `KeyedStatefulCommand` (no key, but it holds per-rule state
-  across events), **not** `WindowFlushable` (see partial batches below). The marker makes
+- **Runner integration.** Implements `EndOfInputFlushable`, a `KeyedStatefulCommand` (no key, but
+  it holds per-rule state across events), **not** `WindowFlushable` (no time-based flush; see
+  partial batches below). The marker makes
   `NoSourceDagRunner` run it under the pipeline lock and `DagRunnerService` reject it on the sync
   (request/response) path, like `throttle`: that backend reuses the runner across requests and has
   no flush scheduler, so batch state would leak between requests and a caller could get another
@@ -79,18 +80,19 @@ message naming the key. A rule without `condition` before other rules is allowed
 ## Out of scope / known limits
 
 - **Dynamic N.** No adaptive rate, group key, or windows.
-- **Partial batches are never emitted** — a design choice, although the runner has an end-of-stream
-  hook (`WindowFlushable.flush(…, finalFlush=true)`): a batch of k < N tagged N overstates volume,
-  and tagged k adds a second, varying rate to the rule. No time-based flush either: on a quiet
-  stream the batch just waits, so a large N on low volume delays output a long time.
-- **Delivery.** An open batch is in memory only; end-of-stream, shutdown, crash or restart loses it
-  (≤ N−1 matched events per rule, of which ≤ 1 would have been emitted). A kept event is
+- **Partial batches are emitted only at end of input** (a finite source reaching its end, a graceful
+  shutdown, the end of a test run or inspection): each rule's candidate is emitted tagged with the
+  batch's actual size k, so the tags still sum to the matched count. There is no time-based flush:
+  on a quiet stream the batch just waits, so a large N on low volume delays output a long time.
+- **Delivery.** An open batch is in memory only, and a streaming source may already have committed
+  its events. A stop without end of input (kill, crash) loses it (≤ N−1 matched events per rule, of
+  which ≤ 1 would have been emitted); the source does not redeliver them. A kept event is
   **at-most-once** if something downstream fails on it: with a DLQ, the source writes the raw source
   record containing the N-th event, not the kept one, and replay puts its events in a new batch, so
   the kept event is not recovered. Any record DLQ'd for a failure at any node is replayed whole: its
   pass-through events are emitted again and its matched events join a new batch a second time.
-- **Volume estimate `kept × N`** undercounts by ≤ N−1 per rule per process lifetime (again on every
-  restart or rescale) plus N per kept event lost downstream, and overcounts by the matched events of
+- **Volume estimate** (sum of the tags) undercounts by ≤ N−1 per rule on every stop without end of
+  input, plus the tag of each kept event lost downstream, and overcounts by the matched events of
   replayed DLQ records.
 - **Per process, not global.** A rule's stream split across processes gets one batch per process;
   the overall ratio is approximate. No cross-process coordination.

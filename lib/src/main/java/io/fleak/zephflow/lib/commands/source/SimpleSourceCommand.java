@@ -92,6 +92,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         }
 
         if (CollectionUtils.isEmpty(fetchedData)) {
+          commitWhileIdle(committer, sourceEventAcceptor, dlqWriter);
           log.trace("No fetched data found, sleeping for {} ms", sleep);
           threadSleep(sleep);
           sleep = Math.min(sleep + SLEEP_INC, SLEEP_MAX);
@@ -322,6 +323,13 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         && commitStrategy.getCommitMode() != CommitStrategy.CommitMode.NONE
         && commitOrDefer(committer, sourceEventAcceptor, dlqWriter, handledRecords)) {
       log.debug("Final commit for batch with {} remaining records", recordCount);
+    }
+  }
+
+  private void commitWhileIdle(
+      Fetcher.Committer committer, SourceEventAcceptor sourceEventAcceptor, DlqWriter dlqWriter) {
+    if (committer instanceof Fetcher.PositionCommitter positions && positions.awaitsIdleCommit()) {
+      commitOrDefer(committer, sourceEventAcceptor, dlqWriter, 0);
     }
   }
 
