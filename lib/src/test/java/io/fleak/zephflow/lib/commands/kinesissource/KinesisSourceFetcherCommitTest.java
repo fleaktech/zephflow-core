@@ -27,6 +27,7 @@ import io.fleak.zephflow.lib.commands.source.BatchCommitStrategy;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.SourceBacklog;
 import io.fleak.zephflow.lib.commands.source.SourceLoopHarness;
+import io.fleak.zephflow.lib.dlq.DlqWriter;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -39,6 +40,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 import software.amazon.kinesis.coordinator.Scheduler;
 import software.amazon.kinesis.lifecycle.events.InitializationInput;
 import software.amazon.kinesis.lifecycle.events.ProcessRecordsInput;
@@ -417,5 +419,107 @@ class KinesisSourceFetcherCommitTest {
     processor.shutdownRequested(ShutdownRequestedInput.builder().checkpointer(onShutdown).build());
 
     verify(onShutdown).checkpoint("1", 0L);
+  }
+
+  @Test
+  void anEndedShardCheckpointsItsEndOnlyOnceItsQueuedRecordsAreHandled() throws Exception {
+    KinesisSourceFetcher fetcher = new KinesisSourceFetcher(Duration.ofMillis(50));
+    RecordProcessorCheckpointer shard1 = checkpointer("shard-1");
+    ShardRecordProcessor processor = deliver(fetcher, "shard-1", shard1, record("1"), record("2"));
+
+    processor.shardEnded(ShardEndedInput.builder().checkpointer(shard1).build());
+    verify(shard1, never()).checkpoint();
+
+    assertEquals(2, fetcher.fetch().size());
+    fetcher.committer().commitThrough(2);
+    processor.shardEnded(ShardEndedInput.builder().checkpointer(shard1).build());
+
+    assertEquals(List.of("shard-1@2"), checkpoints);
+    verify(shard1).checkpoint();
+  }
+
+  @Test
+  void anEndedShardCheckpointsItsEndAsSoonAsItsLastRecordIsHandled() throws Exception {
+    KinesisSourceFetcher fetcher = new KinesisSourceFetcher(Duration.ofSeconds(30));
+    RecordProcessorCheckpointer shard1 = checkpointer("shard-1");
+    ShardRecordProcessor processor = deliver(fetcher, "shard-1", shard1, record("1"));
+    Thread ending =
+        new Thread(
+            () -> processor.shardEnded(ShardEndedInput.builder().checkpointer(shard1).build()));
+    ending.start();
+    Thread.sleep(200);
+    verify(shard1, never()).checkpoint();
+
+    assertEquals(1, fetcher.fetch().size());
+    fetcher.committer().commitThrough(1);
+
+    ending.join(5_000);
+    assertFalse(ending.isAlive());
+    verify(shard1).checkpoint();
+  }
+
+  @Test
+  void aFailedCheckpointOfTheLastRecordStillLetsTheShardEnd() throws Exception {
+    KinesisSourceFetcher fetcher = new KinesisSourceFetcher(Duration.ofMillis(50));
+    RecordProcessorCheckpointer shard1 = mock();
+    doThrow(new IllegalStateException("throttled")).when(shard1).checkpoint(anyString(), anyLong());
+    ShardRecordProcessor processor = deliver(fetcher, "shard-1", shard1, record("1"));
+    assertEquals(1, fetcher.fetch().size());
+    fetcher.committer().commitThrough(1);
+
+    processor.shardEnded(ShardEndedInput.builder().checkpointer(shard1).build());
+
+    verify(shard1).checkpoint();
+  }
+
+  @Test
+  void anEndedShardWhoseLastRecordsAllFailIsCheckpointedOnceTheSourceIsIdle() throws Exception {
+    CountDownLatch stopped = new CountDownLatch(1);
+    Scheduler scheduler = runsUntil(stopped, new ArrayList<>(), "run started");
+    KinesisSourceFetcher fetcher =
+        new KinesisSourceFetcher(() -> scheduler, Duration.ofSeconds(1), Duration.ofMillis(50));
+    fetcher.start();
+    verify(scheduler, timeout(5_000)).run();
+    try {
+      RecordProcessorCheckpointer shard1 = checkpointer("shard-1");
+      ShardRecordProcessor processor =
+          deliver(fetcher, "shard-1", shard1, record("1"), record("2"));
+      processor.shardEnded(ShardEndedInput.builder().checkpointer(shard1).build());
+      DlqWriter dlqWriter = mock();
+
+      SourceLoopHarness.run(
+          fetcher,
+          3,
+          SourceLoopHarness.oneEventPerRecord(),
+          SourceLoopHarness.failing(record -> true),
+          dlqWriter);
+      processor.shardEnded(ShardEndedInput.builder().checkpointer(shard1).build());
+
+      InOrder order = inOrder(dlqWriter, shard1);
+      order.verify(dlqWriter).flush();
+      order.verify(shard1).checkpoint("2", 0L);
+      order.verify(shard1).checkpoint();
+    } finally {
+      stopped.countDown();
+    }
+  }
+
+  @Test
+  void pauseReleasesAShardWaitingForItsQueuedRecordsWithoutEndingIt() throws Exception {
+    KinesisSourceFetcher fetcher = new KinesisSourceFetcher(Duration.ofSeconds(30));
+    RecordProcessorCheckpointer shard1 = checkpointer("shard-1");
+    ShardRecordProcessor processor = deliver(fetcher, "shard-1", shard1, record("1"));
+    Thread ending =
+        new Thread(
+            () -> processor.shardEnded(ShardEndedInput.builder().checkpointer(shard1).build()));
+    ending.start();
+    Thread.sleep(200);
+    assertTrue(ending.isAlive());
+
+    fetcher.pause();
+
+    ending.join(5_000);
+    assertFalse(ending.isAlive());
+    verify(shard1, never()).checkpoint();
   }
 }

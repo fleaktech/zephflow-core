@@ -23,6 +23,10 @@ import java.util.List;
  * nodes in topological order and routes the output downstream like {@code process} output.
  *
  * <p>After the call the command holds no pending output, so a second end of input emits nothing.
+ *
+ * <p>Pending output lives only in memory, and a streaming source may already have committed the
+ * input it came from: commits wait for the sinks, not for these nodes. A stop without end of input
+ * (kill, crash, out of memory) therefore loses it, and the source does not redeliver it.
  */
 public interface EndOfInputFlushable extends KeyedStatefulCommand {
 
