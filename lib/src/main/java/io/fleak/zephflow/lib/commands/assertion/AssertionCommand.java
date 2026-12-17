@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.assertion;
 
+import static io.fleak.zephflow.lib.utils.AntlrUtils.sourceText;
 import static io.fleak.zephflow.lib.utils.MiscUtils.COMMAND_NAME_ASSERTION;
 import static io.fleak.zephflow.lib.utils.MiscUtils.getCallingUserTagAndEventTags;
 
@@ -23,9 +24,9 @@ import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.eval.EvalCommand;
 import io.fleak.zephflow.lib.commands.eval.EvalExecutionContext;
-import io.fleak.zephflow.lib.utils.AntlrUtils;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /** Created by bolei on 11/12/24 */
 public class AssertionCommand extends ScalarCommand {
@@ -43,9 +44,22 @@ public class AssertionCommand extends ScalarCommand {
       JobContext jobContext,
       CommandConfig commandConfig,
       String nodeId) {
-    // Reuse shared helper from EvalCommand
-    return EvalCommand.createEvalExecutionContext(
-        metricClientProvider, jobContext, commandConfig, nodeId, commandName());
+    EvalExecutionContext evalContext =
+        EvalCommand.createEvalExecutionContext(
+            metricClientProvider, jobContext, commandConfig, nodeId, commandName());
+    if (!evalContext.isAssertion()) {
+      return evalContext;
+    }
+    try {
+      return new AssertionExecutionContext(evalContext, AssertionClauses.of(evalContext));
+    } catch (RuntimeException | Error primary) {
+      try {
+        evalContext.close();
+      } catch (Exception cleanup) {
+        primary.addSuppressed(cleanup);
+      }
+      throw primary;
+    }
   }
 
   @Override
@@ -53,39 +67,51 @@ public class AssertionCommand extends ScalarCommand {
       RecordFleakData event, String callingUser, ExecutionContext context) {
     Map<String, String> callingUserTagAndEventTags =
         getCallingUserTagAndEventTags(callingUser, event);
-    EvalExecutionContext evalContext = (EvalExecutionContext) context;
+    if (context instanceof AssertionExecutionContext assertionContext) {
+      return assertOneEvent(event, callingUserTagAndEventTags, assertionContext);
+    }
+    return filterOneEvent(event, callingUserTagAndEventTags, (EvalExecutionContext) context);
+  }
+
+  private static List<RecordFleakData> assertOneEvent(
+      RecordFleakData event,
+      Map<String, String> callingUserTagAndEventTags,
+      AssertionExecutionContext assertionContext) {
+    EvalExecutionContext evalContext = assertionContext.evalContext();
     evalContext.getInputMessageCounter().increase(callingUserTagAndEventTags);
-    FleakData fleakData = new BooleanPrimitiveFleakData(false);
+    Optional<String> failureMessage = assertionContext.clauses().failureMessage(event);
+    if (failureMessage.isEmpty()) {
+      evalContext.getOutputMessageCounter().increase(callingUserTagAndEventTags);
+      return List.of(event);
+    }
+    evalContext.getErrorCounter().increase(callingUserTagAndEventTags);
+    throw new IllegalArgumentException(failureMessage.get());
+  }
+
+  private static List<RecordFleakData> filterOneEvent(
+      RecordFleakData event,
+      Map<String, String> callingUserTagAndEventTags,
+      EvalExecutionContext evalContext) {
+    evalContext.getInputMessageCounter().increase(callingUserTagAndEventTags);
+    FleakData fleakData;
     try {
       fleakData = evalContext.getCompiledExpression().evaluate(event);
     } catch (Exception e) {
-      if (!evalContext.isAssertion()) {
-        // a filter that cannot be evaluated is an error, not a silent drop: otherwise a broken
-        // expression drops every record while the node reports zero errors
-        evalContext.getErrorCounter().increase(callingUserTagAndEventTags);
-        throw new IllegalArgumentException(
-            "filter expression '"
-                + AntlrUtils.sourceText(evalContext.getLanguageContext().expression())
-                + "' failed: "
-                + e.getMessage(),
-            e);
-      }
-      // in assertion mode the exception evaluates to false and fails the assertion below
+      // a filter that cannot be evaluated is an error, not a silent drop: otherwise a broken
+      // expression drops every record while the node reports zero errors
+      evalContext.getErrorCounter().increase(callingUserTagAndEventTags);
+      throw new IllegalArgumentException(
+          "filter expression '"
+              + sourceText(evalContext.getLanguageContext().expression())
+              + "' failed: "
+              + e.getMessage(),
+          e);
     }
-
     if (fleakData instanceof BooleanPrimitiveFleakData b && b.isTrueValue()) {
       evalContext.getOutputMessageCounter().increase(callingUserTagAndEventTags);
       return List.of(event);
     }
-
-    if (!evalContext.isAssertion()) {
-      return List.of();
-    }
-    evalContext.getErrorCounter().increase(callingUserTagAndEventTags);
-    throw new IllegalArgumentException(
-        "assertion '"
-            + AntlrUtils.sourceText(evalContext.getLanguageContext().expression())
-            + "' failed");
+    return List.of();
   }
 
   @Override
