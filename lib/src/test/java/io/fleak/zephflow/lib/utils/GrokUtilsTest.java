@@ -52,7 +52,6 @@ class GrokUtilsTest {
     assertNull(assertTimeoutPreemptively(TEST_DEADLINE, () -> grok.captures(input)));
   }
 
-  // Not covered: a failed search over thousands of "/" stays quadratic in the UNIXPATH override.
   @ParameterizedTest
   @ValueSource(strings = {"", "/"})
   void pathNoMatchOnLongLetterRunReturnsQuickly(String prefix) {
@@ -60,6 +59,58 @@ class GrokUtilsTest {
     var input = prefix + "a".repeat(16 * 1024) + " x END";
 
     assertNull(assertTimeoutPreemptively(TEST_DEADLINE, () -> grok.captures(input)));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"/a", "/", "\\"})
+  void pathNoMatchOnLongSeparatorRunReturnsQuickly(String unit) {
+    var grok = GrokUtils.compile("%{PATH:path} END", s -> {});
+    var input = unit.repeat(16 * 1024 / unit.length()) + "? x END";
+
+    assertNull(assertTimeoutPreemptively(TEST_DEADLINE, () -> grok.captures(input)));
+  }
+
+  @Test
+  void unixPathNoMatchOnManySegmentsReturnsQuickly() {
+    var grok = GrokUtils.compile("%{UNIXPATH:path} END", s -> {});
+    var input = "/a".repeat(8 * 1024) + " x END";
+
+    assertNull(assertTimeoutPreemptively(TEST_DEADLINE, () -> grok.captures(input)));
+  }
+
+  @Test
+  void pathOfSixtyFourSegmentsMatchesWhole() {
+    var grok = GrokUtils.compile("%{WORD:word} %{PATH:path} END", s -> {});
+    var unixPath = "/a".repeat(64);
+    var windowsPath = "C:" + "\\a".repeat(64);
+
+    assertEquals(Map.of("word", "x", "path", unixPath), grok.captures("x " + unixPath + " END"));
+    assertEquals(
+        Map.of("word", "x", "path", windowsPath), grok.captures("x " + windowsPath + " END"));
+  }
+
+  @Test
+  void pathOfMoreThanSixtyFourSegmentsMatchesOnlySixtyFour() {
+    var path = "/a".repeat(65);
+
+    assertEquals(
+        Map.of("path", "/a".repeat(64)),
+        GrokUtils.compile("%{PATH:path} END", s -> {}).captures(path + " END"));
+    assertEquals(
+        Map.of("word", "x", "path", "/a".repeat(64)),
+        GrokUtils.compile("%{WORD:word} %{PATH:path}", s -> {}).captures("x " + path));
+    assertNull(
+        GrokUtils.compile("%{WORD:word} %{PATH:path} END", s -> {}).captures("x " + path + " END"));
+  }
+
+  @Test
+  void windowsPathOfMoreThanSixtyFourSegmentsMatchesOnlyFromItsPrefix() {
+    var path = "C:" + "\\a".repeat(65);
+
+    assertEquals(
+        Map.of("path", "C:" + "\\a".repeat(64)),
+        GrokUtils.compile("%{WINPATH:path}", s -> {}).captures(path));
+    assertNull(GrokUtils.compile("%{PATH:path} END", s -> {}).captures(path + " END"));
   }
 
   @Test
