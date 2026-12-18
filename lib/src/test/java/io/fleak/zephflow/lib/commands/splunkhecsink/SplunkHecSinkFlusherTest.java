@@ -52,6 +52,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import okhttp3.OkHttpClient;
+import org.apache.commons.lang3.tuple.Pair;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -935,10 +936,13 @@ class SplunkHecSinkFlusherTest {
 
     SimpleSinkCommand.FlushResult result = flusher.flush(events, Map.of());
 
+    assertEquals(1, result.successCount());
     assertEquals(
-        new SimpleSinkCommand.FlushResult(
-            0, 0, errors(events, "Splunk HEC request failed (HEC code 7, HTTP 400)")),
-        result);
+        List.of(
+            new ErrorOutput(
+                events.rawAndPreparedList().get(1).getLeft(),
+                "Splunk HEC request failed (HEC code 7, HTTP 400)")),
+        result.errorOutputList());
     assertFalse(store.isBuffering());
     assertEquals(new Counts(0, 0, 0, 0, 0), counts());
   }
@@ -987,7 +991,7 @@ class SplunkHecSinkFlusherTest {
 
     await(() -> !store.isBuffering());
     assertEquals(new Counts(2, 2, 0, 0, 2), counts());
-    assertEquals(List.of(2), hec.requestSizes());
+    assertEquals(List.of(2, 1), hec.requestSizes());
   }
 
   @Test
@@ -1073,5 +1077,580 @@ class SplunkHecSinkFlusherTest {
         new SimpleSinkCommand.FlushResult(
             0, 0, errors(events, "Splunk HEC request failed (HEC code 6, HTTP 400)")),
         result);
+  }
+
+  private static Reply refusingEventNamed(List<String> lines, String name, int code, int base) {
+    for (int i = 0; i < lines.size(); i++) {
+      if (lines.get(i).contains("\"" + name + "\"")) {
+        return new Reply(
+            400,
+            "{\"text\":\"refused\",\"code\":"
+                + code
+                + ",\"invalid-event-number\":"
+                + (i + base)
+                + "}");
+      }
+    }
+    return Reply.ok();
+  }
+
+  @Test
+  void tooLargeRequest_isSplitUntilHecAcceptsEveryRecord() throws Exception {
+    hec =
+        FakeHec.replying(
+            lines -> lines.size() > 2 ? Reply.hec(413, 27, "Content too large") : Reply.ok());
+
+    SimpleSinkCommand.FlushResult result =
+        flusher(5).flush(events("a", "b", "c", "d", "e"), Map.of());
+
+    assertEquals(5, result.successCount());
+    assertEquals(List.of(), result.errorOutputList());
+    assertEquals(List.of(5, 2, 3, 1, 2), hec.requestSizes());
+  }
+
+  @Test
+  void tooLargeSingleEvent_failsAloneAndTheOthersAreDelivered() throws Exception {
+    hec =
+        FakeHec.replying(
+            lines -> contains(lines, "big") ? Reply.hec(413, 27, "Content too large") : Reply.ok());
+    SimpleSinkCommand.PreparedInputEvents<SplunkHecOutboundEvent> events = events("a", "big", "c");
+
+    SimpleSinkCommand.FlushResult result = flusher(3).flush(events, Map.of());
+
+    assertEquals(2, result.successCount());
+    assertEquals(1, result.errorOutputList().size());
+    assertEquals(
+        events.rawAndPreparedList().get(1).getLeft(),
+        result.errorOutputList().getFirst().inputEvent());
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {6, 12, 13, 15})
+  void refusedEventCountingFromZero_failsAloneAndOnlyTheLaterEventsAreResent(int code)
+      throws Exception {
+    hec = FakeHec.replying(lines -> refusingEventNamed(lines, "bad", code, 0));
+    SimpleSinkCommand.PreparedInputEvents<SplunkHecOutboundEvent> events =
+        events("a", "b", "bad", "d");
+
+    SimpleSinkCommand.FlushResult result = flusher(4).flush(events, Map.of());
+
+    assertEquals(3, result.successCount());
+    assertEquals(1, result.errorOutputList().size());
+    assertEquals(
+        events.rawAndPreparedList().get(2).getLeft(),
+        result.errorOutputList().getFirst().inputEvent());
+    assertEquals(List.of(4, 1), hec.requestSizes());
+    assertTrue(contains(hec.requests().get(1), "d"));
+  }
+
+  @Test
+  void refusedRecordIndex_countsFromOne_failsAloneAndTheLaterEventsAreResent() throws Exception {
+    hec = FakeHec.replying(lines -> refusingEventNamed(lines, "e1", 7, 1));
+    SimpleSinkCommand.PreparedInputEvents<SplunkHecOutboundEvent> events =
+        withIndexes(null, "mian", null);
+
+    SimpleSinkCommand.FlushResult result = flusher(3).flush(events, Map.of());
+
+    assertEquals(2, result.successCount());
+    assertEquals(1, result.errorOutputList().size());
+    assertEquals(
+        events.rawAndPreparedList().get(1).getLeft(),
+        result.errorOutputList().getFirst().inputEvent());
+    assertEquals(List.of(3, 1), hec.requestSizes());
+  }
+
+  @Test
+  void refusedConfiguredIndexMidBatch_withStore_storesFromTheRefusedEventOnly() throws Exception {
+    hec = FakeHec.replying(lines -> refusingEventNamed(lines, "e1", 7, 1));
+    SplunkHecSinkFlusher flusher = flusher(3);
+    enableStore(flusher);
+
+    SimpleSinkCommand.FlushResult result = flusher.flush(withIndexes("main", null, null), Map.of());
+
+    assertEquals(1, result.successCount());
+    assertEquals(List.of(), result.errorOutputList());
+    assertTrue(store.isBuffering());
+    assertEquals(new Counts(2, 0, 0, 0, 0), counts());
+    assertEquals(List.of(3), hec.requestSizes());
+  }
+
+  @Test
+  void everyRequestCarriesTheSinksOneRequestChannel() throws Exception {
+    List<String> channels = Collections.synchronizedList(new ArrayList<>());
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/services/collector/event",
+        exchange -> {
+          channels.add(exchange.getRequestHeaders().getFirst("X-Splunk-Request-Channel"));
+          exchange.getRequestBody().readAllBytes();
+          FakeHec.respond(exchange, Reply.ok());
+        });
+    server.start();
+    hec = new FakeHec(server, new ArrayList<>(), new CountDownLatch(0));
+    SplunkHecSinkFlusher flusher = flusher(1);
+
+    flusher.flush(events("a", "b"), Map.of());
+
+    assertEquals(2, channels.size());
+    assertEquals(channels.get(0), channels.get(1));
+    assertEquals(channels.get(0), java.util.UUID.fromString(channels.get(0)).toString());
+  }
+
+  @Test
+  void hecDownAfterPartOfASplitWasDelivered_withStore_storesOnlyWhatWasNotSent() throws Exception {
+    AtomicInteger request = new AtomicInteger();
+    hec =
+        FakeHec.replying(
+            lines ->
+                switch (request.incrementAndGet()) {
+                  case 1 -> Reply.hec(413, 27, "Content too large");
+                  case 2 -> Reply.ok();
+                  default -> Reply.hec(503, 9, "Server is busy");
+                });
+    SplunkHecSinkFlusher flusher = fastRetryingFlusher(4);
+    enableStore(flusher);
+
+    SimpleSinkCommand.FlushResult result = flusher.flush(events("a", "b", "c", "d"), Map.of());
+
+    assertEquals(2, result.successCount());
+    assertEquals(List.of(), result.errorOutputList());
+    assertTrue(store.isBuffering());
+    assertEquals(new Counts(2, 0, 0, 0, 0), counts());
+  }
+
+  @Test
+  void unnumberedRefusalAfterPartOfASplitWasDelivered_failsOnlyWhatWasNotSent() throws Exception {
+    hec =
+        FakeHec.replying(
+            lines ->
+                lines.size() > 2
+                    ? Reply.hec(413, 27, "Content too large")
+                    : contains(lines, "c") ? Reply.hec(400, 6, "Invalid data format") : Reply.ok());
+    SimpleSinkCommand.PreparedInputEvents<SplunkHecOutboundEvent> events =
+        events("a", "b", "c", "d");
+
+    SimpleSinkCommand.FlushResult result = flusher(4).flush(events, Map.of());
+
+    assertEquals(2, result.successCount());
+    assertEquals(
+        events.rawAndPreparedList().subList(2, 4).stream().map(Pair::getLeft).toList(),
+        result.errorOutputList().stream().map(ErrorOutput::inputEvent).toList());
+  }
+
+  @Test
+  void busyHecWhileResendingTheRest_retriesOnlyTheRest() throws Exception {
+    AtomicInteger request = new AtomicInteger();
+    hec =
+        FakeHec.replying(
+            lines ->
+                switch (request.incrementAndGet()) {
+                  case 1 -> refusingEventNamed(lines, "b", 6, 0);
+                  case 2 -> Reply.hec(503, 9, "Server is busy");
+                  default -> Reply.ok();
+                });
+
+    SimpleSinkCommand.FlushResult result =
+        fastRetryingFlusher(3).flush(events("a", "b", "c"), Map.of());
+
+    assertEquals(2, result.successCount());
+    assertEquals(1, result.errorOutputList().size());
+    assertEquals(List.of(3, 1, 1), hec.requestSizes());
+  }
+
+  @Test
+  void boundedRefusedEvent_countsTheOthersAcknowledged() throws Exception {
+    hec = FakeHec.replying(lines -> refusingEventNamed(lines, "b", 6, 0));
+    var hooks = boundedHooks();
+    try (var sink = flusher(100, JobContext.builder().executionHooks(hooks).build())) {
+      var result = sink.flushBounded(events("a", "b", "c"), Map.of(), hooks);
+      var outcome = result.effectOutcome();
+      assertEquals(3L, outcome.attemptedCount());
+      assertEquals(2L, outcome.acknowledgedCount());
+      assertEquals(1L, outcome.definiteFailureCount());
+      assertEquals(0L, outcome.unknownCount());
+      assertEquals(1, result.errorOutputList().size());
+      sink.abort();
+    }
+    assertEquals(List.of(3, 1), hec.requestSizes());
+  }
+
+  @Test
+  void boundedHecDownAfterARefusedEvent_countsTheUnsentRestUnknown() throws Exception {
+    AtomicInteger request = new AtomicInteger();
+    hec =
+        FakeHec.replying(
+            lines ->
+                request.incrementAndGet() == 1
+                    ? refusingEventNamed(lines, "b", 6, 0)
+                    : Reply.hec(503, 9, "Server is busy"));
+    var hooks = boundedHooks();
+    try (var sink = flusher(100, JobContext.builder().executionHooks(hooks).build())) {
+      var result = sink.flushBounded(events("a", "b", "c", "d"), Map.of(), hooks);
+      var outcome = result.effectOutcome();
+      assertEquals(1L, outcome.acknowledgedCount());
+      assertEquals(1L, outcome.definiteFailureCount());
+      assertEquals(2L, outcome.unknownCount());
+      assertEquals(3, result.errorOutputList().size());
+      sink.abort();
+    }
+  }
+
+  @Test
+  void hecDownAfterPartOfASplitOnReplay_keepsTheChunkStoredAndResendsIt() throws Exception {
+    AtomicInteger busyLeft = new AtomicInteger(3);
+    hec =
+        FakeHec.replying(
+            lines ->
+                lines.size() > 1
+                    ? Reply.hec(413, 27, "Content too large")
+                    : contains(lines, "b") && busyLeft.getAndDecrement() > 0
+                        ? Reply.hec(503, 9, "Server is busy")
+                        : Reply.ok());
+    SplunkHecSinkFlusher flusher = fastRetryingFlusher(2);
+    enableStore(flusher);
+    startReplay(flusher);
+
+    store.offer(
+        events("a", "b").rawAndPreparedList().stream().map(pair -> pair.getLeft()).toList());
+
+    await(() -> !store.isBuffering());
+    assertEquals(0, counts().dropped());
+    assertEquals(0, counts().sinkError());
+    // the store has no partial acknowledgment, so the delivered "a" is sent again
+    assertEquals(
+        2,
+        hec.requests().stream()
+            .filter(lines -> lines.equals(List.of(hec.requests().get(1).getFirst())))
+            .count());
+  }
+
+  @Test
+  void numberedRefusalWithAnUnsplittableCode_failsTheWholeRequest() throws Exception {
+    hec =
+        FakeHec.replying(
+            lines ->
+                new Reply(400, "{\"text\":\"No data\",\"code\":5,\"invalid-event-number\":1}"));
+
+    SimpleSinkCommand.FlushResult result = flusher(3).flush(events("a", "b", "c"), Map.of());
+
+    assertEquals(0, result.successCount());
+    assertEquals(3, result.errorOutputList().size());
+    assertEquals(List.of(3), hec.requestSizes());
+  }
+
+  @Test
+  void boundedConnectionLostAfterPartOfASplit_countsOnlyTheLostRequestUnknown() throws Exception {
+    hec =
+        FakeHec.replying(
+            lines ->
+                lines.size() > 1
+                    ? Reply.hec(413, 27, "Content too large")
+                    : contains(lines, "a") ? Reply.ok() : Reply.NO_RESPONSE);
+    var hooks = boundedHooks();
+    try (var sink = flusher(100, JobContext.builder().executionHooks(hooks).build())) {
+      var result = sink.flushBounded(events("a", "b", "c"), Map.of(), hooks);
+      var outcome = result.effectOutcome();
+      assertEquals(2L, outcome.attemptedCount());
+      assertEquals(1L, outcome.acknowledgedCount());
+      assertEquals(0L, outcome.definiteFailureCount());
+      assertEquals(1L, outcome.unknownCount());
+      assertEquals(1L, outcome.notAttemptedCount());
+      assertEquals(1, result.successCount());
+      sink.abort();
+    }
+  }
+
+  @Test
+  void connectionLostAfterPartOfASplit_withStore_storesOnlyWhatWasNotSent() throws Exception {
+    hec =
+        FakeHec.replying(
+            lines ->
+                lines.size() > 1
+                    ? Reply.hec(413, 27, "Content too large")
+                    : contains(lines, "a") ? Reply.ok() : Reply.NO_RESPONSE);
+    SplunkHecSinkFlusher flusher = fastRetryingFlusher(2);
+    enableStore(flusher);
+
+    SimpleSinkCommand.FlushResult result = flusher.flush(events("a", "b"), Map.of());
+
+    assertEquals(1, result.successCount());
+    assertTrue(store.isBuffering());
+    assertEquals(new Counts(1, 0, 0, 0, 0), counts());
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "{\"text\":\"Invalid data format\",\"code\":6,\"invalid-event-number\":9}",
+        "{\"text\":\"Incorrect index\",\"code\":7,\"invalid-event-number\":0}"
+      })
+  void refusedEventNumberOutsideTheRequest_failsTheWholeRequest(String body) throws Exception {
+    hec = FakeHec.replying(lines -> new Reply(400, body));
+
+    SimpleSinkCommand.FlushResult result = flusher(2).flush(events("a", "b"), Map.of());
+
+    assertEquals(0, result.successCount());
+    assertEquals(2, result.errorOutputList().size());
+    assertEquals(List.of(2), hec.requestSizes());
+  }
+
+  @Test
+  void partialDelivery_isDescribedAndClassifiedByItsCause() throws Exception {
+    hec = FakeHec.replying(lines -> Reply.ok());
+    var cause = SplunkHecSinkFlusher.HecResponseException.fromResponse(400, "{\"code\":6}");
+    var partial =
+        new SplunkHecSinkFlusher.PartialDeliveryException(
+            new SimpleSinkCommand.FlushResult(1, 1, List.of()), List.of(), cause);
+
+    assertEquals(flusher(2).describeFailure(cause), flusher(2).describeFailure(partial));
+    assertFalse(new HecDestinationFailureClassifier().isDestinationFailure(partial));
+  }
+
+  @Test
+  void refusedConfiguredIndexMidBatch_withoutStore_failsThatEventAndResendsTheRest()
+      throws Exception {
+    hec = FakeHec.replying(lines -> refusingEventNamed(lines, "e1", 7, 1));
+    SimpleSinkCommand.PreparedInputEvents<SplunkHecOutboundEvent> events =
+        withIndexes(null, null, "main");
+
+    SimpleSinkCommand.FlushResult result = flusher(3).flush(events, Map.of());
+
+    assertEquals(2, result.successCount());
+    assertEquals(
+        List.of(events.rawAndPreparedList().get(1).getLeft()),
+        result.errorOutputList().stream().map(ErrorOutput::inputEvent).toList());
+    assertEquals(List.of(3, 1), hec.requestSizes());
+  }
+
+  @Test
+  void unnumberedRefusalOfOneHalfOfASplit_stillSendsTheOtherHalf() throws Exception {
+    hec =
+        FakeHec.replying(
+            lines ->
+                lines.size() > 2
+                    ? Reply.hec(413, 27, "Content too large")
+                    : contains(lines, "a") ? Reply.hec(400, 5, "No data") : Reply.ok());
+    SimpleSinkCommand.PreparedInputEvents<SplunkHecOutboundEvent> events =
+        events("a", "b", "c", "d");
+
+    SimpleSinkCommand.FlushResult result = flusher(4).flush(events, Map.of());
+
+    assertEquals(2, result.successCount());
+    assertEquals(
+        events.rawAndPreparedList().subList(0, 2).stream().map(Pair::getLeft).toList(),
+        result.errorOutputList().stream().map(ErrorOutput::inputEvent).toList());
+    assertEquals(List.of(4, 2, 2), hec.requestSizes());
+  }
+
+  @Test
+  void everyEventRefused_doesNotGrowTheStackPerRefusal() throws Exception {
+    hec = FakeHec.replying(lines -> refusingEventNamed(lines, firstName(lines), 6, 0));
+    List<Integer> depths = Collections.synchronizedList(new ArrayList<>());
+    OkHttpClient depthRecording =
+        SplunkHecSinkCommand.buildHttpClient(true)
+            .newBuilder()
+            .eventListener(
+                new okhttp3.EventListener() {
+                  @Override
+                  public void callStart(okhttp3.Call call) {
+                    depths.add(Thread.currentThread().getStackTrace().length);
+                  }
+                })
+            .build();
+    String[] names = new String[200];
+    for (int i = 0; i < names.length; i++) {
+      names[i] = "n" + i;
+    }
+
+    SimpleSinkCommand.FlushResult result =
+        fastRetryingFlusher(hec.url(), depthRecording, names.length, null)
+            .flush(events(names), Map.of());
+
+    assertEquals(200, result.errorOutputList().size());
+    assertEquals(200, depths.size());
+    assertEquals(depths.getFirst(), depths.getLast());
+  }
+
+  private static String firstName(List<String> lines) {
+    String line = lines.getFirst();
+    int start = line.indexOf("\"msg\":\"") + 7;
+    return line.substring(start, line.indexOf('"', start));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {10, 11})
+  void dataChannelRefusal_withStore_failsOnceWithAClearReasonAndIsNotStored(int code)
+      throws Exception {
+    hec = FakeHec.replying(lines -> Reply.hec(400, code, "Data channel is missing"));
+    SplunkHecSinkFlusher flusher = fastRetryingFlusher(2);
+    enableStore(flusher);
+
+    SimpleSinkCommand.FlushResult result = flusher.flush(events("a", "b"), Map.of());
+
+    assertEquals(2, result.errorOutputList().size());
+    assertTrue(
+        result.errorOutputList().getFirst().errorMessage().contains("indexer acknowledgment"));
+    assertFalse(store.isBuffering());
+    assertEquals(List.of(2), hec.requestSizes());
+  }
+
+  @Test
+  void boundedInterruptAfterPartOfASplit_isRethrown() throws Exception {
+    CountDownLatch secondSent = new CountDownLatch(1);
+    hec =
+        FakeHec.replying(
+            lines -> {
+              if (lines.size() > 1) {
+                return Reply.hec(413, 27, "Content too large");
+              }
+              if (contains(lines, "a")) {
+                return Reply.ok();
+              }
+              secondSent.countDown();
+              try {
+                Thread.sleep(5_000);
+              } catch (InterruptedException ignored) {
+              }
+              return Reply.ok();
+            });
+    var hooks = boundedHooks();
+    AtomicReference<Throwable> thrown = new AtomicReference<>();
+    try (var sink = flusher(100, JobContext.builder().executionHooks(hooks).build())) {
+      Thread writer =
+          new Thread(
+              () -> {
+                try {
+                  sink.flushBounded(events("a", "b"), Map.of(), hooks);
+                } catch (Throwable t) {
+                  thrown.set(t);
+                }
+              });
+      writer.start();
+      assertTrue(secondSent.await(5, java.util.concurrent.TimeUnit.SECONDS));
+      writer.interrupt();
+      writer.join(5_000);
+      sink.abort();
+    }
+    assertInstanceOf(InterruptedException.class, thrown.get());
+  }
+
+  @Test
+  void refusedConfiguredIndex_withoutStore_failsEveryEventWithoutItsOwnIndexInOneGo()
+      throws Exception {
+    hec = FakeHec.replying(lines -> refusingEventNamed(lines, "e0", 7, 1));
+    SimpleSinkCommand.PreparedInputEvents<SplunkHecOutboundEvent> events =
+        withIndexes(null, null, "main", null);
+
+    SimpleSinkCommand.FlushResult result = flusher(4).flush(events, Map.of());
+
+    assertEquals(1, result.successCount());
+    assertEquals(
+        List.of(0, 1, 3).stream().map(i -> events.rawAndPreparedList().get(i).getLeft()).toList(),
+        result.errorOutputList().stream().map(ErrorOutput::inputEvent).toList());
+    assertEquals(List.of(4, 1), hec.requestSizes());
+  }
+
+  @Test
+  void interruptAfterPartOfASplit_keepsWhatWasDelivered() throws Exception {
+    CountDownLatch secondSent = new CountDownLatch(1);
+    hec =
+        FakeHec.replying(
+            lines -> {
+              if (lines.size() > 1) {
+                return Reply.hec(413, 27, "Content too large");
+              }
+              if (contains(lines, "a")) {
+                return Reply.ok();
+              }
+              secondSent.countDown();
+              try {
+                Thread.sleep(5_000);
+              } catch (InterruptedException ignored) {
+              }
+              return Reply.ok();
+            });
+    SplunkHecSinkFlusher flusher = flusher(2);
+    AtomicReference<Object> outcome = new AtomicReference<>();
+    Thread writer =
+        new Thread(
+            () -> {
+              try {
+                outcome.set(flusher.flush(events("a", "b"), Map.of()));
+              } catch (Throwable t) {
+                outcome.set(t);
+              }
+            });
+    writer.start();
+    assertTrue(secondSent.await(5, java.util.concurrent.TimeUnit.SECONDS));
+    writer.interrupt();
+    writer.join(5_000);
+
+    SimpleSinkCommand.FlushResult result =
+        assertInstanceOf(SimpleSinkCommand.FlushResult.class, outcome.get());
+    assertEquals(1, result.successCount());
+    assertEquals(1, result.errorOutputList().size());
+  }
+
+  @Test
+  void boundedConnectionLostOnTheFirstHalfOfASplit_countsTheOtherHalfNotAttempted()
+      throws Exception {
+    hec =
+        FakeHec.replying(
+            lines ->
+                lines.size() > 2 ? Reply.hec(413, 27, "Content too large") : Reply.NO_RESPONSE);
+    var hooks = boundedHooks();
+    try (var sink = flusher(100, JobContext.builder().executionHooks(hooks).build())) {
+      var outcome = sink.flushBounded(events("a", "b", "c", "d"), Map.of(), hooks).effectOutcome();
+      assertEquals(2L, outcome.attemptedCount());
+      assertEquals(2L, outcome.unknownCount());
+      assertEquals(2L, outcome.notAttemptedCount());
+      sink.abort();
+    }
+    assertEquals(List.of(4, 2), hec.requestSizes());
+  }
+
+  private static Reply refusingE0ThenDropping(List<String> lines) {
+    return lines.size() > 1 ? refusingEventNamed(lines, "e0", 7, 1) : Reply.NO_RESPONSE;
+  }
+
+  @Test
+  void connectionLostResendingTheOwnIndexEvent_failsExactlyThatEventToo() throws Exception {
+    hec = FakeHec.replying(SplunkHecSinkFlusherTest::refusingE0ThenDropping);
+    SimpleSinkCommand.PreparedInputEvents<SplunkHecOutboundEvent> events =
+        withIndexes(null, null, "main", null);
+
+    SimpleSinkCommand.FlushResult result = fastRetryingFlusher(4).flush(events, Map.of());
+
+    assertEquals(0, result.successCount());
+    assertEquals(
+        List.of(0, 1, 3, 2).stream()
+            .map(i -> events.rawAndPreparedList().get(i).getLeft())
+            .toList(),
+        result.errorOutputList().stream().map(ErrorOutput::inputEvent).toList());
+  }
+
+  @Test
+  void boundedConnectionLostResendingTheOwnIndexEvent_countsOnlyThatEventUnknown()
+      throws Exception {
+    hec = FakeHec.replying(SplunkHecSinkFlusherTest::refusingE0ThenDropping);
+    SimpleSinkCommand.PreparedInputEvents<SplunkHecOutboundEvent> events =
+        withIndexes(null, null, "main", null);
+    var hooks = boundedHooks();
+    try (var sink = flusher(100, JobContext.builder().executionHooks(hooks).build())) {
+      var result = sink.flushBounded(events, Map.of(), hooks);
+      var outcome = result.effectOutcome();
+      assertEquals(4L, outcome.attemptedCount());
+      assertEquals(0L, outcome.acknowledgedCount());
+      assertEquals(3L, outcome.definiteFailureCount());
+      assertEquals(1L, outcome.unknownCount());
+      assertEquals(0L, outcome.notAttemptedCount());
+      assertEquals(
+          List.of(0, 1, 3, 2).stream()
+              .map(i -> events.rawAndPreparedList().get(i).getLeft())
+              .toList(),
+          result.errorOutputList().stream().map(ErrorOutput::inputEvent).toList());
+      sink.abort();
+    }
+    assertEquals(List.of(4, 1), hec.requestSizes());
   }
 }
