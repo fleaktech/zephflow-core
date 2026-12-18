@@ -24,6 +24,7 @@ import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
 import io.fleak.zephflow.lib.credentials.DatabricksCredential;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
+import java.io.Closeable;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -70,9 +71,16 @@ public class DatabricksSinkCommand extends SimpleSinkCommand<Map<String, Object>
       DatabricksSinkDto.Config config,
       SinkCounters counters,
       MetricClientProvider metricClientProvider) {
+    Path tempDir;
     try {
-      Path tempDir = Files.createTempDirectory("databricks-sink-");
-      DlqWriter dlqWriter = createDlqWriter(metricClientProvider);
+      tempDir = Files.createTempDirectory("databricks-sink-");
+    } catch (IOException e) {
+      throw new RuntimeException("Failed to create temp directory", e);
+    }
+    DlqWriter dlqWriter = createDlqWriter(metricClientProvider);
+    // the flusher, once built, owns the DLQ writer and closes it
+    Closeable opened = dlqWriter;
+    try {
       DatabricksCredential credential =
           lookupDatabricksCredential(jobContext, config.getDatabricksCredentialId());
       WorkspaceClient workspaceClient = DatabricksClientFactory.createClient(credential);
@@ -87,12 +95,14 @@ public class DatabricksSinkCommand extends SimpleSinkCommand<Map<String, Object>
               counters.outputSizeCounter(),
               counters.sinkErrorCounter(),
               nodeId);
+      opened = flusher;
       flusher.enableStoreForward(
           SinkStoreForward.noop(), new DatabricksDestinationFailureClassifier());
       flusher.initialize();
       return flusher;
-    } catch (IOException e) {
-      throw new RuntimeException("Failed to create temp directory", e);
+    } catch (RuntimeException | Error failure) {
+      closeAfterFailure(opened, failure);
+      throw failure;
     }
   }
 
