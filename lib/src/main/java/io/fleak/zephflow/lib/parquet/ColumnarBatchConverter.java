@@ -140,12 +140,10 @@ public class ColumnarBatchConverter {
       case ShortColumnVector v -> v.set(rowId, numberValue(value, dataType).shortValue());
       case IntColumnVector v -> v.set(rowId, numberValue(value, dataType).intValue());
       case LongColumnVector v -> {
-        Object longValue = parseUnconvertedNestedTimestampText(value, dataType);
-        if (longValue instanceof java.sql.Timestamp ts) {
-          java.time.Instant inst = ts.toInstant();
-          v.set(rowId, inst.getEpochSecond() * 1_000_000 + inst.getNano() / 1000);
+        if (dataType instanceof TimestampType || dataType instanceof TimestampNTZType) {
+          v.set(rowId, timestampMicros(value));
         } else {
-          v.set(rowId, numberValue(longValue, dataType).longValue());
+          v.set(rowId, numberValue(value, dataType).longValue());
         }
       }
       case FloatColumnVector v -> v.set(rowId, numberValue(value, dataType).floatValue());
@@ -169,13 +167,16 @@ public class ColumnarBatchConverter {
     }
   }
 
-  // Nested numbers are written as raw micros, so nested digit strings must not be read as millis.
-  private static Object parseUnconvertedNestedTimestampText(Object value, DataType dataType) {
-    boolean timestampType =
-        dataType instanceof TimestampType || dataType instanceof TimestampNTZType;
-    return timestampType && value instanceof CharSequence text
-        ? parseIsoInstant(text.toString(), "[nested value]")
-        : value;
+  private static long timestampMicros(Object value) {
+    java.time.Instant inst = convertToTimestamp(value, "[nested value]").toInstant();
+    try {
+      return Math.addExact(
+          Math.multiplyExact(inst.getEpochSecond(), 1_000_000L), inst.getNano() / 1000);
+    } catch (ArithmeticException outsideMicrosRange) {
+      throw new InvalidRecordException(
+          String.format("Cannot convert value '%s' to timestamp for field '[nested value]'", value),
+          outsideMicrosRange);
+    }
   }
 
   private static Number numberValue(Object value, DataType type) {
@@ -372,7 +373,7 @@ public class ColumnarBatchConverter {
     }
   }
 
-  private static Object convertToTimestamp(Object unwrappedValue, String fieldName) {
+  private static java.sql.Timestamp convertToTimestamp(Object unwrappedValue, String fieldName) {
     return switch (unwrappedValue) {
       case java.sql.Timestamp ts -> ts;
       case java.time.Instant inst -> java.sql.Timestamp.from(inst);
