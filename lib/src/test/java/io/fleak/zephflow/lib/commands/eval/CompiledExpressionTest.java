@@ -47,6 +47,29 @@ class CompiledExpressionTest {
   }
 
   @Test
+  void lenientFailureTextKeepsExpressionAsWritten() {
+    FleakData output =
+        evaluate("dict(k = parse_int($.a + \"x\"))", FleakData.wrap(Map.of("a", "1")), true);
+    assertEquals(
+        Map.of(
+            "k",
+            ">>> Failed to evaluate expression: parse_int($.a + \"x\"). Reason: parse_int: failed to parse int string: 1x with radix: 10"),
+        output.unwrap());
+  }
+
+  @Test
+  void lenientFailureTextKeepsLineBreaksInMultiLineExpression() {
+    FleakData output =
+        evaluate(
+            "dict(k = \n  parse_int(\n    $.a\n  )\n)", FleakData.wrap(Map.of("a", "x")), true);
+    assertEquals(
+        Map.of(
+            "k",
+            ">>> Failed to evaluate expression: parse_int(\n    $.a\n  ). Reason: parse_int: failed to parse int string: x with radix: 10"),
+        output.unwrap());
+  }
+
+  @Test
   void testLenientMode_runtimeErrorInArrayForeach() {
     String evalExpr =
         """

@@ -30,6 +30,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 import lombok.*;
 import org.antlr.v4.runtime.*;
+import org.antlr.v4.runtime.misc.Interval;
 
 /** Created by bolei on 5/23/24 */
 public interface AntlrUtils {
@@ -65,6 +66,17 @@ public interface AntlrUtils {
     parser.removeErrorListeners();
     parser.addErrorListener(ParseErrorListener.INSTANCE);
     return parser;
+  }
+
+  /**
+   * The source text of a parsed rule as written. {@code getText()} joins tokens and loses the
+   * whitespace the lexer skips.
+   */
+  static String sourceText(ParserRuleContext context) {
+    Token start = context.getStart();
+    return start
+        .getInputStream()
+        .getText(Interval.of(start.getStartIndex(), context.getStop().getStopIndex()));
   }
 
   /** Adds a caller's configuration location to a recognized syntax or compilation failure. */

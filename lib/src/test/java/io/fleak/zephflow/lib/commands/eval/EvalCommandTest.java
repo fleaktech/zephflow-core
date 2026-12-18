@@ -195,6 +195,20 @@ dict(
   }
 
   @Test
+  public void existsErrorOutputKeepsExpressionAsWritten() {
+    RecordFleakData inputEvent = (RecordFleakData) FleakData.wrap(Map.of("a", "1"));
+    ScalarCommand.ProcessResult result = runEval(inputEvent, "dict(e = exists($.a + \"b\"))");
+    assertEquals(1, result.getFailureEvents().size());
+    assertTrue(
+        result
+            .getFailureEvents()
+            .getFirst()
+            .errorMessage()
+            .contains("exists expects a path expression such as $.a.b but found: $.a + \"b\""),
+        result.getFailureEvents().getFirst().errorMessage());
+  }
+
+  @Test
   public void testRegexMatch() {
     RecordFleakData inputEvent =
         (RecordFleakData) FleakData.wrap(Map.of("email", "test@example.com", "bad", "notanemail"));

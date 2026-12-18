@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.eval;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -116,6 +117,16 @@ class ExistsFunctionTest extends FeelFunctionTestBase {
     assertTrue(
         e.getMessage() != null && e.getMessage().contains("exists"),
         "unexpected message: " + e.getMessage());
+  }
+
+  @Test
+  void nonPathArgumentMessageKeepsExpressionAsWritten() {
+    Exception e =
+        assertThrows(
+            Exception.class,
+            () -> evaluateExpression("exists($.a + \"b\")", event("{\"a\": \"1\"}")));
+    assertEquals(
+        "exists expects a path expression such as $.a.b but found: $.a + \"b\"", e.getMessage());
   }
 
   @Test
