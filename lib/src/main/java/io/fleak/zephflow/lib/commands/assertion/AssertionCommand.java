@@ -23,6 +23,7 @@ import io.fleak.zephflow.api.structure.BooleanPrimitiveFleakData;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.eval.EvalCommand;
+import io.fleak.zephflow.lib.commands.eval.EvalCommandDto;
 import io.fleak.zephflow.lib.commands.eval.EvalExecutionContext;
 import java.util.List;
 import java.util.Map;
@@ -120,5 +121,20 @@ public class AssertionCommand extends ScalarCommand {
   @Override
   public String commandName() {
     return COMMAND_NAME_ASSERTION;
+  }
+
+  public static boolean isExpressionFilter(OperatorCommand command) {
+    return command instanceof AssertionCommand assertionCommand
+        && !assertionCommand.config().assertion()
+        && !assertionCommand.config().notMatched();
+  }
+
+  public static boolean isNotMatchedFilter(OperatorCommand command) {
+    return command instanceof AssertionCommand assertionCommand
+        && assertionCommand.config().notMatched();
+  }
+
+  private EvalCommandDto.Config config() {
+    return (EvalCommandDto.Config) commandConfig;
   }
 }

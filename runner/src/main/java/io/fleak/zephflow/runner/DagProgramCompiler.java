@@ -183,6 +183,8 @@ final class DagProgramCompiler {
     if (command.getClass() != EvalCommand.class && command.getClass() != AssertionCommand.class) {
       return null;
     }
+    // A not-matched filter has no expression: routing alone decides what it keeps.
+    if (AssertionCommand.isNotMatchedFilter(command)) return null;
     String text = (String) definition.getConfig().get("expression");
     var parser = (EvalExpressionParser) AntlrUtils.parseInput(text, AntlrUtils.GrammarType.EVAL);
     var language = parser.language();
