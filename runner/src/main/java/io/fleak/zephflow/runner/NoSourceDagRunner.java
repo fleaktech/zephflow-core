@@ -38,6 +38,7 @@ import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.FleakErrorText;
 import io.fleak.zephflow.lib.commands.NodeExecutionException;
+import io.fleak.zephflow.lib.commands.assertion.AssertionCommand;
 import io.fleak.zephflow.runner.dag.Dag;
 import io.fleak.zephflow.runner.dag.Edge;
 import io.fleak.zephflow.runner.dag.Node;
@@ -108,6 +109,7 @@ public class NoSourceDagRunner {
 
   @NonNull private final List<Edge> edgesFromSource;
   private final Dag<OperatorCommand> compiledDagWithoutSource;
+  private final Set<String> notMatchedFilterNodeIds;
   private final MetricClientProvider metricClientProvider;
   private final DagRunCounters counters;
   private final boolean useDlq;
@@ -176,6 +178,11 @@ public class NoSourceDagRunner {
       ReentrantLock pipelineLock) {
     this.edgesFromSource = edgesFromSource;
     this.compiledDagWithoutSource = compiledDagWithoutSource;
+    this.notMatchedFilterNodeIds =
+        compiledDagWithoutSource.getNodes().stream()
+            .filter(node -> AssertionCommand.isNotMatchedFilter(node.getNodeContent()))
+            .map(Node::getId)
+            .collect(Collectors.toUnmodifiableSet());
     this.metricClientProvider = metricClientProvider;
     this.counters = counters;
     this.useDlq = useDlq;
@@ -279,6 +286,11 @@ public class NoSourceDagRunner {
       Preconditions.checkArgument(
           compiledDagWithoutSource.upstreamEdges(input.nodeId()).isEmpty(),
           "Bound input must replace all upstream edges: %s",
+          input.nodeId());
+      Preconditions.checkArgument(
+          !notMatchedFilterNodeIds.contains(input.nodeId()),
+          "A not-matched filter keeps only what its sibling filters do not; bind its upstream"
+              + " node instead: %s",
           input.nodeId());
       boolean source =
           boundedDefinition.boundaries().get(input.nodeId())
@@ -536,28 +548,69 @@ public class NoSourceDagRunner {
       counters.increaseOutputEventCounter(events.size(), tags);
       return;
     }
-    for (var e : outgoingEdges) {
-      if (runContext.bounded != null) runContext.bounded.checkpoint();
-      // Failure isolation: a node failure aborts only its own subtree; sibling branches still run.
-      // Recorded failures may trigger the DLQ once the whole run finishes (see run()).
-      // Data isolation relies on the command contract (no in-place mutation of input records), so
-      // fan-out branches safely share the same event objects with no per-branch copy.
-      try {
-        processEvent(e.getTo(), currentNodeId, events, runContext);
-      } catch (NodeExecutionException nee) {
-        if (runContext.bounded != null) throw nee;
-        runContext.dagResult.recordUnidentifiedFailure(
-            nee.getNodeId(), nee.getCommandName(), nee.getMessage(), events.size());
-        Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
-        tags.put(METRIC_TAG_NODE_ID, nee.getNodeId());
-        tags.put(METRIC_TAG_COMMAND_NAME, nee.getCommandName());
-        counters.increaseErrorEventCounter(events.size(), tags);
-        recordProcessingErrorSample(
-            compiledDagWithoutSource.lookupNode(nee.getNodeId()).getNodeContent(),
-            nee.getMessage());
-        log.debug("node {} failed; isolating branch", nee.getNodeId(), nee);
+    Edge notMatchedEdge = null;
+    if (!notMatchedFilterNodeIds.isEmpty()) {
+      for (var e : outgoingEdges) {
+        if (notMatchedFilterNodeIds.contains(e.getTo())) notMatchedEdge = e;
       }
     }
+    if (notMatchedEdge == null) {
+      for (var e : outgoingEdges) {
+        routeToChild(currentNodeId, events, e, runContext);
+      }
+      return;
+    }
+    Set<RecordFleakData> keptBySiblingFilters = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (var e : outgoingEdges) {
+      if (e == notMatchedEdge) continue;
+      List<RecordFleakData> keptOrFailed = routeToChild(currentNodeId, events, e, runContext);
+      if (AssertionCommand.isExpressionFilter(lookupCommand(e.getTo()))) {
+        keptBySiblingFilters.addAll(keptOrFailed);
+      }
+    }
+    List<RecordFleakData> notMatched =
+        events.stream().filter(event -> !keptBySiblingFilters.contains(event)).toList();
+    routeToChild(currentNodeId, notMatched, notMatchedEdge, runContext);
+  }
+
+  private OperatorCommand lookupCommand(String nodeId) {
+    return compiledDagWithoutSource.lookupNode(nodeId).getNodeContent();
+  }
+
+  /**
+   * Returns the events the child kept or failed on; when the child failed as a whole, every event,
+   * since it is unknown which of them it would have kept.
+   */
+  private List<RecordFleakData> routeToChild(
+      String currentNodeId, List<RecordFleakData> events, Edge edge, RunContext runContext) {
+    if (runContext.bounded != null) runContext.bounded.checkpoint();
+    // Failure isolation: a node failure aborts only its own subtree; sibling branches still run.
+    // Recorded failures may trigger the DLQ once the whole run finishes (see run()).
+    // Data isolation relies on the command contract (no in-place mutation of input records), so
+    // fan-out branches safely share the same event objects with no per-branch copy.
+    try {
+      return processEvent(edge.getTo(), currentNodeId, events, runContext);
+    } catch (NodeExecutionException nee) {
+      if (runContext.bounded != null) throw nee;
+      runContext.dagResult.recordUnidentifiedFailure(
+          nee.getNodeId(), nee.getCommandName(), nee.getMessage(), events.size());
+      Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
+      tags.put(METRIC_TAG_NODE_ID, nee.getNodeId());
+      tags.put(METRIC_TAG_COMMAND_NAME, nee.getCommandName());
+      counters.increaseErrorEventCounter(events.size(), tags);
+      recordProcessingErrorSample(
+          compiledDagWithoutSource.lookupNode(nee.getNodeId()).getNodeContent(), nee.getMessage());
+      log.debug("node {} failed; isolating branch", nee.getNodeId(), nee);
+      return events;
+    }
+  }
+
+  private static List<RecordFleakData> keptOrFailed(
+      List<RecordFleakData> output, List<ErrorOutput> failureEvents) {
+    if (failureEvents.isEmpty()) return output;
+    List<RecordFleakData> keptOrFailed = new ArrayList<>(output);
+    failureEvents.forEach(failure -> keptOrFailed.add(failure.inputEvent()));
+    return keptOrFailed;
   }
 
   private void recordProcessingErrorSample(OperatorCommand command, String errorMessage) {
@@ -566,14 +619,13 @@ public class NoSourceDagRunner {
     }
   }
 
-  void processEvent(
+  List<RecordFleakData> processEvent(
       String currentNodeId,
       String upstreamNodeId,
       List<RecordFleakData> events,
       RunContext runContext) {
     if (runContext.bounded != null) {
-      processBoundedEvent(currentNodeId, upstreamNodeId, events, runContext);
-      return;
+      return processBoundedEvent(currentNodeId, upstreamNodeId, events, runContext);
     }
     Node<OperatorCommand> compiledNode = compiledDagWithoutSource.lookupNode(currentNodeId);
     OperatorCommand command = compiledNode.getNodeContent();
@@ -601,7 +653,7 @@ public class NoSourceDagRunner {
 
         routeToDownstream(
             currentNodeId, command.commandName(), result.getOutput(), downstreamEdges, runContext);
-        return;
+        return keptOrFailed(result.getOutput(), result.getFailureEvents());
       }
       if (command instanceof ScalarSinkCommand sinkCommand) {
         // Write to sink
@@ -627,7 +679,7 @@ public class NoSourceDagRunner {
           result.merge(runContext.dagResult.sinkResultMap.get(currentNodeId));
         }
         runContext.dagResult.sinkResultMap.put(currentNodeId, result);
-        return;
+        return events;
       }
     } catch (NodeExecutionException | PipelineTerminatedException e) {
       throw e;
@@ -717,7 +769,7 @@ public class NoSourceDagRunner {
     }
   }
 
-  private void processBoundedEvent(
+  private List<RecordFleakData> processBoundedEvent(
       String nodeId, String upstreamId, List<RecordFleakData> events, RunContext context) {
     BoundedExecution execution = context.bounded;
     execution.checkpoint();
@@ -732,11 +784,12 @@ public class NoSourceDagRunner {
           "Source boundary cannot receive upstream records");
       execution.finish(
           invocation, events.size(), 0, boundary == BoundedDefinition.BoundaryRole.INPUT_ONLY);
-      return;
+      return events;
     }
     OperatorCommand command = compiledDagWithoutSource.lookupNode(nodeId).getNodeContent();
     Invocation previous = execution.enter(invocation);
     List<RecordFleakData> output = null;
+    List<ErrorOutput> failureEvents = List.of();
     try {
       execution.checkpoint();
       if (command instanceof ScalarCommand scalar) {
@@ -761,11 +814,12 @@ public class NoSourceDagRunner {
         }
         execution.errors(invocation, result.getFailureEvents());
         output = result.getOutput();
+        failureEvents = result.getFailureEvents();
         execution.records(invocation, Side.OUTPUT, output);
         if (result.getInvocationFailure() != null) {
           execution.failed(invocation, result.getInvocationFailure());
           execution.finish(invocation, events.size(), output.size(), false);
-          return;
+          return events;
         }
         execution.finish(
             invocation, events.size(), output.size(), result.getFailureEvents().isEmpty());
@@ -795,18 +849,19 @@ public class NoSourceDagRunner {
     } catch (Exception failure) {
       execution.failed(invocation, failure);
       execution.finish(invocation, events.size(), 0, false);
-      return;
+      return events;
     } finally {
       execution.restore(previous);
     }
     execution.checkpoint();
-    if (output != null)
-      routeToDownstream(
-          nodeId,
-          command.commandName(),
-          output,
-          compiledDagWithoutSource.downstreamEdges(nodeId),
-          context);
+    if (output == null) return events;
+    routeToDownstream(
+        nodeId,
+        command.commandName(),
+        output,
+        compiledDagWithoutSource.downstreamEdges(nodeId),
+        context);
+    return keptOrFailed(output, failureEvents);
   }
 
   private void initializeBoundedCommand(
