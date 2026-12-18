@@ -69,7 +69,12 @@ public class AzureBlobSinkCommand extends SimpleSinkCommand<RecordFleakData> {
     AzureBlobSinkDto.Config config = (AzureBlobSinkDto.Config) commandConfig;
     BatchAzureBlobFlusher flusher =
         createFlusher(config, jobContext, counters, metricClientProvider);
-    flusher.initialize();
+    try {
+      flusher.initialize();
+    } catch (RuntimeException | Error failure) {
+      closeAfterFailure(flusher, failure);
+      throw failure;
+    }
 
     return new SinkExecutionContext<>(
         flusher,

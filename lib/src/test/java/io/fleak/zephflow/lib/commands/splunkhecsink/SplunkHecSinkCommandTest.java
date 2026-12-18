@@ -16,8 +16,13 @@ package io.fleak.zephflow.lib.commands.splunkhecsink;
 import static io.fleak.zephflow.lib.utils.JsonUtils.OBJECT_MAPPER;
 import static io.fleak.zephflow.lib.utils.MiscUtils.basicCommandMetricTags;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -35,6 +40,8 @@ import io.fleak.zephflow.api.structure.StringPrimitiveFleakData;
 import io.fleak.zephflow.lib.TestUtils;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
 import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
+import io.fleak.zephflow.lib.dlq.DlqWriter;
+import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import io.fleak.zephflow.lib.serdes.encode.EncodeTestSupport;
 import io.fleak.zephflow.lib.utils.TestHostsResolverProvider;
 import java.io.IOException;
@@ -60,6 +67,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
 
 class SplunkHecSinkCommandTest {
 
@@ -627,6 +635,43 @@ class SplunkHecSinkCommandTest {
         assertSame(initFailure, thrown);
       }
 
+      command(hec, jobContext(false), true, null, new CapturingMetrics()).terminate();
+    }
+  }
+
+  @Test
+  void storeOnWithDlq_flusherInitFailure_closesTheStoreAndTheFlusherWhichOwnsTheDlqWriter()
+      throws Exception {
+    try (StubHec hec = new StubHec()) {
+      DlqWriter dlqWriter = mock(DlqWriter.class);
+      JobContext base = jobContext(false);
+      JobContext withDlq =
+          JobContext.builder()
+              .metricTags(base.getMetricTags())
+              .otherProperties(base.getOtherProperties())
+              .dlqConfig(JobContext.S3DlqConfig.builder().build())
+              .build();
+      IllegalStateException initFailure = new IllegalStateException("flusher init failed");
+      try (MockedStatic<DlqWriterFactory> dlqFactory = mockStatic(DlqWriterFactory.class);
+          MockedConstruction<SplunkHecSinkFlusher> flushers =
+              mockConstruction(
+                  SplunkHecSinkFlusher.class,
+                  (flusher, context) -> doThrow(initFailure).when(flusher).initialize())) {
+        dlqFactory
+            .when(() -> DlqWriterFactory.createDlqWriter(any(), any(), any(), any()))
+            .thenReturn(dlqWriter);
+
+        assertSame(
+            initFailure,
+            assertThrows(
+                IllegalStateException.class,
+                () -> command(hec, withDlq, true, null, new CapturingMetrics())));
+        verify(flushers.constructed().getFirst()).close();
+        verify(dlqWriter).open();
+        verify(dlqWriter, never()).close();
+      }
+
+      // the store dir is free again, so the store was closed too
       command(hec, jobContext(false), true, null, new CapturingMetrics()).terminate();
     }
   }

@@ -214,6 +214,21 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     }
   }
 
+  /**
+   * Closes what start-up already opened when a later start-up step failed, keeping {@code failure}
+   * as the error and any close failure suppressed on it.
+   */
+  protected static void closeAfterFailure(Closeable opened, Throwable failure) {
+    if (opened == null) {
+      return;
+    }
+    try {
+      opened.close();
+    } catch (IOException | RuntimeException closeFailure) {
+      failure.addSuppressed(closeFailure);
+    }
+  }
+
   protected static boolean storeAndForwardEnabled(boolean configFlag, JobContext jobContext) {
     return configFlag
         && !Boolean.TRUE.equals(jobContext.getOtherProperties().get(JobContext.FLAG_TEST_MODE))

@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.commands.sink;
 
 import static io.fleak.zephflow.lib.utils.JsonUtils.loadFleakDataFromJsonResource;
 import static io.fleak.zephflow.lib.utils.MiscUtils.*;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.ArgumentMatchers.any;
@@ -28,6 +29,8 @@ import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.NumberPrimitiveFleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import java.io.Closeable;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -494,5 +497,37 @@ class SimpleSinkCommandTest {
 
     @Override
     public void close() {}
+  }
+
+  @Test
+  void closeAfterFailure_closesWhatWasOpenedAndKeepsTheFailureClean() throws Exception {
+    Closeable opened = mock(Closeable.class);
+    IllegalStateException failure = new IllegalStateException("start failed");
+
+    SimpleSinkCommand.closeAfterFailure(opened, failure);
+
+    verify(opened).close();
+    assertEquals(0, failure.getSuppressed().length);
+  }
+
+  @Test
+  void closeAfterFailure_keepsACloseFailureSuppressedOnTheStartFailure() throws Exception {
+    Closeable opened = mock(Closeable.class);
+    IOException closeFailure = new IOException("close failed");
+    doThrow(closeFailure).when(opened).close();
+    IllegalStateException failure = new IllegalStateException("start failed");
+
+    SimpleSinkCommand.closeAfterFailure(opened, failure);
+
+    assertArrayEquals(new Throwable[] {closeFailure}, failure.getSuppressed());
+  }
+
+  @Test
+  void closeAfterFailure_withNothingOpenedLeavesTheFailureAlone() {
+    IllegalStateException failure = new IllegalStateException("start failed");
+
+    SimpleSinkCommand.closeAfterFailure(null, failure);
+
+    assertEquals(0, failure.getSuppressed().length);
   }
 }

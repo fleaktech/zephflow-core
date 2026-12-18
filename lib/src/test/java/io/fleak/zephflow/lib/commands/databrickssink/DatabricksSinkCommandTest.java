@@ -15,7 +15,15 @@ package io.fleak.zephflow.lib.commands.databrickssink;
 
 import static io.fleak.zephflow.lib.utils.JsonUtils.OBJECT_MAPPER;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
+import com.databricks.sdk.WorkspaceClient;
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
@@ -23,6 +31,9 @@ import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.credentials.DatabricksCredential;
+import io.fleak.zephflow.lib.dlq.DlqWriter;
+import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
+import java.io.Serializable;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -30,6 +41,8 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
 
 class DatabricksSinkCommandTest {
 
@@ -157,6 +170,96 @@ class DatabricksSinkCommandTest {
             LocalDate.of(2023, 7, 10),
             88500.50,
             true));
+  }
+
+  @Test
+  void clientCreationFailure_closesTheOpenedDlqWriter() throws Exception {
+    DlqWriter dlqWriter = mock(DlqWriter.class);
+    IllegalStateException clientFailure = new IllegalStateException("bad workspace host");
+    try (MockedStatic<DlqWriterFactory> dlqFactory = mockStatic(DlqWriterFactory.class);
+        MockedStatic<DatabricksClientFactory> clientFactory =
+            mockStatic(DatabricksClientFactory.class)) {
+      dlqFactory
+          .when(() -> DlqWriterFactory.createDlqWriter(any(), any(), any(), any()))
+          .thenReturn(dlqWriter);
+      clientFactory
+          .when(() -> DatabricksClientFactory.createClient(any()))
+          .thenThrow(clientFailure);
+
+      DatabricksSinkCommand command = commandWithDlq();
+      RuntimeException thrown =
+          assertThrows(
+              RuntimeException.class,
+              () -> command.initialize(new MetricClientProvider.NoopMetricClientProvider()));
+
+      assertSame(clientFailure, thrown);
+      verify(dlqWriter).open();
+      verify(dlqWriter).close();
+    }
+  }
+
+  @Test
+  void flusherInitializeFailure_closesTheFlusherWhichOwnsTheDlqWriter() throws Exception {
+    DlqWriter dlqWriter = mock(DlqWriter.class);
+    IllegalStateException initFailure = new IllegalStateException("flusher init failed");
+    try (MockedStatic<DlqWriterFactory> dlqFactory = mockStatic(DlqWriterFactory.class);
+        MockedStatic<DatabricksClientFactory> clientFactory =
+            mockStatic(DatabricksClientFactory.class);
+        MockedConstruction<BatchDatabricksFlusher> flushers =
+            mockConstruction(
+                BatchDatabricksFlusher.class,
+                (flusher, context) -> doThrow(initFailure).when(flusher).initialize())) {
+      dlqFactory
+          .when(() -> DlqWriterFactory.createDlqWriter(any(), any(), any(), any()))
+          .thenReturn(dlqWriter);
+
+      clientFactory
+          .when(() -> DatabricksClientFactory.createClient(any()))
+          .thenReturn(mock(WorkspaceClient.class));
+
+      DatabricksSinkCommand command = commandWithDlq();
+      RuntimeException thrown =
+          assertThrows(
+              RuntimeException.class,
+              () -> command.initialize(new MetricClientProvider.NoopMetricClientProvider()));
+
+      assertSame(initFailure, thrown);
+      verify(flushers.constructed().getFirst()).close();
+      verify(dlqWriter, never()).close();
+    }
+  }
+
+  private static DatabricksSinkCommand commandWithDlq() {
+    HashMap<String, Serializable> properties = new HashMap<>();
+    properties.put(
+        CREDENTIAL_ID,
+        DatabricksCredential.builder()
+            .host("https://example.cloud.databricks.com")
+            .clientId("client")
+            .clientSecret("secret")
+            .build());
+    properties.put(JobContext.REMOTE_CHECKS_ON_THE_WORKER, new ArrayList<>(List.of("test-node")));
+    JobContext jobContext =
+        JobContext.builder()
+            .otherProperties(properties)
+            .metricTags(Map.of("service", "test", "env", "unit"))
+            .dlqConfig(JobContext.S3DlqConfig.builder().build())
+            .build();
+    DatabricksSinkDto.Config config =
+        DatabricksSinkDto.Config.builder()
+            .databricksCredentialId(CREDENTIAL_ID)
+            .volumePath("/Volumes/test/default/stg_landing_zone")
+            .tableName("test.default.employees")
+            .warehouseId("warehouse")
+            .avroSchema(EMPLOYEES_AVRO_SCHEMA)
+            .batchSize(10)
+            .flushIntervalMillis(5000)
+            .build();
+    DatabricksSinkCommand command =
+        (DatabricksSinkCommand)
+            new DatabricksSinkCommandFactory().createCommand("test-node", jobContext);
+    command.parseAndValidateArg(OBJECT_MAPPER.convertValue(config, new TypeReference<>() {}));
+    return command;
   }
 
   private static Map<String, Object> createEmployee(
