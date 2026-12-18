@@ -99,6 +99,11 @@ public class ExpressionCompiler extends EvalExpressionBaseVisitor<ExpressionNode
     return new CompiledExpression(root);
   }
 
+  public static CompiledExpression compileSubexpression(
+      ParserRuleContext ctx, PythonExecutor pythonExecutor) {
+    return new CompiledExpression(new ExpressionCompiler(pythonExecutor, false).visit(ctx));
+  }
+
   @Override
   public ExpressionNode visit(ParseTree tree) {
     if (!lenient) {

@@ -30,6 +30,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 import lombok.*;
 import org.antlr.v4.runtime.*;
+import org.antlr.v4.runtime.misc.Interval;
 
 /** Created by bolei on 5/23/24 */
 public interface AntlrUtils {
@@ -268,5 +269,12 @@ public interface AntlrUtils {
     private int line;
     private int charPositionInLine;
     private String message;
+  }
+
+  // getText() joins tokens and loses the skipped whitespace, so read the original source span
+  public static String sourceText(ParserRuleContext context) {
+    Token start = context.getStart();
+    Token stop = context.getStop();
+    return start.getInputStream().getText(Interval.of(start.getStartIndex(), stop.getStopIndex()));
   }
 }
