@@ -23,11 +23,9 @@ import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.eval.EvalCommand;
 import io.fleak.zephflow.lib.commands.eval.EvalExecutionContext;
+import io.fleak.zephflow.lib.utils.AntlrUtils;
 import java.util.List;
 import java.util.Map;
-import org.antlr.v4.runtime.ParserRuleContext;
-import org.antlr.v4.runtime.Token;
-import org.antlr.v4.runtime.misc.Interval;
 
 /** Created by bolei on 11/12/24 */
 public class AssertionCommand extends ScalarCommand {
@@ -67,7 +65,7 @@ public class AssertionCommand extends ScalarCommand {
         evalContext.getErrorCounter().increase(callingUserTagAndEventTags);
         throw new IllegalArgumentException(
             "filter expression '"
-                + expressionSourceText(evalContext)
+                + AntlrUtils.sourceText(evalContext.getLanguageContext().expression())
                 + "' failed: "
                 + e.getMessage(),
             e);
@@ -85,15 +83,9 @@ public class AssertionCommand extends ScalarCommand {
     }
     evalContext.getErrorCounter().increase(callingUserTagAndEventTags);
     throw new IllegalArgumentException(
-        "assertion '" + expressionSourceText(evalContext) + "' failed");
-  }
-
-  // getText() joins tokens and loses the skipped whitespace, so read the original source span
-  private static String expressionSourceText(EvalExecutionContext evalContext) {
-    ParserRuleContext expression = evalContext.getLanguageContext().expression();
-    Token start = expression.getStart();
-    Token stop = expression.getStop();
-    return start.getInputStream().getText(Interval.of(start.getStartIndex(), stop.getStopIndex()));
+        "assertion '"
+            + AntlrUtils.sourceText(evalContext.getLanguageContext().expression())
+            + "' failed");
   }
 
   @Override
