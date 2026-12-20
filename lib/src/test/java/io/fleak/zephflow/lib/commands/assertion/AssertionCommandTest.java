@@ -72,12 +72,39 @@ class AssertionCommandTest {
 
     assertEquals(List.of(r0), processResult.getOutput());
     assertEquals(
-        List.of(new ErrorOutput(r1, "assertion '$.foo%2==0' failed")),
+        List.of(new ErrorOutput(r1, "assertion '$.foo %2 == 0' failed")),
         processResult.getFailureEvents());
 
     verify(inputMessageCounter, times(2)).increase(any());
     verify(outputMessageCounter).increase(any());
     verify(errorCounter).increase(any());
+  }
+
+  @Test
+  void assertionFailureMessageKeepsExpressionAsWritten() {
+    assertEquals(
+        "assertion '$.actor != null and $.account != null' failed",
+        failAssertion("$.actor != null and $.account != null"));
+  }
+
+  @Test
+  void assertionFailureMessageKeepsLineBreaksInMultiLineExpression() {
+    assertEquals(
+        "assertion '$.actor != null\n  and $.account != null' failed",
+        failAssertion("\n$.actor != null\n  and $.account != null\n"));
+  }
+
+  private String failAssertion(String expression) {
+    AssertionCommand assertionCommand =
+        (AssertionCommand)
+            new AssertionCommandFactory(true).createCommand("my_node", TestUtils.JOB_CONTEXT);
+    assertionCommand.parseAndValidateArg(Map.of("expression", expression));
+    RecordFleakData record = (RecordFleakData) FleakData.wrap(Map.of("actor", "alice"));
+    assertionCommand.initialize(metricClientProvider);
+    ScalarCommand.ProcessResult processResult =
+        assertionCommand.process(
+            List.of(record), "test_user", assertionCommand.getExecutionContext());
+    return processResult.getFailureEvents().getFirst().errorMessage();
   }
 
   @Test
@@ -152,7 +179,7 @@ class AssertionCommandTest {
     assertTrue(
         errorOutput
             .errorMessage()
-            .startsWith("filter expression 'str_split($.foo,'\\+')' failed: "),
+            .startsWith("filter expression 'str_split($.foo, '\\+')' failed: "),
         errorOutput.errorMessage());
 
     verify(inputMessageCounter, times(1)).increase(any());

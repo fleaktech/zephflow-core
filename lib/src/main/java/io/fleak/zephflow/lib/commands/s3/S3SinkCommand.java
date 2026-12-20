@@ -58,44 +58,49 @@ public class S3SinkCommand extends SimpleSinkCommand<RecordFleakData> {
 
     S3SinkDto.Config config = (S3SinkDto.Config) commandConfig;
     BatchS3Flusher flusher = createS3Flusher(config, jobContext, counters, metricClientProvider);
-    SimpleSinkCommand.SinkMessagePreProcessor<RecordFleakData> messagePreProcessor =
-        new PassThroughMessagePreProcessor();
-    S3DestinationFailureClassifier classifier = new S3DestinationFailureClassifier();
-    SinkStoreForward storeForward =
-        storeAndForwardEnabled(config.isStoreAndForwardEnabled(), jobContext)
-            ? newStoreForward(
-                metricClientProvider,
-                jobContext,
-                config.getLocalStorePath(),
-                config.getLocalStoreMaxBytes(),
-                config.getForwardRetryIntervalMillis(),
-                config.getBatchSize(),
-                ChronicleStoreForward.Config.UNLIMITED_RETRIES,
-                flusher::keepsForReplay)
-            : SinkStoreForward.noop();
-    closeStoreOnFailure(
-        storeForward,
-        () -> {
-          flusher.enableStoreForward(storeForward, classifier);
-          flusher.initialize();
-          storeForward.start(
-              flusher.replayTarget(
-                  messagePreProcessor,
-                  counters.sinkOutputCounter(),
-                  counters.outputSizeCounter(),
-                  counters.sinkErrorCounter(),
-                  counters.errorCounter()));
-        });
+    try {
+      SimpleSinkCommand.SinkMessagePreProcessor<RecordFleakData> messagePreProcessor =
+          new PassThroughMessagePreProcessor();
+      S3DestinationFailureClassifier classifier = new S3DestinationFailureClassifier();
+      SinkStoreForward storeForward =
+          storeAndForwardEnabled(config.isStoreAndForwardEnabled(), jobContext)
+              ? newStoreForward(
+                  metricClientProvider,
+                  jobContext,
+                  config.getLocalStorePath(),
+                  config.getLocalStoreMaxBytes(),
+                  config.getForwardRetryIntervalMillis(),
+                  config.getBatchSize(),
+                  ChronicleStoreForward.Config.UNLIMITED_RETRIES,
+                  flusher::keepsForReplay)
+              : SinkStoreForward.noop();
+      closeStoreOnFailure(
+          storeForward,
+          () -> {
+            flusher.enableStoreForward(storeForward, classifier);
+            flusher.initialize();
+            storeForward.start(
+                flusher.replayTarget(
+                    messagePreProcessor,
+                    counters.sinkOutputCounter(),
+                    counters.outputSizeCounter(),
+                    counters.sinkErrorCounter(),
+                    counters.errorCounter()));
+          });
 
-    return new SinkExecutionContext<>(
-        flusher,
-        messagePreProcessor,
-        storeForward,
-        counters.inputMessageCounter(),
-        counters.errorCounter(),
-        counters.sinkOutputCounter(),
-        counters.outputSizeCounter(),
-        counters.sinkErrorCounter());
+      return new SinkExecutionContext<>(
+          flusher,
+          messagePreProcessor,
+          storeForward,
+          counters.inputMessageCounter(),
+          counters.errorCounter(),
+          counters.sinkOutputCounter(),
+          counters.outputSizeCounter(),
+          counters.sinkErrorCounter());
+    } catch (RuntimeException | Error failure) {
+      closeAfterFailure(flusher, failure);
+      throw failure;
+    }
   }
 
   private BatchS3Flusher createS3Flusher(

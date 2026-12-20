@@ -739,6 +739,11 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     return Optional.of(storeBatch(batch, recordErrors));
   }
 
+  /** Whether a destination failure of a flush goes to the store instead of failing the records. */
+  protected final boolean storesFailuresOnDestinationFailure() {
+    return storesFailures();
+  }
+
   private boolean storesFailures() {
     return boundedHooks == null && storeForward != SinkStoreForward.noop();
   }

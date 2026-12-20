@@ -36,8 +36,9 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A stateless pipeline runs without the pipeline lock, so terminate() closes the commands while a
@@ -51,45 +52,55 @@ class TerminateDuringRunTest {
 
   record Outcome(boolean terminateReturnedWhileHeld, boolean runFinished, String runFailure) {}
 
-  @Test
-  void aRecordInFlightAtAClosedSinkWithDlqReachesTheSourceAsPipelineTerminated() throws Exception {
-    HeldSink sink = new HeldSink();
-    assertEquals(
-        new Outcome(true, true, "PipelineTerminatedException"),
-        terminateWhileHeld(
-            sink.held, runnerOf(List.of(node("sink", sink)), List.of("sink"), true)));
-  }
-
-  @Test
-  void aRecordInFlightAtAClosedSinkWithoutDlqReachesTheSourceAsPipelineTerminated()
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aRecordInFlightAtAClosedSinkWithDlqReachesTheSourceAsPipelineTerminated(boolean compiled)
       throws Exception {
     HeldSink sink = new HeldSink();
     assertEquals(
         new Outcome(true, true, "PipelineTerminatedException"),
         terminateWhileHeld(
-            sink.held, runnerOf(List.of(node("sink", sink)), List.of("sink"), false)));
+            sink.held, runnerOf(compiled, List.of(node("sink", sink)), List.of("sink"), true)));
   }
 
-  @Test
-  void aRecordReachingASourceBranchClosedMeanwhileReachesTheSourceAsPipelineTerminated()
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aRecordInFlightAtAClosedSinkWithoutDlqReachesTheSourceAsPipelineTerminated(boolean compiled)
       throws Exception {
+    HeldSink sink = new HeldSink();
+    assertEquals(
+        new Outcome(true, true, "PipelineTerminatedException"),
+        terminateWhileHeld(
+            sink.held, runnerOf(compiled, List.of(node("sink", sink)), List.of("sink"), false)));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aRecordReachingASourceBranchClosedMeanwhileReachesTheSourceAsPipelineTerminated(
+      boolean compiled) throws Exception {
     HeldPassThrough passThrough = new HeldPassThrough();
     HeldSink sink = new HeldSink();
     sink.held.release.countDown();
     NoSourceDagRunner runner =
         runnerOf(
-            List.of(node("pass", passThrough), node("sink", sink)), List.of("pass", "sink"), true);
+            compiled,
+            List.of(node("pass", passThrough), node("sink", sink)),
+            List.of("pass", "sink"),
+            true);
     assertEquals(
         new Outcome(true, true, "PipelineTerminatedException"),
         terminateWhileHeld(passThrough.held, runner));
   }
 
-  @Test
-  void aRecordFailedByTerminateDoesNotWaitForTheOtherCommandsToClose() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aRecordFailedByTerminateDoesNotWaitForTheOtherCommandsToClose(boolean compiled)
+      throws Exception {
     HeldSink sink = new HeldSink();
     SlowClosingSink slowSink = new SlowClosingSink();
     NoSourceDagRunner runner =
-        runnerOf(List.of(node("sink", sink), node("slow", slowSink)), List.of("sink"), true);
+        runnerOf(
+            compiled, List.of(node("sink", sink), node("slow", slowSink)), List.of("sink"), true);
     AtomicReference<String> runFailure = new AtomicReference<>();
     Thread writer = startRun(runner, runFailure);
     Thread terminator = null;
@@ -152,8 +163,12 @@ class TerminateDuringRunTest {
   }
 
   private static NoSourceDagRunner runnerOf(
-      List<Node<OperatorCommand>> nodes, List<String> fedBySource, boolean useDlq) {
-    return new NoSourceDagRunner(
+      boolean compiled,
+      List<Node<OperatorCommand>> nodes,
+      List<String> fedBySource,
+      boolean useDlq) {
+    return GeneratedCodeProbe.runner(
+        compiled,
         fedBySource.stream().map(id -> Edge.builder().from("source").to(id).build()).toList(),
         new Dag<>(nodes, List.of()),
         mock(MetricClientProvider.class),
