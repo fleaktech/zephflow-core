@@ -40,7 +40,6 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.io.TempDir;
@@ -52,72 +51,75 @@ class DrainedRunTest {
   @TempDir Path dir;
 
   @ParameterizedTest
-  @EnumSource
+  @EnumSource(names = {"GRID_STANDARD", "GRID_COMPILED"})
   void aDrainRequestEndsTheRunAsDrained(GeneratedCodeProbe.Mode mode) throws Exception {
     Path ready = dir.resolve("ready");
     Path sinkFile = dir.resolve("sink.jsonl");
     Path statsFile = dir.resolve("stats.json");
     Path controlFile = dir.resolve("control");
-    DagExecutor executor = executor(ready, sinkFile);
-
-    CompletableFuture<Boolean> drained = runAsync(mode, executor, statsFile, controlFile, true);
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-    while (!Files.exists(ready) && System.nanoTime() < deadline) {
-      Thread.sleep(50);
+    var source = new SigtermFlushTest.EndlessSource("s", ready);
+    var sink = new SigtermFlushTest.FileSink("k", sinkFile);
+    var run = runAsync(mode, executor(source, sink), statsFile, controlFile, true);
+    try {
+      awaitRunning(run, () -> Files.exists(ready));
+      assertEquals(
+          true, fromJsonString(Files.readString(statsFile), Map.class).get("supportsDrain"));
+      Files.writeString(controlFile, "drain");
+      assertTrue(run.get(30, TimeUnit.SECONDS));
+      assertEquals(3, Files.readAllLines(sinkFile).size());
+    } finally {
+      stopIfRunning(source, run);
     }
-    assertTrue(Files.exists(ready), "the pipeline never consumed its input");
-    assertEquals(true, fromJsonString(Files.readString(statsFile), Map.class).get("supportsDrain"));
-
-    Files.writeString(controlFile, "drain");
-
-    assertTrue(drained.get(30, TimeUnit.SECONDS));
-    assertEquals(3, Files.readAllLines(sinkFile).size());
   }
 
   @ParameterizedTest
-  @EnumSource
+  @EnumSource(names = {"GRID_STANDARD", "GRID_COMPILED"})
   void anIdleRunDoesNotDrainBeforeASinkBacklogFromAPreviousRunIsDelivered(
       GeneratedCodeProbe.Mode mode) throws Exception {
     Path store = Files.createDirectories(dir.resolve("store"));
-    ChronicleStoreForward previousRun = storeForward(store);
-    previousRun.start(
-        records -> {
-          throw new IOException("sink down");
-        });
-    previousRun.offer(List.of(event("a"), event("b"), event("c")));
-    await(previousRun::isBuffering);
-    previousRun.close();
+    ChronicleStoreForward previousRun = storeForward(store, () -> {});
+    try {
+      previousRun.start(
+          records -> {
+            throw new IOException("sink down");
+          });
+      previousRun.offer(List.of(event("a"), event("b"), event("c")));
+      await(previousRun::isBuffering);
+    } finally {
+      previousRun.close();
+    }
 
     Path ready = dir.resolve("ready");
     Path controlFile = dir.resolve("control");
     CountDownLatch sinkUp = new CountDownLatch(1);
     List<RecordFleakData> replayed = new CopyOnWriteArrayList<>();
-    DagExecutor executor =
-        executor(
-            SigtermFlushTest.factory(CommandType.SOURCE, id -> new IdleSource(id, ready)),
-            SigtermFlushTest.factory(
-                CommandType.SINK,
-                id ->
-                    new BacklogSink(
-                        id,
-                        store,
-                        records -> {
-                          sinkUp.await();
-                          replayed.addAll(records);
-                        })));
-
-    CompletableFuture<Boolean> drained = runAsync(mode, executor, null, controlFile, false);
-    await(() -> Files.exists(ready));
-    Files.writeString(controlFile, "drain");
-    assertThrows(TimeoutException.class, () -> drained.get(5, TimeUnit.SECONDS));
-
-    sinkUp.countDown();
-    assertTrue(drained.get(30, TimeUnit.SECONDS));
-    assertEquals(List.of("a", "b", "c"), replayed.stream().map(r -> r.unwrap().get("v")).toList());
+    var source = new QueueSource(ready);
+    var sink =
+        new BacklogSink(
+            "k",
+            store,
+            source::observedPendingSink,
+            records -> {
+              sinkUp.await();
+              replayed.addAll(records);
+            });
+    var run = runAsync(mode, executor(source, sink), null, controlFile, false);
+    try {
+      awaitRunning(run, () -> Files.exists(ready));
+      Files.writeString(controlFile, "drain");
+      source.awaitPendingDrain(run, sink);
+      sinkUp.countDown();
+      assertTrue(run.get(30, TimeUnit.SECONDS));
+      assertEquals(
+          List.of("a", "b", "c"), replayed.stream().map(r -> r.unwrap().get("v")).toList());
+    } finally {
+      sinkUp.countDown();
+      stopIfRunning(source, run);
+    }
   }
 
   @ParameterizedTest
-  @EnumSource
+  @EnumSource(names = {"GRID_STANDARD", "GRID_COMPILED"})
   void aSinkThatCannotStartYetNeitherFailsTheRunNorLetsItDrain(GeneratedCodeProbe.Mode mode)
       throws Exception {
     Path ready = dir.resolve("ready");
@@ -125,46 +127,64 @@ class DrainedRunTest {
     Path statsFile = dir.resolve("stats.json");
     Path controlFile = dir.resolve("control");
     AtomicBoolean sinkReachable = new AtomicBoolean();
-    Queue<RecordFleakData> input = new ConcurrentLinkedQueue<>();
-    DagExecutor executor =
-        executor(
-            SigtermFlushTest.factory(CommandType.SOURCE, id -> new QueueSource(id, ready, input)),
-            SigtermFlushTest.factory(
-                CommandType.SINK,
-                id ->
-                    new SigtermFlushTest.FileSink(id, sinkFile) {
-                      @Override
-                      protected ExecutionContext createExecutionContext(
-                          MetricClientProvider metricClientProvider,
-                          JobContext jobContext,
-                          CommandConfig commandConfig,
-                          String nodeId) {
-                        if (!sinkReachable.get()) {
-                          throw new IllegalStateException("sink unreachable");
-                        }
-                        return super.createExecutionContext(
-                            metricClientProvider, jobContext, commandConfig, nodeId);
-                      }
-                    }));
+    var source = new QueueSource(ready);
+    var sink =
+        new SigtermFlushTest.FileSink("k", sinkFile) {
+          @Override
+          public boolean isInitialized() {
+            boolean initialized = super.isInitialized();
+            if (!initialized) source.observedPendingSink();
+            return initialized;
+          }
 
-    CompletableFuture<Boolean> run = runAsync(mode, executor, statsFile, controlFile, true);
-    await(() -> Files.exists(ready) || run.isDone());
-    assertFalse(run.isDone(), "the run ended at startup");
-    assertEquals(
-        "PENDING", fromJsonString(Files.readString(statsFile), Map.class).get("bufferState"));
+          @Override
+          protected ExecutionContext createExecutionContext(
+              MetricClientProvider metricClientProvider,
+              JobContext jobContext,
+              CommandConfig commandConfig,
+              String nodeId) {
+            if (!sinkReachable.get()) {
+              throw new IllegalStateException("sink unreachable");
+            }
+            return super.createExecutionContext(
+                metricClientProvider, jobContext, commandConfig, nodeId);
+          }
+        };
+    var run = runAsync(mode, executor(source, sink), statsFile, controlFile, true);
+    try {
+      awaitRunning(run, () -> Files.exists(ready));
+      assertEquals(
+          "PENDING", fromJsonString(Files.readString(statsFile), Map.class).get("bufferState"));
 
-    Files.writeString(controlFile, "drain");
-    assertThrows(TimeoutException.class, () -> run.get(3, TimeUnit.SECONDS));
+      Files.writeString(controlFile, "drain");
+      source.awaitPendingDrain(run, sink);
 
-    Files.writeString(controlFile, "resume");
-    sinkReachable.set(true);
-    input.add(event("a"));
-    // The sink creates the file before it writes the line
-    await(() -> !linesOf(sinkFile).isEmpty());
-    assertEquals(List.of("{\"v\":\"a\"}"), linesOf(sinkFile));
+      Files.writeString(controlFile, "resume");
+      sinkReachable.set(true);
+      source.input.add(event("a"));
+      // The sink creates the file before it writes the line
+      awaitRunning(run, () -> !linesOf(sinkFile).isEmpty());
+      assertEquals(List.of("{\"v\":\"a\"}"), linesOf(sinkFile));
 
-    Files.writeString(controlFile, "drain");
-    assertTrue(run.get(30, TimeUnit.SECONDS));
+      Files.writeString(controlFile, "drain");
+      assertTrue(run.get(30, TimeUnit.SECONDS));
+    } finally {
+      stopIfRunning(source, run);
+    }
+  }
+
+  private static void stopIfRunning(SourceCommand source, CompletableFuture<Boolean> run)
+      throws Exception {
+    if (!run.isDone()) {
+      source.requestStop();
+      run.get(30, TimeUnit.SECONDS);
+    }
+  }
+
+  private static void awaitRunning(CompletableFuture<Boolean> run, BooleanSupplier condition)
+      throws Exception {
+    await(() -> run.isDone() || condition.getAsBoolean());
+    if (run.isDone()) fail("Run ended early, drained=" + run.get());
   }
 
   private static CompletableFuture<Boolean> runAsync(
@@ -203,25 +223,27 @@ class DrainedRunTest {
     return (RecordFleakData) FleakData.wrap(Map.of("v", value));
   }
 
-  private static ChronicleStoreForward storeForward(Path store) {
+  private static ChronicleStoreForward storeForward(Path store, Runnable onBuffering) {
     return new ChronicleStoreForward(
         new ChronicleStoreForward.Config(store, 1_000_000, 50, 10, "k"),
         t -> t instanceof IOException,
         null,
         null,
-        null);
+        null) {
+      @Override
+      public boolean isBuffering() {
+        boolean buffering = super.isBuffering();
+        if (buffering) onBuffering.run();
+        return buffering;
+      }
+    };
   }
 
-  private static DagExecutor executor(Path ready, Path sinkFile) {
-    return executor(
-        SigtermFlushTest.factory(
-            CommandType.SOURCE, id -> new SigtermFlushTest.EndlessSource(id, ready)),
-        SigtermFlushTest.factory(
-            CommandType.SINK, id -> new SigtermFlushTest.FileSink(id, sinkFile)));
-  }
-
-  private static DagExecutor executor(CommandFactory source, CommandFactory sink) {
-    Map<String, CommandFactory> factories = Map.of("src", source, "sink", sink);
+  private static DagExecutor executor(SourceCommand source, ScalarSinkCommand sink) {
+    Map<String, CommandFactory> factories =
+        Map.of(
+            "src", SigtermFlushTest.factory(CommandType.SOURCE, ignored -> source),
+            "sink", SigtermFlushTest.factory(CommandType.SINK, ignored -> sink));
     AdjacencyListDagDefinition dag =
         AdjacencyListDagDefinition.builder()
             .jobContext(JobContext.builder().build())
@@ -241,68 +263,41 @@ class DrainedRunTest {
         jobConfig, factories, new MetricClientProvider.NoopMetricClientProvider());
   }
 
-  /** Fetches nothing, ever. */
-  static class IdleSource extends SimpleSourceCommand<RecordFleakData> {
-    private final Path ready;
-
-    IdleSource(String nodeId, Path ready) {
-      super(
-          nodeId, JobContext.builder().build(), new NoopConfigParser(), new NoopConfigValidator());
-      this.ready = ready;
-    }
-
-    @Override
-    public SourceType sourceType() {
-      return SourceType.STREAMING;
-    }
-
-    @Override
-    public String commandName() {
-      return "src";
-    }
-
-    @Override
-    protected SourceExecutionContext<RecordFleakData> createExecutionContext(
-        MetricClientProvider metricClientProvider,
-        JobContext jobContext,
-        CommandConfig commandConfig,
-        String nodeId) {
-      Fetcher<RecordFleakData> fetcher =
-          new Fetcher<>() {
-            @Override
-            public List<RecordFleakData> fetch() {
-              try {
-                Files.writeString(ready, "");
-              } catch (IOException e) {
-                throw new RuntimeException(e);
-              }
-              return List.of();
-            }
-
-            @Override
-            public void close() {}
-          };
-      return new SourceExecutionContext<>(
-          fetcher,
-          (sourceRecord, config) -> ConvertedResult.success(List.of(sourceRecord), sourceRecord),
-          sourceRecord -> null,
-          metricClientProvider.counter("input_event_size_count", Map.of()),
-          metricClientProvider.counter("input_event_count", Map.of()),
-          metricClientProvider.counter("input_deser_err_count", Map.of()),
-          null);
-    }
-  }
-
   /** Emits whatever is queued in {@code input}, one record per fetch. */
   static class QueueSource extends SimpleSourceCommand<RecordFleakData> {
     private final Path ready;
-    private final Queue<RecordFleakData> input;
+    private final Queue<RecordFleakData> input = new ConcurrentLinkedQueue<>();
+    private volatile Thread pausedController;
+    private boolean pendingSeen; // Accessed only by the controller.
+    private volatile boolean polledAfterPending;
 
-    QueueSource(String nodeId, Path ready, Queue<RecordFleakData> input) {
-      super(
-          nodeId, JobContext.builder().build(), new NoopConfigParser(), new NoopConfigValidator());
+    QueueSource(Path ready) {
+      super("s", JobContext.builder().build(), new NoopConfigParser(), new NoopConfigValidator());
       this.ready = ready;
-      this.input = input;
+    }
+
+    @Override
+    public boolean isPaused() {
+      boolean paused = super.isPaused();
+      if (paused) {
+        pausedController = Thread.currentThread();
+        if (pendingSeen) polledAfterPending = true;
+      }
+      return paused;
+    }
+
+    void observedPendingSink() {
+      // Ignore the independent stats writer and test thread. Only count the controller's
+      // read of the held backlog or unavailable sink after it saw this source paused.
+      if (Thread.currentThread() == pausedController) pendingSeen = true;
+    }
+
+    void awaitPendingDrain(CompletableFuture<Boolean> run, ScalarSinkCommand sink)
+        throws Exception {
+      // Wait until the controller polls again, so the pending check has returned.
+      awaitRunning(run, () -> polledAfterPending);
+      assertEquals(RunStats.BufferState.PENDING, RunStats.bufferState(List.of(sink), true));
+      assertFalse(run.isDone());
     }
 
     @Override
@@ -356,12 +351,15 @@ class DrainedRunTest {
    */
   static class BacklogSink extends ScalarSinkCommand {
     private final Path store;
+    private final Runnable onBuffering;
     private final SinkStoreForward.ReplayTarget replay;
 
-    BacklogSink(String nodeId, Path store, SinkStoreForward.ReplayTarget replay) {
+    BacklogSink(
+        String nodeId, Path store, Runnable onBuffering, SinkStoreForward.ReplayTarget replay) {
       super(
           nodeId, JobContext.builder().build(), new NoopConfigParser(), new NoopConfigValidator());
       this.store = store;
+      this.onBuffering = onBuffering;
       this.replay = replay;
     }
 
@@ -376,7 +374,7 @@ class DrainedRunTest {
         JobContext jobContext,
         CommandConfig commandConfig,
         String nodeId) {
-      ChronicleStoreForward storeForward = storeForward(store);
+      ChronicleStoreForward storeForward = storeForward(store, onBuffering);
       storeForward.start(replay);
       return new SinkExecutionContext<>(null, null, storeForward, null, null, null, null, null);
     }

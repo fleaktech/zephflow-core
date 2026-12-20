@@ -24,6 +24,12 @@ import java.util.concurrent.CopyOnWriteArrayList;
 /** A store that accepts connections and reads every request byte, and never answers. */
 final class HungS3Server implements AutoCloseable {
   private final ServerSocketChannel server;
+  private volatile boolean receivedRequest;
+
+  boolean receivedRequest() {
+    return receivedRequest;
+  }
+
   private final List<SocketChannel> connections = new CopyOnWriteArrayList<>();
 
   HungS3Server() throws IOException {
@@ -59,10 +65,11 @@ final class HungS3Server implements AutoCloseable {
     }
   }
 
-  private static void readForever(SocketChannel connection) {
+  private void readForever(SocketChannel connection) {
     ByteBuffer buffer = ByteBuffer.allocate(64 * 1024);
     try {
       while (connection.read(buffer) >= 0) {
+        if (buffer.position() > 0) receivedRequest = true;
         buffer.clear();
       }
     } catch (IOException closed) {
