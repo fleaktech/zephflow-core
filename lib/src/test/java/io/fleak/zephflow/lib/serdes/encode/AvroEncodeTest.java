@@ -195,6 +195,13 @@ class AvroEncodeTest {
   }
 
   @Test
+  void aRecordThatFitsTheSchemaPassesValidation() throws Exception {
+    EncodingCompiler.fileWriter(avro(SCHEMA), S3)
+        .validateRecord(
+            json("{\"id\":1,\"name\":\"a\",\"tags\":[],\"level\":\"INFO\",\"attrs\":{}}"));
+  }
+
+  @Test
   void aNullRecordFails() {
     BlobFileWriter<RecordFleakData> writer = EncodingCompiler.fileWriter(avro(SCHEMA), S3);
     assertEquals(
@@ -223,6 +230,24 @@ class AvroEncodeTest {
             S3,
             "{\"format\":{\"type\":\"avro\",\"container\":\"ocf\"}}",
             "s3sink: avro option schema is required when writing",
+            ConfigurationPath.of("format", "schema")),
+        Arguments.of(
+            S3,
+            "{\"format\":{\"type\":\"avro\",\"container\":\"ocf\",\"schema\":null}}",
+            "s3sink: avro option schema is required when writing",
+            ConfigurationPath.of("format", "schema")),
+        Arguments.of(
+            S3,
+            "{\"format\":{\"type\":\"avro\",\"container\":\"ocf\",\"schema\":5}}",
+            "s3sink: avro option schema must be an avro record schema, as a JSON object or a"
+                + " string holding one",
+            ConfigurationPath.of("format", "schema")),
+        Arguments.of(
+            S3,
+            "{\"format\":{\"type\":\"avro\",\"container\":\"ocf\",\"schema\":"
+                + "{\"type\":\"enum\",\"name\":\"e\",\"symbols\":[\"A\"]}}}",
+            "s3sink: avro option schema is not a valid avro record schema: the top-level type is"
+                + " enum, not record",
             ConfigurationPath.of("format", "schema")),
         Arguments.of(
             S3,

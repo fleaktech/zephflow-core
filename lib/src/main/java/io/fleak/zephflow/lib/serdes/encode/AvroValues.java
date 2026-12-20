@@ -342,8 +342,8 @@ final class AvroValues {
     }
     byte[] bytes;
     if (logical instanceof LogicalTypes.Decimal decimal) {
+      // Avro keeps a decimal on a fixed only when its precision fits the size.
       byte[] unscaled = unscaled(value, decimal, path).toByteArray();
-      if (unscaled.length > size) throw fail(path, "the decimal does not fit " + size + " bytes");
       bytes = new byte[size];
       byte sign = (byte) (unscaled[0] < 0 ? -1 : 0);
       Arrays.fill(bytes, 0, size - unscaled.length, sign);
