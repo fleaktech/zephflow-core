@@ -31,18 +31,22 @@ public class GrokUtils {
   private static final long WATCHDOG_CHECK_INTERVAL_MILLIS = 100;
   private static final int EXPANSION_ATTEMPTS_TOLERATING_ONE_JVM_STALL = 2;
 
+  // A failed search restarts the segment loop at every separator of a long path, so an unbounded
+  // loop rescans the rest of the path from each start: quadratic in the number of separators.
+  // Capping the loop keeps each start bounded; only paths of more segments match differently.
+  private static final int MAX_PATH_SEGMENTS = 64;
+
   // The built-in definition nests "+" inside "*" inside "+", which is exponential on a failed
   // match. This one matches the same text in the same backtracking order, but has no numbered
-  // capture groups, is still quadratic in the number of slashes when searching, and is slower on
-  // a path segment of several megabytes.
+  // capture groups and is slower on a path segment of several megabytes.
   private static final String UNIXPATH_WITHOUT_NESTED_QUANTIFIER =
-      "(?:/(?:[\\w_%!$@:.,+~-]|\\\\.)*)+";
+      "(?:/(?:[\\w_%!$@:.,+~-]|\\\\.)*){1," + MAX_PATH_SEGMENTS + "}";
 
   // In %{PATH} the built-in "[A-Za-z]+:" prefix rescans the rest of a letter run from every start
   // position of a failed search, which is quadratic in the run length. Bounding the prefix keeps
   // each start constant-time; only a prefix longer than the bound matches differently.
   private static final String WINPATH_WITH_BOUNDED_PREFIX =
-      "(?>[A-Za-z]{1,32}:|\\\\)(?:\\\\[^\\\\?*]*)+";
+      "(?>[A-Za-z]{1,32}:|\\\\)(?:\\\\[^\\\\?*]*){1," + MAX_PATH_SEGMENTS + "}";
 
   private static final Map<String, String> PATTERN_BANK = buildPatternBank();
 
