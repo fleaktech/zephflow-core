@@ -56,6 +56,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
+import org.apache.avro.Schema;
 import org.apache.commons.csv.CSVFormat;
 
 /**
@@ -90,6 +91,7 @@ public final class EncodingCompiler {
           };
       case Parquet parquet ->
           throw new IllegalStateException("parquet is refused for one record per unit");
+      case Avro avro -> throw new IllegalStateException("avro is refused for one record per unit");
     };
   }
 
@@ -105,14 +107,17 @@ public final class EncodingCompiler {
       case Text(UnitWriter writer, String extension, boolean gzip) ->
           new TextFileWriter(writer, extension, gzip);
       case Parquet(Map<String, Object> avroSchema) -> new ParquetBlobFileWriter(avroSchema);
+      case Avro(Schema schema) -> new AvroFileWriter(schema);
     };
   }
 
-  private sealed interface Plan permits Text, Parquet {}
+  private sealed interface Plan permits Text, Parquet, Avro {}
 
   private record Text(UnitWriter writer, String extension, boolean gzip) implements Plan {}
 
   private record Parquet(Map<String, Object> avroSchema) implements Plan {}
+
+  private record Avro(Schema schema) implements Plan {}
 
   private static Plan compile(EncodingConfig config, WriterCapability capability) {
     FormatConfig format = config.format();
@@ -128,7 +133,7 @@ public final class EncodingCompiler {
       case KvFormatConfig kv -> kv(kv, config, capability);
       case ParquetFormatConfig parquet -> parquet(parquet, config, capability);
       case AutoFormatConfig f -> throw unwritable(capability, f);
-      case AvroFormatConfig f -> throw unwritable(capability, f);
+      case AvroFormatConfig avro -> avro(avro, config, capability);
       case OtlpFormatConfig f -> throw unwritable(capability, f);
       case ProtobufFormatConfig f -> throw unwritable(capability, f);
       case TextFormatConfig text -> text(text, config, capability);
@@ -497,5 +502,49 @@ public final class EncodingCompiler {
               + " compression.");
     }
     return new Parquet(ParquetSchema.parse(sink, parquet.schema()));
+  }
+
+  private static Plan avro(
+      AvroFormatConfig avro, EncodingConfig config, WriterCapability capability) {
+    String sink = capability.sink();
+    requireFormat(capability, avro);
+    if (capability.unit() == Unit.ONE_RECORD) {
+      throw at(
+          of("format", "type"),
+          new IllegalArgumentException(
+              sink
+                  + ": an avro object container file holds many records per unit and "
+                  + sink
+                  + " writes one record per unit"),
+          "Avro requires a sink that writes many records per unit.");
+    }
+    if (avro.container() == null) {
+      throw at(
+          of("format", "container"),
+          new IllegalArgumentException(
+              sink + ": avro format needs a container; use ocf when writing"),
+          "Avro container is required; use ocf when writing.");
+    }
+    if (avro.container() == AvroFormatConfig.Container.DATUM) {
+      throw at(
+          of("format", "container"),
+          new IllegalArgumentException(
+              sink
+                  + ": avro container datum holds one record and "
+                  + sink
+                  + " writes files of many records; use container ocf"),
+          "Avro container datum holds one record; use ocf when writing files.");
+    }
+    if (gzipped(config.compression(), capability)) {
+      throw at(
+          of("compression"),
+          new IllegalArgumentException(
+              sink
+                  + ": avro cannot be combined with compression; an object container file"
+                  + " compresses its own blocks"),
+          "Avro cannot be combined with outer compression; an object container file compresses"
+              + " its own blocks.");
+    }
+    return new Avro(AvroWriterSchema.parse(sink, avro.schema()));
   }
 }
