@@ -25,6 +25,7 @@ import io.fleak.zephflow.lib.credentials.ApiKeyCredential;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import io.fleak.zephflow.lib.utils.TrustAllManager;
+import java.io.Closeable;
 import java.io.IOException;
 import java.net.Proxy;
 import java.net.ProxySelector;
@@ -86,61 +87,71 @@ public class SplunkHecSinkCommand extends SimpleSinkCommand<SplunkHecOutboundEve
 
     int batchSize =
         config.getBatchSize() != null ? config.getBatchSize() : SplunkHecSinkDto.DEFAULT_BATCH_SIZE;
-    SplunkHecSinkFlusher flusher =
-        new SplunkHecSinkFlusher(
-            config.getHecUrl(),
-            hecToken,
-            httpClient,
-            batchSize,
-            FLUSH_INTERVAL_MS,
-            createDlqWriter(
-                jobContext,
-                metricClientProvider,
-                basicCommandMetricTags(jobContext.getMetricTags(), commandName(), nodeId)),
+    DlqWriter dlqWriter =
+        createDlqWriter(
             jobContext,
-            nodeId,
-            counters.sinkOutputCounter(),
-            counters.outputSizeCounter(),
-            counters.sinkErrorCounter());
-    SimpleSinkCommand.SinkMessagePreProcessor<SplunkHecOutboundEvent> messagePreProcessor =
-        SplunkHecSinkMessageProcessor.fromConfig(config);
+            metricClientProvider,
+            basicCommandMetricTags(jobContext.getMetricTags(), commandName(), nodeId));
+    // the flusher, once built, owns the DLQ writer and closes it
+    Closeable opened = dlqWriter;
+    try {
+      SplunkHecSinkFlusher flusher =
+          new SplunkHecSinkFlusher(
+              config.getHecUrl(),
+              hecToken,
+              httpClient,
+              batchSize,
+              FLUSH_INTERVAL_MS,
+              dlqWriter,
+              jobContext,
+              nodeId,
+              counters.sinkOutputCounter(),
+              counters.outputSizeCounter(),
+              counters.sinkErrorCounter());
+      opened = flusher;
+      SimpleSinkCommand.SinkMessagePreProcessor<SplunkHecOutboundEvent> messagePreProcessor =
+          SplunkHecSinkMessageProcessor.fromConfig(config);
 
-    HecDestinationFailureClassifier classifier = new HecDestinationFailureClassifier();
-    SinkStoreForward storeForward =
-        storeAndForwardEnabled(config.isStoreAndForwardEnabled(), jobContext)
-            ? newStoreForward(
-                metricClientProvider,
-                jobContext,
-                config.getLocalStorePath(),
-                config.getLocalStoreMaxBytes(),
-                config.getForwardRetryIntervalMillis(),
-                batchSize,
-                ChronicleStoreForward.Config.UNLIMITED_RETRIES,
-                flusher::keepsForReplay)
-            : SinkStoreForward.noop();
-    closeStoreOnFailure(
-        storeForward,
-        () -> {
-          flusher.enableStoreForward(storeForward, classifier);
-          flusher.initialize();
-          storeForward.start(
-              flusher.replayTarget(
-                  messagePreProcessor,
-                  counters.sinkOutputCounter(),
-                  counters.outputSizeCounter(),
-                  counters.sinkErrorCounter(),
-                  counters.errorCounter()));
-        });
+      HecDestinationFailureClassifier classifier = new HecDestinationFailureClassifier();
+      SinkStoreForward storeForward =
+          storeAndForwardEnabled(config.isStoreAndForwardEnabled(), jobContext)
+              ? newStoreForward(
+                  metricClientProvider,
+                  jobContext,
+                  config.getLocalStorePath(),
+                  config.getLocalStoreMaxBytes(),
+                  config.getForwardRetryIntervalMillis(),
+                  batchSize,
+                  ChronicleStoreForward.Config.UNLIMITED_RETRIES,
+                  flusher::keepsForReplay)
+              : SinkStoreForward.noop();
+      closeStoreOnFailure(
+          storeForward,
+          () -> {
+            flusher.enableStoreForward(storeForward, classifier);
+            flusher.initialize();
+            storeForward.start(
+                flusher.replayTarget(
+                    messagePreProcessor,
+                    counters.sinkOutputCounter(),
+                    counters.outputSizeCounter(),
+                    counters.sinkErrorCounter(),
+                    counters.errorCounter()));
+          });
 
-    return new SinkExecutionContext<>(
-        flusher,
-        messagePreProcessor,
-        storeForward,
-        counters.inputMessageCounter(),
-        counters.errorCounter(),
-        counters.sinkOutputCounter(),
-        counters.outputSizeCounter(),
-        counters.sinkErrorCounter());
+      return new SinkExecutionContext<>(
+          flusher,
+          messagePreProcessor,
+          storeForward,
+          counters.inputMessageCounter(),
+          counters.errorCounter(),
+          counters.sinkOutputCounter(),
+          counters.outputSizeCounter(),
+          counters.sinkErrorCounter());
+    } catch (RuntimeException | Error failure) {
+      closeAfterFailure(opened, failure);
+      throw failure;
+    }
   }
 
   private static DlqWriter createDlqWriter(

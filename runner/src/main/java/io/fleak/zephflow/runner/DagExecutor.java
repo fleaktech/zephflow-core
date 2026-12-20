@@ -28,6 +28,8 @@ import io.fleak.zephflow.runner.dag.Node;
 import io.fleak.zephflow.runner.spi.CommandProvider;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
@@ -119,8 +121,10 @@ public record DagExecutor(
     String sourceNodeId = entryNode.getId();
     Dag<OperatorCommand> subDagWithoutSource = entryNodesDagAndRest.getValue();
     DagRunCounters counters = createCounters();
+    DagProgram program = prepareProgram(sourceNodeId, edgesFromSource, subDagWithoutSource);
     NoSourceDagRunner noSourceDagRunner =
         new NoSourceDagRunner(
+            program,
             edgesFromSource,
             subDagWithoutSource,
             metricClientProvider,
@@ -215,6 +219,54 @@ public record DagExecutor(
       }
     }
     return drainControl.state() == RunStats.DrainState.DRAINED;
+  }
+
+  // Only the optional stage can fall back. Keep validation, initialization and all I/O outside it.
+  private DagProgram prepareProgram(
+      String sourceId, List<Edge> sourceEdges, Dag<OperatorCommand> dag)
+      throws InterruptedException {
+    if (!"grid".equals(jobConfig.getService())) return null;
+    var definition = jobConfig.getDagDefinition();
+    if (!definition.isCompiledDagEnabled() || definition.getJobContext().isBoundedExecution()) {
+      log.info("DAG execution mode=standard");
+      return null;
+    }
+
+    checkInterrupted();
+    long started = System.nanoTime();
+    DagProgram program;
+    try {
+      program = DagProgramCompiler.compile(sourceId, sourceEdges, dag, definition.getDag());
+    } catch (CancellationException | PipelineTerminatedException cancelled) {
+      throw cancelled;
+    } catch (Exception | LinkageError failure) {
+      checkInterrupted();
+      String reason =
+          switch (failure) {
+            case DagProgramCompiler.LimitExceeded ignored -> "generation_limit";
+            case UnsupportedOperationException ignored -> "compiler_unavailable";
+            case LinkageError ignored -> "linkage_failure";
+            case ReflectiveOperationException ignored -> "binding_failure";
+            case IllegalArgumentException ignored -> "generation_rejected";
+            default -> "preparation_failed";
+          };
+      log.warn(
+          "DAG execution mode=standard fallback=true reason={} generationMs={}",
+          reason,
+          TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+      return null;
+    }
+    checkInterrupted();
+    log.info(
+        "DAG execution mode=compiled specialized={} ordinary={} generationMs={}",
+        program.specialized(),
+        dag.getNodes().size() - program.specialized(),
+        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+    return program;
+  }
+
+  private static void checkInterrupted() throws InterruptedException {
+    if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
   }
 
   static void applyLogLevel(JobContext jobContext) {

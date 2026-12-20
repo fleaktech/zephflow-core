@@ -43,30 +43,24 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class DrainedRunTest {
 
   @TempDir Path dir;
 
-  @Test
-  void aDrainRequestEndsTheRunAsDrained() throws Exception {
+  @ParameterizedTest
+  @EnumSource
+  void aDrainRequestEndsTheRunAsDrained(GeneratedCodeProbe.Mode mode) throws Exception {
     Path ready = dir.resolve("ready");
     Path sinkFile = dir.resolve("sink.jsonl");
     Path statsFile = dir.resolve("stats.json");
     Path controlFile = dir.resolve("control");
     DagExecutor executor = executor(ready, sinkFile);
 
-    CompletableFuture<Boolean> drained =
-        CompletableFuture.supplyAsync(
-            () -> {
-              try {
-                return executor.executeDagWithRunFiles(statsFile, controlFile);
-              } catch (Exception e) {
-                throw new RuntimeException(e);
-              }
-            });
+    CompletableFuture<Boolean> drained = runAsync(mode, executor, statsFile, controlFile, true);
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
     while (!Files.exists(ready) && System.nanoTime() < deadline) {
       Thread.sleep(50);
@@ -80,8 +74,10 @@ class DrainedRunTest {
     assertEquals(3, Files.readAllLines(sinkFile).size());
   }
 
-  @Test
-  void anIdleRunDoesNotDrainBeforeASinkBacklogFromAPreviousRunIsDelivered() throws Exception {
+  @ParameterizedTest
+  @EnumSource
+  void anIdleRunDoesNotDrainBeforeASinkBacklogFromAPreviousRunIsDelivered(
+      GeneratedCodeProbe.Mode mode) throws Exception {
     Path store = Files.createDirectories(dir.resolve("store"));
     ChronicleStoreForward previousRun = storeForward(store);
     previousRun.start(
@@ -110,7 +106,7 @@ class DrainedRunTest {
                           replayed.addAll(records);
                         })));
 
-    CompletableFuture<Boolean> drained = runAsync(executor, null, controlFile);
+    CompletableFuture<Boolean> drained = runAsync(mode, executor, null, controlFile, false);
     await(() -> Files.exists(ready));
     Files.writeString(controlFile, "drain");
     assertThrows(TimeoutException.class, () -> drained.get(5, TimeUnit.SECONDS));
@@ -120,8 +116,10 @@ class DrainedRunTest {
     assertEquals(List.of("a", "b", "c"), replayed.stream().map(r -> r.unwrap().get("v")).toList());
   }
 
-  @Test
-  void aSinkThatCannotStartYetNeitherFailsTheRunNorLetsItDrain() throws Exception {
+  @ParameterizedTest
+  @EnumSource
+  void aSinkThatCannotStartYetNeitherFailsTheRunNorLetsItDrain(GeneratedCodeProbe.Mode mode)
+      throws Exception {
     Path ready = dir.resolve("ready");
     Path sinkFile = dir.resolve("sink.jsonl");
     Path statsFile = dir.resolve("stats.json");
@@ -149,7 +147,7 @@ class DrainedRunTest {
                       }
                     }));
 
-    CompletableFuture<Boolean> run = runAsync(executor, statsFile, controlFile);
+    CompletableFuture<Boolean> run = runAsync(mode, executor, statsFile, controlFile, true);
     await(() -> Files.exists(ready) || run.isDone());
     assertFalse(run.isDone(), "the run ended at startup");
     assertEquals(
@@ -170,11 +168,15 @@ class DrainedRunTest {
   }
 
   private static CompletableFuture<Boolean> runAsync(
-      DagExecutor executor, Path statsFile, Path controlFile) {
+      GeneratedCodeProbe.Mode mode,
+      DagExecutor executor,
+      Path statsFile,
+      Path controlFile,
+      boolean expectsInput) {
     return CompletableFuture.supplyAsync(
         () -> {
           try {
-            return executor.executeDagWithRunFiles(statsFile, controlFile);
+            return mode.execute(executor, statsFile, controlFile, expectsInput);
           } catch (Exception e) {
             throw new RuntimeException(e);
           }

@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.commands.azureblobsink;
 
 import static io.fleak.zephflow.lib.TestUtils.JOB_CONTEXT;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
 
@@ -25,9 +26,13 @@ import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.lib.azure.AzureClientFactory;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
+import io.fleak.zephflow.lib.dlq.DlqWriter;
+import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import java.util.HashMap;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
 
 /** Which Azure client the sink builds, and how it names blobs. */
 class AzureBlobSinkCommandTest {
@@ -61,6 +66,48 @@ class AzureBlobSinkCommandTest {
                 factory(),
                 jobContext,
                 Map.of("containerName", "logs", "credentialId", "cred1", "encoding", JSON_LINES)));
+  }
+
+  @Test
+  void flusherInitializeFailure_closesTheFlusherWhichOwnsTheDlqWriter() throws Exception {
+    DlqWriter dlqWriter = mock(DlqWriter.class);
+    IllegalStateException initFailure = new IllegalStateException("no temp directory");
+    JobContext jobContext =
+        JobContext.builder()
+            .metricTags(JOB_CONTEXT.getMetricTags())
+            .dlqConfig(JobContext.S3DlqConfig.builder().build())
+            .otherProperties(
+                new HashMap<>(
+                    Map.of("cred1", new UsernamePasswordCredential("principal", "secret"))))
+            .build();
+    try (MockedStatic<DlqWriterFactory> dlqFactory = mockStatic(DlqWriterFactory.class);
+        MockedConstruction<BatchAzureBlobFlusher> flushers =
+            mockConstruction(
+                BatchAzureBlobFlusher.class,
+                (flusher, context) -> doThrow(initFailure).when(flusher).initialize())) {
+      dlqFactory
+          .when(() -> DlqWriterFactory.createDlqWriter(any(), any(), any(), any()))
+          .thenReturn(dlqWriter);
+
+      RuntimeException thrown =
+          assertThrows(
+              RuntimeException.class,
+              () ->
+                  run(
+                      factory(),
+                      jobContext,
+                      Map.of(
+                          "containerName",
+                          "logs",
+                          "credentialId",
+                          "cred1",
+                          "encoding",
+                          JSON_LINES)));
+
+      assertSame(initFailure, thrown);
+      verify(flushers.constructed().getFirst()).close();
+      verify(dlqWriter, never()).close();
+    }
   }
 
   @Test

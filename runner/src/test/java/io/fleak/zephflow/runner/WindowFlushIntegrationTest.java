@@ -42,7 +42,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** End-to-end coverage of the runner injecting window-flush output into the DAG. */
 class WindowFlushIntegrationTest {
@@ -63,14 +64,15 @@ class WindowFlushIntegrationTest {
   }
 
   private static NoSourceDagRunner buildRunner(
-      WindowCountCommand winCmd, CapturingSinkCommand sink) {
+      WindowCountCommand winCmd, CapturingSinkCommand sink, boolean compiled) {
     Node<OperatorCommand> winNode =
         Node.<OperatorCommand>builder().id(WIN).nodeContent(winCmd).build();
     Node<OperatorCommand> sinkNode =
         Node.<OperatorCommand>builder().id(SINK).nodeContent(sink).build();
     Dag<OperatorCommand> dag =
         new Dag<>(List.of(winNode, sinkNode), List.of(Edge.builder().from(WIN).to(SINK).build()));
-    return new NoSourceDagRunner(
+    return GeneratedCodeProbe.runner(
+        compiled,
         List.of(Edge.builder().from(SOURCE).to(WIN).build()),
         dag,
         mock(MetricClientProvider.class),
@@ -78,12 +80,13 @@ class WindowFlushIntegrationTest {
         false);
   }
 
-  @Test
-  void terminate_finalFlushRoutesRemainingWindowsToSink() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void terminate_finalFlushRoutesRemainingWindowsToSink(boolean compiled) {
     // Never fires on its own, so windows only leave via the final flush on terminate().
     WindowCountCommand winCmd = new WindowCountCommand(WIN, Long.MAX_VALUE, Long.MAX_VALUE);
     CapturingSinkCommand sink = new CapturingSinkCommand(SINK, null);
-    NoSourceDagRunner runner = buildRunner(winCmd, sink);
+    NoSourceDagRunner runner = buildRunner(winCmd, sink, compiled);
 
     runner.run(
         List.of(event("a"), event("a"), event("a"), event("b"), event("b")), USER, RUN_CONFIG);
@@ -96,13 +99,14 @@ class WindowFlushIntegrationTest {
     assertEquals(List.of(rollup("a", 3), rollup("b", 2)), sink.captured);
   }
 
-  @Test
-  void scheduler_periodicFlushRoutesDueWindowsToSink() throws InterruptedException {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void scheduler_periodicFlushRoutesDueWindowsToSink(boolean compiled) throws InterruptedException {
     // Time trigger with a small period; fires on a scheduled tick, not during process().
     WindowCountCommand winCmd = new WindowCountCommand(WIN, 100, Long.MAX_VALUE);
     CountDownLatch latch = new CountDownLatch(2); // two rollups: host a and host b
     CapturingSinkCommand sink = new CapturingSinkCommand(SINK, latch);
-    NoSourceDagRunner runner = buildRunner(winCmd, sink);
+    NoSourceDagRunner runner = buildRunner(winCmd, sink, compiled);
 
     try {
       runner.run(
@@ -120,13 +124,14 @@ class WindowFlushIntegrationTest {
     assertEquals(List.of(rollup("a", 3), rollup("b", 2)), sink.captured);
   }
 
-  @Test
-  void concurrentRunAndFlush_noEventLostOrDoubleCounted() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void concurrentRunAndFlush_noEventLostOrDoubleCounted(boolean compiled) {
     // Aggressive: 5ms window, 1ms tick, so the flush thread interleaves heavily with run(). The
     // pipeline lock must serialize them; if it didn't, counts would be lost or double-counted.
     WindowCountCommand winCmd = new WindowCountCommand(WIN, 5, Long.MAX_VALUE);
     CapturingSinkCommand sink = new CapturingSinkCommand(SINK, null);
-    NoSourceDagRunner runner = buildRunner(winCmd, sink);
+    NoSourceDagRunner runner = buildRunner(winCmd, sink, compiled);
 
     long expected = 0;
     try {
@@ -146,11 +151,12 @@ class WindowFlushIntegrationTest {
     assertEquals(expected, total, "every event must be counted exactly once across all flushes");
   }
 
-  @Test
-  void startFlushScheduler_afterTerminate_isNoOp() throws InterruptedException {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void startFlushScheduler_afterTerminate_isNoOp(boolean compiled) throws InterruptedException {
     WindowCountCommand winCmd = new WindowCountCommand(WIN, 5, Long.MAX_VALUE);
     CapturingSinkCommand sink = new CapturingSinkCommand(SINK, null);
-    NoSourceDagRunner runner = buildRunner(winCmd, sink);
+    NoSourceDagRunner runner = buildRunner(winCmd, sink, compiled);
 
     runner.terminate(); // terminated=true; commands closed
 
@@ -160,11 +166,12 @@ class WindowFlushIntegrationTest {
     assertEquals(before, flushThreadCount(), "no flush thread may start after terminate");
   }
 
-  @Test
-  void terminate_isIdempotent_doesNotReflushOrThrow() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void terminate_isIdempotent_doesNotReflushOrThrow(boolean compiled) {
     WindowCountCommand winCmd = new WindowCountCommand(WIN, Long.MAX_VALUE, Long.MAX_VALUE);
     CapturingSinkCommand sink = new CapturingSinkCommand(SINK, null);
-    NoSourceDagRunner runner = buildRunner(winCmd, sink);
+    NoSourceDagRunner runner = buildRunner(winCmd, sink, compiled);
 
     runner.run(List.of(event("a"), event("a"), event("a")), USER, RUN_CONFIG);
     runner.terminate(); // final flush emits a:3
@@ -173,8 +180,9 @@ class WindowFlushIntegrationTest {
     assertEquals(List.of(rollup("a", 3)), sink.captured);
   }
 
-  @Test
-  void throttleNode_allowedOnRunnerPath_passesFirstDropsRest() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void throttleNode_allowedOnRunnerPath_passesFirstDropsRest(boolean compiled) {
     JobContext jobContext =
         JobContext.builder()
             .metricTags(Map.of(METRIC_TAG_SERVICE, "t", METRIC_TAG_ENV, "t"))
@@ -193,7 +201,8 @@ class WindowFlushIntegrationTest {
         new Dag<>(
             List.of(throttleNode, sinkNode), List.of(Edge.builder().from(WIN).to(SINK).build()));
     NoSourceDagRunner runner =
-        new NoSourceDagRunner(
+        GeneratedCodeProbe.runner(
+            compiled,
             List.of(Edge.builder().from(SOURCE).to(WIN).build()),
             dag,
             new MetricClientProvider.NoopMetricClientProvider(),
@@ -210,8 +219,10 @@ class WindowFlushIntegrationTest {
     assertEquals(List.of(event("a"), event("b")), sink.captured);
   }
 
-  @Test
-  void throttleOnlyDag_concurrentRunsAreSerializedByPipelineLock() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void throttleOnlyDag_concurrentRunsAreSerializedByPipelineLock(boolean compiled)
+      throws Exception {
     JobContext jobContext =
         JobContext.builder()
             .metricTags(Map.of(METRIC_TAG_SERVICE, "t", METRIC_TAG_ENV, "t"))
@@ -229,7 +240,8 @@ class WindowFlushIntegrationTest {
         new Dag<>(
             List.of(throttleNode, sinkNode), List.of(Edge.builder().from(WIN).to(SINK).build()));
     NoSourceDagRunner runner =
-        new NoSourceDagRunner(
+        GeneratedCodeProbe.runner(
+            compiled,
             List.of(Edge.builder().from(SOURCE).to(WIN).build()),
             dag,
             new MetricClientProvider.NoopMetricClientProvider(),

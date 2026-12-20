@@ -66,6 +66,8 @@ class HecDestinationFailureClassifierTest {
     failures.put(
         "400 code 6 non-numeric", HecResponseException.fromResponse(400, "{\"code\":\"6\"}"));
     failures.put("503 code 6", hec(503, 6));
+    failures.put("400 code 10", hec(400, 10));
+    failures.put("400 code 11", hec(400, 11));
 
     Map<String, Boolean> expected = new LinkedHashMap<>();
     expected.put("IOException", true);
@@ -90,6 +92,8 @@ class HecDestinationFailureClassifierTest {
     expected.put("400 non-JSON body", true);
     expected.put("400 code 6 non-numeric", true);
     expected.put("503 code 6", true);
+    expected.put("400 code 10", false);
+    expected.put("400 code 11", false);
 
     HecDestinationFailureClassifier classifier = new HecDestinationFailureClassifier();
     Map<String, Boolean> actual = new LinkedHashMap<>();
