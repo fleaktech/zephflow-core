@@ -74,6 +74,18 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
 
+      - name: Upload test timings
+        if: github.event_name == 'pull_request' && (success() || failure())
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-timings
+          path: |
+            **/build/test-results/*/TEST-*.xml
+            lib/build/test-queue/runs/*/classes.jsonl
+            lib/build/test-queue/runs/*/result.json
+          if-no-files-found: warn
+          retention-days: 14
+
       # Fail before anything is uploaded when the tag does not match how the release was marked:
       # a pre-release needs vX.Y.Z-rc.N, a full release needs vX.Y.Z. A manual run only accepts
       # v0.0.N-ghpverify.M, so a throwaway version always sorts below every real release.

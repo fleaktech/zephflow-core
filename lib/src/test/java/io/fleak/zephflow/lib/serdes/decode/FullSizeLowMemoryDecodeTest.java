@@ -23,21 +23,21 @@ class FullSizeLowMemoryDecodeTest {
 
   @Test
   void automaticSyslogFileFarLargerThanTheHeap() {
-    LowMemoryDecodeTest.checkSyslogFile(ORIGINAL_BYTES);
+    LowMemoryDecodeTest.assertSyslogFile(ORIGINAL_BYTES);
   }
 
   @Test
   void automaticOversizedSyslogKeepsTheNextRecord() {
-    LowMemoryDecodeTest.checkOversizedSyslog(ORIGINAL_BYTES);
+    LowMemoryDecodeTest.assertOversizedSyslog(ORIGINAL_BYTES);
   }
 
   @Test
   void automaticCefValidationBeyondBudgetDoesNotRetainTheBody() {
-    LowMemoryDecodeTest.checkCefBody(ORIGINAL_BYTES);
+    LowMemoryDecodeTest.assertCefBody(ORIGINAL_BYTES);
   }
 
   @Test
   void automaticStructuredCefHeaderFarLargerThanTheHeap() {
-    LowMemoryDecodeTest.checkStructuredCef(ORIGINAL_BYTES);
+    LowMemoryDecodeTest.assertStructuredCef(ORIGINAL_BYTES);
   }
 }
