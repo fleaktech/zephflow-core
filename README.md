@@ -61,6 +61,23 @@ Run the queue's regression tests without containers or external services:
 ./gradlew :lib:testQueueInfrastructure -PtestQueue=true
 ```
 
+### Explicit regression tests
+
+Ordinary builds retain the fast Kafka delivery checks, Kinesis record processing, S3 retry
+and accounting checks, and memory-bound decoding. Run the following separately when the
+broker, scheduler, HTTP client deadlines or full input sizes matter.
+
+```sh
+./gradlew :runner:brokerRestartTest
+./gradlew :lib:serviceRegressionTest --tests '*KinesisSourceLocalStackTest'
+./gradlew :lib:serviceRegressionTest --tests '*S3DlqWriterDeadlineTest'
+./gradlew :lib:fullSizeLowMemoryTest
+```
+
+The first two commands use Docker. The S3 deadline checks wait on a silent HTTP server.
+The last command exercises the original 300 MiB automatic framing inputs under a 64 MiB heap.
+These tasks are independent of `check` and `build`.
+
 ## Current Version
 v0.4.4
 

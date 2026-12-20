@@ -3,7 +3,10 @@ dependencies {
   testImplementation libs.kafka.clients
 }
 
+def brokerRestart = ['**/KafkaSinkBrokerRestartTest.class', '**/KafkaSinkBrokerRestartTest$*.class']
+
 tasks.named('test') {
+  exclude brokerRestart
   useJUnitPlatform()
   testLogging.showStandardStreams = true
   // Chronicle Queue memory-maps files via JDK internals; Java 17+ needs these opened/exported.
@@ -17,4 +20,16 @@ tasks.named('test') {
     '--add-opens', 'java.base/java.util=ALL-UNNAMED',
     '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
   ]
+}
+
+// A real broker interruption is run explicitly, never as part of check/build.
+tasks.register('brokerRestartTest', Test) {
+  description = 'Kafka delivery failure, source offsets and replay after a broker restart'
+  group = 'verification'
+  testClassesDirs = sourceSets.test.output.classesDirs
+  classpath = sourceSets.test.runtimeClasspath
+  useJUnitPlatform()
+  include brokerRestart
+  jvmArgs tasks.named('test', Test).get().jvmArgs
+  testLogging { exceptionFormat 'full'; events 'failed' }
 }

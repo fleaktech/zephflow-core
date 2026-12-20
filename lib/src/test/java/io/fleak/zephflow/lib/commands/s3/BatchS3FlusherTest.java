@@ -84,6 +84,7 @@ class BatchS3FlusherTest {
 
   private S3Client testS3Client;
   private BatchS3Flusher flusher;
+  private volatile Thread writeThread;
   private AwsClientFactory awsClientFactory;
   private FleakCounter sinkOutputCounter;
   private FleakCounter outputSizeCounter;
@@ -99,20 +100,21 @@ class BatchS3FlusherTest {
     sinkOutputCounter = mock(FleakCounter.class);
     outputSizeCounter = mock(FleakCounter.class);
     sinkErrorCounter = mock(FleakCounter.class);
-    testS3Client = createS3Client();
-    testS3Client.createBucket(b -> b.bucket(BUCKET_NAME));
   }
 
   @AfterEach
   void tearDown() {
-    if (flusher != null) {
-      flusher.close();
-      flusher = null;
-    }
-    if (testS3Client != null) {
-      deleteAllObjectsInBucket();
-      testS3Client.deleteBucket(b -> b.bucket(BUCKET_NAME));
-      testS3Client.close();
+    try {
+      if (flusher != null) flusher.close();
+    } finally {
+      if (testS3Client != null) {
+        try {
+          deleteAllObjectsInBucket();
+          testS3Client.deleteBucket(b -> b.bucket(BUCKET_NAME));
+        } finally {
+          testS3Client.close();
+        }
+      }
     }
   }
 
@@ -125,6 +127,17 @@ class BatchS3FlusherTest {
   }
 
   private AwsClientFactory.S3TransferResources createS3TransferResources() {
+    // Mock transfer managers never reach this path.
+    if (testS3Client == null) {
+      S3Client client = createS3Client();
+      try {
+        client.createBucket(b -> b.bucket(BUCKET_NAME));
+        testS3Client = client;
+      } catch (RuntimeException failure) {
+        client.close();
+        throw failure;
+      }
+    }
     String endpoint = minioContainer.getS3URL();
     String accessKey = minioContainer.getUserName();
     String secretKey = minioContainer.getPassword();
@@ -155,7 +168,13 @@ class BatchS3FlusherTest {
         null,
         sinkOutputCounter,
         outputSizeCounter,
-        sinkErrorCounter);
+        sinkErrorCounter) {
+      @Override
+      protected void beforeWrite() {
+        super.beforeWrite();
+        writeThread = Thread.currentThread();
+      }
+    };
   }
 
   @Test
@@ -232,10 +251,11 @@ class BatchS3FlusherTest {
       SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events =
           new SimpleSinkCommand.PreparedInputEvents<>();
       events.add(record, record);
-      flusher.flush(events, Map.of());
+      var result = flusher.flush(events, Map.of());
+      if (i == batchSize - 1) assertEquals(batchSize, result.successCount());
     }
 
-    Thread.sleep(500);
+    await(() -> !listS3Objects().isEmpty());
 
     List<String> objectKeys = listS3Objects();
     assertEquals(1, objectKeys.size());
@@ -353,9 +373,9 @@ class BatchS3FlusherTest {
     SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events =
         new SimpleSinkCommand.PreparedInputEvents<>();
     events.add(record, record);
-    flusher.flush(events, Map.of());
+    assertEquals(1, flusher.flush(events, Map.of()).successCount());
 
-    Thread.sleep(500);
+    await(() -> !listS3Objects().isEmpty());
 
     List<String> objectKeys = listS3Objects();
     assertEquals(1, objectKeys.size());
@@ -384,10 +404,15 @@ class BatchS3FlusherTest {
       flusher.flush(events, Map.of());
     }
 
+    var delivery = flusher.markDelivery();
+    assertFalse(delivery.isDelivered());
     flusher.close();
     flusher = null;
+    assertTrue(delivery.isDelivered());
+    // An in-flight timer upload could also leave the delivery pending just before close.
+    assertSame(Thread.currentThread(), writeThread, "close must perform the upload");
 
-    Thread.sleep(500);
+    await(() -> !listS3Objects().isEmpty());
 
     List<String> objectKeys = listS3Objects();
     assertEquals(1, objectKeys.size());
@@ -430,10 +455,11 @@ class BatchS3FlusherTest {
       SimpleSinkCommand.PreparedInputEvents<RecordFleakData> events =
           new SimpleSinkCommand.PreparedInputEvents<>();
       events.add(record, record);
-      flusher.flush(events, Map.of());
+      var result = flusher.flush(events, Map.of());
+      if (i == 4) assertEquals(5, result.successCount());
     }
 
-    Thread.sleep(500);
+    await(() -> !listS3Objects().isEmpty());
 
     List<String> objectKeys = listS3Objects();
     assertEquals(1, objectKeys.size());
@@ -688,6 +714,11 @@ class BatchS3FlusherTest {
 
   private BatchS3Flusher unboundedFlusher(
       S3TransferManager manager, BlobFileWriter<RecordFleakData> fileWriter) {
+    return unboundedFlusher(manager, fileWriter, false);
+  }
+
+  private BatchS3Flusher unboundedFlusher(
+      S3TransferManager manager, BlobFileWriter<RecordFleakData> fileWriter, boolean shortRetries) {
     BatchS3Flusher sink =
         new BatchS3Flusher(
             new AwsClientFactory.S3TransferResources(mock(S3AsyncClient.class), manager),
@@ -701,7 +732,12 @@ class BatchS3FlusherTest {
             "s3",
             sinkOutputCounter,
             outputSizeCounter,
-            sinkErrorCounter);
+            sinkErrorCounter) {
+          @Override
+          protected long retryDelayMillis(int attempt) {
+            return shortRetries ? 1 : super.retryDelayMillis(attempt);
+          }
+        };
     sink.enableStoreForward(SinkStoreForward.noop(), new S3DestinationFailureClassifier());
     sink.initialize();
     return sink;
@@ -813,7 +849,8 @@ class BatchS3FlusherTest {
         unboundedFlusher(
             manager,
             EncodingCompiler.fileWriter(
-                encoding("[]", TEXT_LINE), S3SinkConfigValidator.CAPABILITY));
+                encoding("[]", TEXT_LINE), S3SinkConfigValidator.CAPABILITY),
+            true);
 
     try {
       DestinationFailureException thrown =
@@ -1274,7 +1311,8 @@ class BatchS3FlusherTest {
         unboundedFlusher(
             manager,
             EncodingCompiler.fileWriter(
-                encoding("[]", TEXT_LINE), S3SinkConfigValidator.CAPABILITY));
+                encoding("[]", TEXT_LINE), S3SinkConfigValidator.CAPABILITY),
+            true);
 
     try {
       DestinationFailureException thrown =

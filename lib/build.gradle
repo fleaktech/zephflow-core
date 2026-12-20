@@ -138,8 +138,14 @@ if (!(testQueueRequested in ['true', 'false'])) {
   throw new GradleException('testQueue must be true or false')
 }
 
+def serviceRegressions = [
+    'io/fleak/zephflow/lib/commands/kinesissource/KinesisSourceLocalStackTest',
+    'io/fleak/zephflow/lib/dlq/S3DlqWriterDeadlineTest'
+].collectMany { [it + '.class', it + '$*.class'] }
+def fullSizeDecoder = 'io/fleak/zephflow/lib/serdes/decode/FullSizeLowMemoryDecodeTest.class'
+
 tasks.named('test') {
-  // Ordinary unit tests exclude golden and *LowMemory*; each runs as its own task (see below).
+  exclude serviceRegressions
   useJUnitPlatform { excludeTags 'golden' }
   exclude '**/*LowMemory*'
   maxParallelForks = Math.max(1, Runtime.runtime.availableProcessors().intdiv(2))
@@ -185,6 +191,21 @@ tasks.named('sourcesJar') {
   duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 }
 
+// Explicit regressions stay off the check/build task graph.
+tasks.register('serviceRegressionTest', Test) {
+  description = 'Kinesis scheduler startup and S3 client deadlines against an unresponsive store'
+  group = 'verification'
+  testClassesDirs = sourceSets.test.output.classesDirs
+  classpath = sourceSets.test.runtimeClasspath
+  useJUnitPlatform()
+  include serviceRegressions
+  def ordinary = tasks.named('test', Test).get()
+  jvmArgs ordinary.jvmArgs
+  environment 'AWS_ACCESS_KEY_ID', ordinary.environment.AWS_ACCESS_KEY_ID
+  environment 'AWS_SECRET_ACCESS_KEY', ordinary.environment.AWS_SECRET_ACCESS_KEY
+  testLogging { exceptionFormat 'full'; events 'failed' }
+}
+
 // Golden fixture tests run as their own task so CI can parallelise and the fast layer runs first.
 tasks.register('goldenTest', Test) {
   description = 'Golden fixture tests (src/test/resources/golden/**)'
@@ -201,22 +222,29 @@ tasks.register('goldenTest', Test) {
   testLogging { exceptionFormat 'full'; events 'failed' }
 }
 
-// Decoder memory-bound tests: inputs far larger than this heap must still decode.
+def configureLowMemory = { Test suite ->
+  suite.group = 'verification'
+  suite.testClassesDirs = sourceSets.test.output.classesDirs
+  suite.classpath = sourceSets.test.runtimeClasspath
+  suite.useJUnitPlatform()
+  suite.maxHeapSize = '64m'
+  // Each class gets its own JVM, so what one class leaves on the small heap cannot fail another.
+  suite.forkEvery = 1
+  suite.testLogging { exceptionFormat 'full'; events 'failed' }
+}
+
+tasks.register('fullSizeLowMemoryTest', Test) {
+  description = 'Full-size automatic framing regressions under a 64 MiB heap'
+  configureLowMemory(delegate)
+  include fullSizeDecoder
+}
+
 tasks.register('lowMemoryTest', Test) {
   description = 'Decoder tests under a 64 MiB heap'
-  group = 'verification'
-  testClassesDirs = sourceSets.test.output.classesDirs
-  classpath = sourceSets.test.runtimeClasspath
-  useJUnitPlatform()
-  // Selected by class name, not tag: tags are only visible inside a forked JVM, so with
-  // forkEvery = 1 a tag filter would start one JVM per test class in the module. The same pattern
-  // is excluded from `test`, so every class runs in exactly one of the two tasks; the *LowMemory*
-  // name is reserved for heap-bound tests.
+  configureLowMemory(delegate)
+  // Filter class files before forking. A tag-only filter starts a JVM per candidate class.
   include '**/*LowMemory*'
-  maxHeapSize = '64m'
-  // Each class gets its own JVM, so what one class leaves on the small heap cannot fail another.
-  forkEvery = 1
-  testLogging { exceptionFormat 'full'; events 'failed' }
+  exclude fullSizeDecoder
   def testSources = fileTree('src/test/java') { include '**/*.java' }
   doFirst {
     def misnamed = testSources.files.findAll {

@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.github.luben.zstd.ZstdOutputStreamNoFinalizer;
+import com.google.common.io.CountingInputStream;
 import com.google.protobuf.DescriptorProtos.DescriptorProto;
 import com.google.protobuf.DescriptorProtos.FieldDescriptorProto;
 import com.google.protobuf.DescriptorProtos.FileDescriptorProto;
@@ -68,13 +69,16 @@ import org.tukaani.xz.LZMA2Options;
 import org.tukaani.xz.XZOutputStream;
 
 /**
- * Runs in the lowMemoryTest task with a 64 MiB heap. Every input here is several times larger than
- * the heap and is generated on the fly, so a decoder that buffers the whole input fails with OOM.
+ * Generates streams on demand under a 64 MiB heap. Large inputs catch whole-stream buffering. The
+ * smaller structured CEF case specifically checks retention of distinct identifiers.
  */
 @Tag("lowMemory")
 class LowMemoryDecodeTest {
 
-  private static final long TARGET_BYTES = 300L * 1024 * 1024;
+  private static final long MIB = 1024L * 1024;
+  private static final long TARGET_BYTES = 300 * MIB;
+  private static final long STREAM_BYTES = 144 * MIB;
+  private static final long IDENTIFIER_BYTES = 16 * MIB;
   private static final DecodeLimits LIMITS = new DecodeLimits(1024 * 1024, 4 * 1024 * 1024);
   private static final String PAD = "x".repeat(200);
   private static final String XML_EVENTS =
@@ -103,58 +107,80 @@ class LowMemoryDecodeTest {
 
   @Test
   void automaticSyslogFileFarLargerThanTheHeap() {
+    checkSyslogFile(STREAM_BYTES);
+  }
+
+  static void checkSyslogFile(long targetBytes) {
     String line = "Nov 23 10:00:01 host app[123]: msg=x: y,\"" + PAD + "\n";
-    long records = TARGET_BYTES / line.length();
+    long records = targetBytes / line.length();
     assertEquals(
         Map.of("Decoded", records),
-        count(
-            decoder("{\"format\":{\"type\":\"auto\"}}"),
-            generated(records, index -> line, "", ""),
-            LIMITS));
+        countAutomatic(generated(records, index -> line, "", ""), targetBytes));
   }
 
   @Test
   void automaticOversizedSyslogKeepsTheNextRecord() {
+    checkOversizedSyslog(STREAM_BYTES);
+  }
+
+  static void checkOversizedSyslog(long targetBytes) {
     InputStream input =
         generated(
-            TARGET_BYTES / 1000,
+            targetBytes / 1000,
             index -> "a".repeat(1000),
             "Nov 23 10:00:01 host app: msg=x: y,\"",
             "\nNov 23 10:00:02 host app: next\n");
-    assertEquals(
-        Map.of("Oversized", 1L, "Decoded", 1L),
-        count(decoder("{\"format\":{\"type\":\"auto\"}}"), input, LIMITS));
+    assertEquals(Map.of("Oversized", 1L, "Decoded", 1L), countAutomatic(input, targetBytes));
   }
 
   @Test
   void automaticCefValidationBeyondBudgetDoesNotRetainTheBody() {
+    checkCefBody(STREAM_BYTES);
+  }
+
+  static void checkCefBody(long targetBytes) {
     for (String prefix : List.of("", "Nov 23 10:00:00 host app: first\n")) {
       InputStream input =
           generated(
-              TARGET_BYTES / 1000,
+              targetBytes / 1000,
               index -> "a".repeat(1000),
               prefix + "2026-11-03T10:11:12Z h CEF:0|v|p|1|id|n|5|msg=x: y,\"",
               "\nNov 23 10:00:02 host app: next\n");
       assertEquals(
           Map.of("Oversized", 1L, "Decoded", prefix.isEmpty() ? 1L : 2L),
-          count(decoder("{\"format\":{\"type\":\"auto\"}}"), input, LIMITS));
+          countAutomatic(input, targetBytes));
     }
   }
 
   @Test
-  void automaticStructuredCefHeaderFarLargerThanTheHeap() {
+  void automaticStructuredCefDoesNotRetainAllIdentifiers() {
+    checkStructuredCef(IDENTIFIER_BYTES);
+  }
+
+  static void checkStructuredCef(long targetBytes) {
     InputStream input =
         generated(
-            TARGET_BYTES / 34,
+            targetBytes / 34,
             index -> {
               String identifier = Long.toHexString(index);
               return "[id" + "0".repeat(30 - identifier.length()) + identifier + "]";
             },
             "2026-11-03T10:11:12Z h CEF:0|v|p|1|id|n|5|msg=a,\" b c ",
             "\nNov 23 10:00:02 host app: next\n");
-    assertEquals(
-        Map.of("Oversized", 1L, "Decoded", 1L),
-        count(decoder("{\"format\":{\"type\":\"auto\"}}"), input, LIMITS));
+    assertEquals(Map.of("Oversized", 1L, "Decoded", 1L), countAutomatic(input, targetBytes));
+  }
+
+  private static Map<String, Long> countAutomatic(InputStream input, long targetBytes) {
+    long heap = Runtime.getRuntime().maxMemory();
+    assertTrue(heap <= 64 * MIB, "Run this test in the 64 MiB decoder JVM");
+    var measured = new CountingInputStream(input);
+    var counts = count(decoder("{\"format\":{\"type\":\"auto\"}}"), measured, LIMITS);
+    // Generators round down to a whole line or chunk of at most 1,000 ASCII bytes.
+    assertTrue(measured.getCount() >= targetBytes - 1000, "Stream ended early");
+    if (targetBytes != IDENTIFIER_BYTES) {
+      assertTrue(measured.getCount() > 2 * heap, "Input must exceed twice the heap");
+    }
+    return counts;
   }
 
   @Test
