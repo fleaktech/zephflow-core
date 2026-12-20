@@ -40,6 +40,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -53,6 +54,7 @@ import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -173,7 +175,7 @@ class KafkaSinkStoreForwardIntegrationTest {
       throws Exception {
     String topic = "stream_through_recovery_topic";
     createTopic(topic);
-    CapturingMetrics metrics = new CapturingMetrics();
+    RecoveryMetrics metrics = new RecoveryMetrics();
     // Idempotent producer so Kafka's own retries can't reorder independently of store-and-forward;
     // that isolates the ordering assertion to OUR buffer->drain->direct handoff.
     KafkaSinkCommand sink =
@@ -186,27 +188,46 @@ class KafkaSinkStoreForwardIntegrationTest {
     var ctx = (SinkExecutionContext<RecordFleakData>) sink.getExecutionContext();
     SinkStoreForward storeForward = ctx.storeForward();
 
-    // A producer that never stops: it writes monotonically increasing ids the whole time, including
-    // while the broker is down and while the backlog is draining.
-    AtomicInteger nextId = new AtomicInteger(1);
-    AtomicInteger lastIssued = new AtomicInteger(0);
-    AtomicReference<Throwable> error = new AtomicReference<>();
     AtomicBoolean running = new AtomicBoolean(true);
+    AtomicInteger lastIssued = new AtomicInteger();
+    AtomicBoolean healthy = new AtomicBoolean();
+    AtomicBoolean resumed = new AtomicBoolean();
     Thread producer =
         new Thread(
             () -> {
-              while (running.get()) {
-                int id = nextId.getAndIncrement();
-                try {
-                  sink.writeToSink(records(id, id), "user", ctx);
+              try {
+                for (int id = 1; running.get(); id++) {
+                  boolean duringReplay = metrics.replaying;
+                  boolean direct = !storeForward.isBuffering();
+                  long buffered = metrics.total(METRIC_BUFFERED);
+                  var result = sink.writeToSink(records(id, id), "user", ctx);
+                  assertEquals(1, result.getSuccessCount(), "failed write " + id);
+                  assertTrue(result.getFailureEvents().isEmpty());
                   lastIssued.set(id);
+
+                  // Both a disk append and a broker ack report success.
+                  long saved = metrics.total(METRIC_BUFFERED);
+                  if (duringReplay
+                      && saved > buffered
+                      && metrics.writtenDuringReplay.getCount() > 0) {
+                    metrics.phase("replay", id, storeForward);
+                    metrics.writtenDuringReplay.countDown();
+                  }
+                  if (direct && !storeForward.isBuffering() && saved == buffered) {
+                    if (saved == 0) {
+                      if (!healthy.get()) metrics.phase("healthy", id, storeForward);
+                      healthy.set(true);
+                    } else if (storeForward.pendingRecords() == 0
+                        && metrics.total(METRIC_REPLAYED) == saved) {
+                      if (!resumed.get()) metrics.phase("direct", id, storeForward);
+                      resumed.set(true);
+                    }
+                  }
                   Thread.sleep(2);
-                } catch (InterruptedException e) {
-                  return;
-                } catch (Throwable t) {
-                  error.set(t);
-                  return;
                 }
+              } catch (Throwable t) {
+                metrics.failure.compareAndSet(null, t);
+                metrics.writtenDuringReplay.countDown();
               }
             },
             "test-producer");
@@ -214,34 +235,46 @@ class KafkaSinkStoreForwardIntegrationTest {
     boolean paused = false;
     try {
       producer.start();
-      Thread.sleep(1_500); // stream healthy
+      metrics.awaitProgress(healthy::get);
       pauseBroker();
       paused = true;
-      Thread.sleep(7_000); // keep streaming through the outage (first outage write blocks ~5s)
+      metrics.awaitProgress(
+          () ->
+              lastIssued.get() > 50
+                  && storeForward.isBuffering()
+                  && storeForward.pendingRecords() >= 2);
+      metrics.phase("buffering", lastIssued.get(), storeForward);
       unpauseBroker();
       paused = false;
-      Thread.sleep(3_000); // keep streaming while the backlog drains
+      metrics.awaitProgress(() -> resumed.get() || !producer.isAlive());
+      metrics.checkFailure();
+      assertTrue(resumed.get(), "missing direct acknowledgment after replay");
+      assertTrue(metrics.replaying, "must have observed a replay");
+      assertEquals(0, metrics.writtenDuringReplay.getCount(), "must write while replay is active");
     } finally {
       running.set(false);
-      producer.join(TimeUnit.SECONDS.toMillis(15));
-      if (paused) {
+      metrics.writtenDuringReplay.countDown();
+      try {
+        if (paused) unpauseBroker();
+      } finally {
         try {
-          unpauseBroker();
-        } catch (RuntimeException ignore) {
-          // already running
+          producer.join(TimeUnit.SECONDS.toMillis(15));
+          if (producer.isAlive()) {
+            producer.interrupt();
+            producer.join(TimeUnit.SECONDS.toMillis(5));
+            fail("producer did not stop after recovery");
+          }
+        } finally {
+          sink.terminate();
         }
       }
     }
 
-    assertNull(error.get(), "producer thread should not throw");
-    await(() -> !storeForward.isBuffering(), 90);
-
+    metrics.checkFailure();
+    assertEquals(metrics.total(METRIC_BUFFERED), metrics.total(METRIC_REPLAYED));
     int totalSent = lastIssued.get();
     assertTrue(totalSent > 50, "expected a meaningful stream, got " + totalSent);
-
-    List<Integer> consumed =
-        drain("stream-final-" + System.nanoTime(), topic, Duration.ofSeconds(30), totalSent);
-
+    List<Integer> consumed = readToEnd(topic);
     // No loss: every id 1..totalSent reached the topic.
     TreeSet<Integer> distinct = new TreeSet<>(consumed);
     assertEquals(totalSent, distinct.size(), "no loss");
@@ -255,8 +288,6 @@ class KafkaSinkStoreForwardIntegrationTest {
           "out of order at index " + i + ": " + consumed.get(i - 1) + " -> " + consumed.get(i));
     }
     assertEquals(0, metrics.total(METRIC_DROPPED), "nothing dropped");
-
-    sink.terminate();
   }
 
   @Test
@@ -384,8 +415,7 @@ class KafkaSinkStoreForwardIntegrationTest {
     return drain("final-consumer-" + System.nanoTime(), TOPIC, Duration.ofSeconds(20), TOTAL);
   }
 
-  /** Reads up to {@code expected} ids from {@code topic} in offset (delivery) order. */
-  private List<Integer> drain(String group, String topic, Duration overall, int expected) {
+  private static KafkaConsumer<byte[], byte[]> reader(String group) {
     Properties props = new Properties();
     props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers());
     props.put(ConsumerConfig.GROUP_ID_CONFIG, group);
@@ -393,18 +423,43 @@ class KafkaSinkStoreForwardIntegrationTest {
     props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
     props.put(
         ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
+    return new KafkaConsumer<>(props);
+  }
+
+  private static void pollIds(KafkaConsumer<byte[], byte[]> consumer, List<Integer> ids) {
+    ConsumerRecords<byte[], byte[]> polled = consumer.poll(Duration.ofMillis(500));
+    StreamSupport.stream(polled.spliterator(), false)
+        .map(r -> fromJsonString(new String(r.value()), new TypeReference<RecordFleakData>() {}))
+        .map(rec -> ((Number) rec.unwrap().get("id")).intValue())
+        .forEach(ids::add);
+  }
+
+  /** Include any trailing duplicate in the ordering assertion after the writer has stopped. */
+  private static List<Integer> readToEnd(String topic) {
     List<Integer> ids = new ArrayList<>();
-    try (KafkaConsumer<byte[], byte[]> consumer = new KafkaConsumer<>(props)) {
+    TopicPartition partition = new TopicPartition(topic, 0);
+    try (var consumer = reader("stream-final-" + System.nanoTime())) {
+      consumer.assign(List.of(partition));
+      consumer.seek(partition, 0);
+      long end = consumer.endOffsets(List.of(partition), Duration.ofSeconds(10)).get(partition);
+      long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+      while (consumer.position(partition, Duration.ofSeconds(5)) < end) {
+        assertTrue(System.nanoTime() < deadline, "timed out reading through offset " + end);
+        pollIds(consumer, ids);
+      }
+    }
+    return ids;
+  }
+
+  /** Reads up to {@code expected} ids from {@code topic} in offset (delivery) order. */
+  private List<Integer> drain(String group, String topic, Duration overall, int expected) {
+    List<Integer> ids = new ArrayList<>();
+    try (var consumer = reader(group)) {
       consumer.subscribe(Collections.singletonList(topic));
       long deadline = System.nanoTime() + overall.toNanos();
       // Stop on distinct count, not raw size, so at-least-once duplicates don't hide a tail.
       while (System.nanoTime() < deadline && new HashSet<>(ids).size() < expected) {
-        ConsumerRecords<byte[], byte[]> polled = consumer.poll(Duration.ofMillis(500));
-        StreamSupport.stream(polled.spliterator(), false)
-            .map(
-                r -> fromJsonString(new String(r.value()), new TypeReference<RecordFleakData>() {}))
-            .map(rec -> ((Number) rec.unwrap().get("id")).intValue())
-            .forEach(ids::add);
+        pollIds(consumer, ids);
       }
     }
     return ids;
@@ -480,10 +535,58 @@ class KafkaSinkStoreForwardIntegrationTest {
   private static final String METRIC_REPLAYED = "store_forward_replayed_count";
   private static final String METRIC_DROPPED = "store_forward_dropped_count";
 
+  private static final class RecoveryMetrics extends CapturingMetrics {
+    final CountDownLatch writtenDuringReplay = new CountDownLatch(1);
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    volatile boolean replaying;
+
+    @Override
+    void firstReplay() {
+      // The forwarder has acknowledged a chunk and released the store lock. Keep it
+      // between chunks until the producer completes a write begun during replay.
+      replaying = true;
+      try {
+        if (!writtenDuringReplay.await(10, TimeUnit.SECONDS)) {
+          failure.compareAndSet(null, new AssertionError("no concurrent write during replay"));
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        failure.compareAndSet(null, e);
+      }
+    }
+
+    void phase(String phase, int id, SinkStoreForward store) {
+      System.out.printf(
+          "Kafka recovery %s id=%d buffered=%d replayed=%d pending=%d dropped=%d%n",
+          phase,
+          id,
+          total(METRIC_BUFFERED),
+          total(METRIC_REPLAYED),
+          store.pendingRecords(),
+          total(METRIC_DROPPED));
+    }
+
+    void checkFailure() {
+      if (failure.get() != null) fail("streaming recovery failed", failure.get());
+    }
+
+    void awaitProgress(BooleanSupplier condition) throws Exception {
+      await(
+          () -> {
+            checkFailure();
+            return condition.getAsBoolean();
+          },
+          90);
+    }
+  }
+
   /** Captures counter totals by metric name; gauges/stopwatches fall back to the no-op base. */
-  private static final class CapturingMetrics
-      extends MetricClientProvider.NoopMetricClientProvider {
+  private static class CapturingMetrics extends MetricClientProvider.NoopMetricClientProvider {
     private final Map<String, AtomicLong> totals = new ConcurrentHashMap<>();
+
+    void firstReplay() {
+      // Only the continuous recovery test needs to coordinate replay with the writer.
+    }
 
     long total(String name) {
       return totals.getOrDefault(name, new AtomicLong()).get();
@@ -500,7 +603,8 @@ class KafkaSinkStoreForwardIntegrationTest {
 
         @Override
         public void increase(long n, Map<String, String> additionalTags) {
-          total.addAndGet(n);
+          long updated = total.addAndGet(n);
+          if (name.equals(METRIC_REPLAYED) && n > 0 && updated == n) firstReplay();
         }
       };
     }

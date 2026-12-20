@@ -24,6 +24,7 @@ import com.google.protobuf.DescriptorProtos.DescriptorProto;
 import com.google.protobuf.DescriptorProtos.FieldDescriptorProto;
 import com.google.protobuf.DescriptorProtos.FileDescriptorProto;
 import com.google.protobuf.DescriptorProtos.FileDescriptorSet;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -77,8 +78,8 @@ class LowMemoryDecodeTest {
 
   private static final long MIB = 1024L * 1024;
   private static final long TARGET_BYTES = 300 * MIB;
-  private static final long STREAM_BYTES = 144 * MIB;
-  private static final long IDENTIFIER_BYTES = 16 * MIB;
+  static final long STREAM_BYTES = 144 * MIB;
+  static final long IDENTIFIER_BYTES = 16 * MIB;
   private static final DecodeLimits LIMITS = new DecodeLimits(1024 * 1024, 4 * 1024 * 1024);
   private static final String PAD = "x".repeat(200);
   private static final String XML_EVENTS =
@@ -90,6 +91,7 @@ class LowMemoryDecodeTest {
 
   @BeforeAll
   static void heapIsSmallerThanTheInputs() {
+    assertTrue(Runtime.getRuntime().maxMemory() <= 64 * MIB, "Expected a 64 MiB decoder JVM");
     assertTrue(
         Runtime.getRuntime().maxMemory() < TARGET_BYTES / 2,
         "run through the lowMemoryTest task so the heap is bounded");
@@ -105,25 +107,14 @@ class LowMemoryDecodeTest {
         count(decoder("{\"format\":{\"type\":\"json\",\"mode\":\"lines\"}}"), input, LIMITS));
   }
 
-  @Test
-  void automaticSyslogFileFarLargerThanTheHeap() {
-    checkSyslogFile(STREAM_BYTES);
-  }
-
-  static void checkSyslogFile(long targetBytes) {
+  static void assertSyslogFile(long targetBytes) {
     String line = "Nov 23 10:00:01 host app[123]: msg=x: y,\"" + PAD + "\n";
     long records = targetBytes / line.length();
     assertEquals(
-        Map.of("Decoded", records),
-        countAutomatic(generated(records, index -> line, "", ""), targetBytes));
+        Map.of("Decoded", records), countAutomatic(repeated(records, line, "", ""), targetBytes));
   }
 
-  @Test
-  void automaticOversizedSyslogKeepsTheNextRecord() {
-    checkOversizedSyslog(STREAM_BYTES);
-  }
-
-  static void checkOversizedSyslog(long targetBytes) {
+  static void assertOversizedSyslog(long targetBytes) {
     InputStream input =
         generated(
             targetBytes / 1000,
@@ -133,17 +124,12 @@ class LowMemoryDecodeTest {
     assertEquals(Map.of("Oversized", 1L, "Decoded", 1L), countAutomatic(input, targetBytes));
   }
 
-  @Test
-  void automaticCefValidationBeyondBudgetDoesNotRetainTheBody() {
-    checkCefBody(STREAM_BYTES);
-  }
-
-  static void checkCefBody(long targetBytes) {
+  static void assertCefBody(long targetBytes) {
     for (String prefix : List.of("", "Nov 23 10:00:00 host app: first\n")) {
       InputStream input =
-          generated(
+          repeated(
               targetBytes / 1000,
-              index -> "a".repeat(1000),
+              "a".repeat(1000),
               prefix + "2026-11-03T10:11:12Z h CEF:0|v|p|1|id|n|5|msg=x: y,\"",
               "\nNov 23 10:00:02 host app: next\n");
       assertEquals(
@@ -152,12 +138,7 @@ class LowMemoryDecodeTest {
     }
   }
 
-  @Test
-  void automaticStructuredCefDoesNotRetainAllIdentifiers() {
-    checkStructuredCef(IDENTIFIER_BYTES);
-  }
-
-  static void checkStructuredCef(long targetBytes) {
+  static void assertStructuredCef(long targetBytes) {
     InputStream input =
         generated(
             targetBytes / 34,
@@ -317,8 +298,7 @@ class LowMemoryDecodeTest {
     assertEquals(Map.of("Decoded", 1L, "Oversized", 1L), count(decoder(YAML_MULTI), input, LIMITS));
   }
 
-  @Test
-  void otherCodecsDecodeInputsFarLargerThanTheHeap() {
+  static void assertOtherCodecs() {
     record Case(String codec, Compressor compressor, long bytes) {}
     List<Case> cases =
         List.of(
@@ -332,7 +312,9 @@ class LowMemoryDecodeTest {
     for (Case c : cases) {
       long records = c.bytes() / 210;
       InputStream input =
-          compressed(generated(records, i -> PAD + i + "\n", "", ""), c.compressor());
+          compressed(
+              generated(records, i -> PAD + i + "\n", "", ""),
+              out -> new BufferedOutputStream(c.compressor().wrap(out), 64 * 1024));
       assertEquals(
           Map.of("Decoded", records),
           count(
@@ -704,9 +686,27 @@ class LowMemoryDecodeTest {
 
   private static InputStream generated(
       long count, LongFunction<String> item, String prefix, String suffix, Charset charset) {
+    return generatedBytes(
+        count,
+        i -> item.apply(i).getBytes(charset),
+        prefix.getBytes(charset),
+        suffix.getBytes(charset));
+  }
+
+  private static InputStream repeated(long count, String item, String prefix, String suffix) {
+    byte[] bytes = item.getBytes(StandardCharsets.UTF_8);
+    return generatedBytes(
+        count,
+        i -> bytes,
+        prefix.getBytes(StandardCharsets.UTF_8),
+        suffix.getBytes(StandardCharsets.UTF_8));
+  }
+
+  private static InputStream generatedBytes(
+      long count, LongFunction<byte[]> item, byte[] prefix, byte[] suffix) {
     return new InputStream() {
       private long next;
-      private byte[] current = prefix.getBytes(charset);
+      private byte[] current = prefix;
       private int pos;
       private boolean suffixDone;
 
@@ -720,10 +720,10 @@ class LowMemoryDecodeTest {
       public int read(byte[] b, int off, int len) {
         while (pos == current.length) {
           if (next < count) {
-            current = item.apply(next++).getBytes(charset);
+            current = item.apply(next++);
           } else if (!suffixDone) {
             suffixDone = true;
-            current = suffix.getBytes(charset);
+            current = suffix;
           } else {
             return -1;
           }

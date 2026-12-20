@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.fleak.zephflow.api.JobContext;
+import io.fleak.zephflow.api.ScalarSinkCommand.SinkResult;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
@@ -40,12 +41,14 @@ import org.apache.kafka.clients.CommonClientConfigs;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.admin.ScramCredentialInfo;
 import org.apache.kafka.clients.admin.ScramMechanism;
 import org.apache.kafka.clients.admin.UserScramCredentialUpsertion;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.config.SaslConfigs;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.junit.jupiter.api.AfterAll;
@@ -192,16 +195,48 @@ class KafkaSinkSaslIntegrationTest {
             .credentialId(CREDENTIAL_ID)
             .build();
     sink.parseAndValidateArg(OBJECT_MAPPER.convertValue(config, new TypeReference<>() {}));
-    sink.initialize(new MetricClientProvider.NoopMetricClientProvider());
+    Properties props = new Properties();
+    props.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers());
+    props.putAll(clientSaslProps(USERNAME, PASSWORD));
+    AdminClient observer = AdminClient.create(props);
+    try {
+      long before = negativeTopicEnd(observer);
+      assertEquals(0, before);
+      List<RecordFleakData> input = records(100, 105);
+      SinkResult result;
+      try {
+        sink.initialize(new MetricClientProvider.NoopMetricClientProvider());
+        result = sink.writeToSink(input, "user", sink.getExecutionContext());
+      } finally {
+        sink.terminate();
+      }
+      // A closed producer cannot deliver a late write after we inspect the partition.
+      assertEquals(before, negativeTopicEnd(observer), "wrong password must not deliver records");
+      assertEquals(6, result.getInputCount());
+      assertEquals(0, result.getSuccessCount());
+      assertEquals(6, result.getFailureEvents().size());
+      for (var failure : result.getFailureEvents()) {
+        assertEquals("Kafka send failed (SASL_AUTHENTICATION_FAILED)", failure.errorMessage());
+      }
+      assertEquals(
+          List.of(100, 101, 102, 103, 104, 105),
+          result.getFailureEvents().stream()
+              .map(failure -> ((Number) failure.inputEvent().unwrap().get("id")).intValue())
+              .sorted()
+              .toList());
+    } finally {
+      observer.close(Duration.ofSeconds(5));
+    }
+  }
 
-    var ctx = sink.getExecutionContext();
-    sink.writeToSink(records(100, 105), "user", ctx);
-
-    List<Integer> ids =
-        drain(TOPIC_NEG, "sasl-bad-consumer-" + System.nanoTime(), Duration.ofSeconds(10), 1);
-    assertTrue(ids.isEmpty(), "no records should be delivered with a wrong password");
-
-    sink.terminate();
+  private static long negativeTopicEnd(AdminClient observer) throws Exception {
+    TopicPartition partition = new TopicPartition(TOPIC_NEG, 0);
+    return observer
+        .listOffsets(Map.of(partition, OffsetSpec.latest()))
+        .all()
+        .get(10, TimeUnit.SECONDS)
+        .get(partition)
+        .offset();
   }
 
   @Test

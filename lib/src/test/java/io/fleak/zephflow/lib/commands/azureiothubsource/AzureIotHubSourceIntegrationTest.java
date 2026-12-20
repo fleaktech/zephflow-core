@@ -19,24 +19,20 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.azure.messaging.eventhubs.EventData;
 import com.azure.messaging.eventhubs.EventHubClientBuilder;
 import com.azure.messaging.eventhubs.EventHubProducerClient;
-import com.azure.storage.blob.BlobContainerClient;
+import com.azure.storage.blob.BlobContainerAsyncClient;
 import com.azure.storage.blob.BlobContainerClientBuilder;
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.fleak.zephflow.api.SourceEventAcceptor;
-import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.TestUtils;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
+import io.fleak.zephflow.lib.commands.source.SourceTestWorker;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
-import java.util.stream.StreamSupport;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -123,20 +119,12 @@ public class AzureIotHubSourceIntegrationTest {
   void surfacesApplicationPropertiesUnderIothubEnvelope() throws Exception {
     publishTelemetryWithProperties();
 
-    CollectingAcceptor acceptor = new CollectingAcceptor(1);
+    CollectingAcceptor acceptor = new CollectingAcceptor();
     AzureIotHubSourceCommand sourceCommand = buildSourceCommand();
 
-    ExecutorService executor = Executors.newSingleThreadExecutor();
-    try {
-      executor.submit(
-          () -> {
-            sourceCommand.initialize(new MetricClientProvider.NoopMetricClientProvider());
-            sourceCommand.execute("test_user", acceptor);
-          });
-
-      assertTrue(
-          acceptor.latch.await(90, TimeUnit.SECONDS), "did not receive the event within timeout");
-
+    try (var worker = new SourceTestWorker(sourceCommand, acceptor)) {
+      worker.await(
+          ignored -> !acceptor.received.isEmpty(), Duration.ofSeconds(90), "IoT telemetry");
       Map<String, Object> record = acceptor.received.get(0).unwrap();
       assertEquals(72.0, ((Number) record.get("temp")).doubleValue());
 
@@ -150,13 +138,21 @@ public class AzureIotHubSourceIntegrationTest {
       assertNotNull(properties, "expected application properties in _iothub");
       assertEquals("v2", properties.get("schema"));
 
-      // Checkpoint path exercised end-to-end: a checkpoint blob was written to Azurite.
-      assertTrue(checkpointBlobWritten(), "expected a checkpoint blob to be written to Azurite");
-    } finally {
-      sourceCommand.terminate();
-      executor.shutdownNow();
-      //noinspection ResultOfMethodCallIgnored
-      executor.awaitTermination(10, TimeUnit.SECONDS);
+      // Commit follows delivery, so wait for the real checkpoint before stopping the source.
+      BlobContainerAsyncClient checkpoints =
+          new BlobContainerClientBuilder()
+              .connectionString(azurite.getConnectionString())
+              .containerName(CHECKPOINT_CONTAINER)
+              .buildAsyncClient();
+      worker.await(
+          remaining ->
+              Boolean.TRUE.equals(
+                  checkpoints
+                      .listBlobs()
+                      .any(b -> b.getName().contains("checkpoint"))
+                      .block(remaining)),
+          Duration.ofSeconds(30),
+          "checkpoint blob in Azurite");
     }
   }
 
@@ -191,42 +187,12 @@ public class AzureIotHubSourceIntegrationTest {
     return command;
   }
 
-  /**
-   * Polls Azurite for a checkpoint blob. The checkpoint write happens on the source's commit path
-   * just after an event is delivered to the acceptor, so it can lag the latch that releases this
-   * assertion; poll with a bounded timeout rather than checking once.
-   */
-  private boolean checkpointBlobWritten() throws InterruptedException {
-    BlobContainerClient container =
-        new BlobContainerClientBuilder()
-            .connectionString(azurite.getConnectionString())
-            .containerName(CHECKPOINT_CONTAINER)
-            .buildClient();
-    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-    while (System.nanoTime() < deadline) {
-      boolean found =
-          StreamSupport.stream(container.listBlobs().spliterator(), false)
-              .anyMatch(b -> b.getName().contains("checkpoint"));
-      if (found) {
-        return true;
-      }
-      TimeUnit.MILLISECONDS.sleep(500);
-    }
-    return false;
-  }
-
   private static class CollectingAcceptor implements SourceEventAcceptor {
     private final List<RecordFleakData> received = Collections.synchronizedList(new ArrayList<>());
-    private final CountDownLatch latch;
-
-    CollectingAcceptor(int expected) {
-      this.latch = new CountDownLatch(expected);
-    }
 
     @Override
     public void accept(List<RecordFleakData> records) {
       received.addAll(records);
-      records.forEach(r -> latch.countDown());
     }
 
     @Override

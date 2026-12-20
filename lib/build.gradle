@@ -146,7 +146,7 @@ def fullSizeDecoder = 'io/fleak/zephflow/lib/serdes/decode/FullSizeLowMemoryDeco
 
 tasks.named('test') {
   exclude serviceRegressions
-  useJUnitPlatform { excludeTags 'golden' }
+  useJUnitPlatform { excludeTags 'golden', 'extendedRegression' }
   exclude '**/*LowMemory*'
   maxParallelForks = Math.max(1, Runtime.runtime.availableProcessors().intdiv(2))
   def requestedForks = System.getProperty('testForks')
@@ -192,18 +192,28 @@ tasks.named('sourcesJar') {
 }
 
 // Explicit regressions stay off the check/build task graph.
+def configureRegression = { Test suite ->
+  suite.group = 'verification'
+  suite.testClassesDirs = sourceSets.test.output.classesDirs
+  suite.classpath = sourceSets.test.runtimeClasspath
+  def ordinary = tasks.named('test', Test).get()
+  suite.jvmArgs ordinary.jvmArgs
+  suite.environment 'AWS_ACCESS_KEY_ID', ordinary.environment.AWS_ACCESS_KEY_ID
+  suite.environment 'AWS_SECRET_ACCESS_KEY', ordinary.environment.AWS_SECRET_ACCESS_KEY
+  suite.testLogging { exceptionFormat 'full'; events 'failed' }
+}
+
 tasks.register('serviceRegressionTest', Test) {
   description = 'Kinesis scheduler startup and S3 client deadlines against an unresponsive store'
-  group = 'verification'
-  testClassesDirs = sourceSets.test.output.classesDirs
-  classpath = sourceSets.test.runtimeClasspath
+  configureRegression(delegate)
   useJUnitPlatform()
   include serviceRegressions
-  def ordinary = tasks.named('test', Test).get()
-  jvmArgs ordinary.jvmArgs
-  environment 'AWS_ACCESS_KEY_ID', ordinary.environment.AWS_ACCESS_KEY_ID
-  environment 'AWS_SECRET_ACCESS_KEY', ordinary.environment.AWS_SECRET_ACCESS_KEY
-  testLogging { exceptionFormat 'full'; events 'failed' }
+}
+
+tasks.register('extendedRegressionTest', Test) {
+  description = 'Million-document YAML decoding, full framing benchmark and real Kafka metadata timeout'
+  configureRegression(delegate)
+  useJUnitPlatform { includeTags 'extendedRegression' }
 }
 
 // Golden fixture tests run as their own task so CI can parallelise and the fast layer runs first.
@@ -242,6 +252,9 @@ tasks.register('fullSizeLowMemoryTest', Test) {
 tasks.register('lowMemoryTest', Test) {
   description = 'Decoder tests under a 64 MiB heap'
   configureLowMemory(delegate)
+  // Parallelize classes while keeping one fresh, bounded heap per class.
+  maxParallelForks = Math.max(1, [4, Runtime.runtime.availableProcessors(),
+                                  gradle.startParameter.maxWorkerCount].min())
   // Filter class files before forking. A tag-only filter starts a JVM per candidate class.
   include '**/*LowMemory*'
   exclude fullSizeDecoder
