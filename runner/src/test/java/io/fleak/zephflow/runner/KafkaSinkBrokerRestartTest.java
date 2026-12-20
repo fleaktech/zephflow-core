@@ -52,8 +52,9 @@ import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.testcontainers.kafka.KafkaContainer;
 
 /**
@@ -101,9 +102,11 @@ class KafkaSinkBrokerRestartTest {
     sourceBroker.stop();
   }
 
-  @Test
-  void anOutageShorterThanTheDeliveryTimeoutPausesThePipelineAndLosesNoRecord() throws Exception {
-    CompletableFuture<Void> run = startPipeline(Map.of());
+  @ParameterizedTest
+  @EnumSource
+  void anOutageShorterThanTheDeliveryTimeoutPausesThePipelineAndLosesNoRecord(
+      GeneratedCodeProbe.Mode mode) throws Exception {
+    CompletableFuture<Void> run = startPipeline(mode, Map.of());
     Set<String> produced = new HashSet<>();
     try (KafkaProducer<String, String> producer = producer(sourceBroker)) {
       produceFor(producer, Duration.ofSeconds(5), produced);
@@ -120,11 +123,13 @@ class KafkaSinkBrokerRestartTest {
     assertNoneMissing(produced, delivered);
   }
 
-  @Test
-  void anOutageLongerThanTheDeliveryTimeoutFailsTheRunAndARetryDeliversEveryRecord()
-      throws Exception {
+  @ParameterizedTest
+  @EnumSource
+  void anOutageLongerThanTheDeliveryTimeoutFailsTheRunAndARetryDeliversEveryRecord(
+      GeneratedCodeProbe.Mode mode) throws Exception {
     CompletableFuture<Void> firstRun =
         startPipeline(
+            mode,
             Map.of("delivery.timeout.ms", "3000", "request.timeout.ms", "1000", "linger.ms", "10"));
     Set<String> produced = new HashSet<>();
     try (KafkaProducer<String, String> producer = producer(sourceBroker)) {
@@ -141,10 +146,11 @@ class KafkaSinkBrokerRestartTest {
 
     // What Grid does with a failed task: run it again, from the last committed position.
     startSinkBroker();
-    CompletableFuture<Void> retry = startPipeline(Map.of());
+    CompletableFuture<Void> retry = startPipeline(mode, Map.of());
     Set<String> delivered = consumeUntil(produced, retry, Duration.ofSeconds(180));
     drain(retry);
 
+    assertFalse(retry.isCompletedExceptionally(), "retry failed: " + describe(retry));
     assertNoneMissing(produced, delivered);
   }
 
@@ -157,14 +163,13 @@ class KafkaSinkBrokerRestartTest {
     sinkBroker.getDockerClient().startContainerCmd(sinkBroker.getContainerId()).exec();
   }
 
-  private void drain(CompletableFuture<Void> run) throws IOException {
+  private void drain(CompletableFuture<Void> run) throws Exception {
     Files.writeString(controlFile(), "drain");
     try {
       run.get(60, TimeUnit.SECONDS);
-    } catch (Exception ignored) {
-      // the assertions report how the run ended
+    } finally {
+      Files.delete(controlFile());
     }
-    Files.delete(controlFile());
   }
 
   private static void assertNoneMissing(Set<String> produced, Set<String> delivered) {
@@ -182,11 +187,12 @@ class KafkaSinkBrokerRestartTest {
     return false;
   }
 
-  private CompletableFuture<Void> startPipeline(Map<String, String> sinkProperties) {
-    return CompletableFuture.runAsync(() -> runPipeline(sinkProperties));
+  private CompletableFuture<Void> startPipeline(
+      GeneratedCodeProbe.Mode mode, Map<String, String> sinkProperties) {
+    return CompletableFuture.runAsync(() -> runPipeline(mode, sinkProperties));
   }
 
-  private void runPipeline(Map<String, String> sinkProperties) {
+  private void runPipeline(GeneratedCodeProbe.Mode mode, Map<String, String> sinkProperties) {
     JobConfig jobConfig =
         JobConfig.builder()
             .dagDefinition(pipelineDefinition(sinkProperties))
@@ -195,11 +201,12 @@ class KafkaSinkBrokerRestartTest {
             .service("test_service")
             .build();
     try {
-      DagExecutor.createDagExecutor(
+      var executor =
+          DagExecutor.createDagExecutor(
               jobConfig,
               DagExecutor.loadCommands(),
-              new MetricClientProvider.NoopMetricClientProvider())
-          .executeDagWithRunFiles(null, controlFile());
+              new MetricClientProvider.NoopMetricClientProvider());
+      mode.execute(executor, null, controlFile(), true);
     } catch (Exception e) {
       throw new CompletionException(e);
     }

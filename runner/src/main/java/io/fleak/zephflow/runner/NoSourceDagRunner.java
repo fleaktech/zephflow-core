@@ -111,6 +111,7 @@ public class NoSourceDagRunner {
   private final MetricClientProvider metricClientProvider;
   private final DagRunCounters counters;
   private final boolean useDlq;
+  private final DagProgram program;
   private final BoundedDefinition boundedDefinition;
   private BoundedExecution boundedExecution;
 
@@ -145,7 +146,25 @@ public class NoSourceDagRunner {
       MetricClientProvider metricClientProvider,
       DagRunCounters counters,
       boolean useDlq) {
-    this(edgesFromSource, compiledDagWithoutSource, metricClientProvider, counters, useDlq, null);
+    this(null, edgesFromSource, compiledDagWithoutSource, metricClientProvider, counters, useDlq);
+  }
+
+  NoSourceDagRunner(
+      DagProgram program,
+      List<Edge> edgesFromSource,
+      Dag<OperatorCommand> compiledDagWithoutSource,
+      MetricClientProvider metricClientProvider,
+      DagRunCounters counters,
+      boolean useDlq) {
+    this(
+        edgesFromSource,
+        compiledDagWithoutSource,
+        metricClientProvider,
+        counters,
+        useDlq,
+        null,
+        new ReentrantLock(),
+        program);
   }
 
   NoSourceDagRunner(
@@ -174,6 +193,27 @@ public class NoSourceDagRunner {
       boolean useDlq,
       BoundedDefinition boundedDefinition,
       ReentrantLock pipelineLock) {
+    this(
+        edgesFromSource,
+        compiledDagWithoutSource,
+        metricClientProvider,
+        counters,
+        useDlq,
+        boundedDefinition,
+        pipelineLock,
+        null);
+  }
+
+  private NoSourceDagRunner(
+      List<Edge> edgesFromSource,
+      Dag<OperatorCommand> compiledDagWithoutSource,
+      MetricClientProvider metricClientProvider,
+      DagRunCounters counters,
+      boolean useDlq,
+      BoundedDefinition boundedDefinition,
+      ReentrantLock pipelineLock,
+      DagProgram program) {
+    this.program = program;
     this.edgesFromSource = edgesFromSource;
     this.compiledDagWithoutSource = compiledDagWithoutSource;
     this.metricClientProvider = metricClientProvider;
@@ -256,7 +296,7 @@ public class NoSourceDagRunner {
               compiledDagWithoutSource.downstreamEdges(input.nodeId()),
               context);
         } else {
-          processEvent(input.nodeId(), null, input.records(), context);
+          processBoundedEvent(input.nodeId(), null, input.records(), context);
         }
       }
       context.bindingId = null;
@@ -536,14 +576,19 @@ public class NoSourceDagRunner {
       counters.increaseOutputEventCounter(events.size(), tags);
       return;
     }
-    for (var e : outgoingEdges) {
+    // Resolve the generated route before visiting children. Keep the same stack depth in both
+    // modes.
+    int[] route = program == null ? null : program.dispatch(currentNodeId);
+    int index = 0;
+    for (var edge : outgoingEdges) {
       if (runContext.bounded != null) runContext.bounded.checkpoint();
       // Failure isolation: a node failure aborts only its own subtree; sibling branches still run.
       // Recorded failures may trigger the DLQ once the whole run finishes (see run()).
       // Data isolation relies on the command contract (no in-place mutation of input records), so
       // fan-out branches safely share the same event objects with no per-branch copy.
       try {
-        processEvent(e.getTo(), currentNodeId, events, runContext);
+        var target = route == null ? null : program.targets().get(route[index++]);
+        processEvent(edge.getTo(), target, currentNodeId, events, runContext);
       } catch (NodeExecutionException nee) {
         if (runContext.bounded != null) throw nee;
         runContext.dagResult.recordUnidentifiedFailure(
@@ -566,8 +611,9 @@ public class NoSourceDagRunner {
     }
   }
 
-  void processEvent(
+  private void processEvent(
       String currentNodeId,
+      DagProgram.Target target,
       String upstreamNodeId,
       List<RecordFleakData> events,
       RunContext runContext) {
@@ -575,14 +621,19 @@ public class NoSourceDagRunner {
       processBoundedEvent(currentNodeId, upstreamNodeId, events, runContext);
       return;
     }
-    Node<OperatorCommand> compiledNode = compiledDagWithoutSource.lookupNode(currentNodeId);
+    var compiledNode =
+        target == null ? compiledDagWithoutSource.lookupNode(currentNodeId) : target.node();
     OperatorCommand command = compiledNode.getNodeContent();
-    List<Edge> downstreamEdges = compiledDagWithoutSource.downstreamEdges(currentNodeId);
+    List<Edge> downstreamEdges =
+        target == null
+            ? compiledDagWithoutSource.downstreamEdges(currentNodeId)
+            : target.outgoing();
 
     try {
       // Inside the try: terminate() may have closed the command since the run initialized it
       ExecutionContext executionContext = command.getExecutionContext();
       if (command instanceof ScalarCommand scalarCommand) {
+        if (target != null) executionContext = target.context(executionContext);
         // Process the event through a scalar command
         ScalarCommand.ProcessResult result =
             scalarCommand.process(events, runContext.callingUser, executionContext);

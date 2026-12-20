@@ -14,6 +14,7 @@
 package io.fleak.zephflow.runner.dag;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.lib.utils.JsonUtils;
@@ -36,6 +37,14 @@ import lombok.NoArgsConstructor;
 public class AdjacencyListDagDefinition {
   private JobContext jobContext;
   private List<DagNode> dag;
+
+  /** Requested by a Grid deployment. Omit the default from ordinary workflow definitions. */
+  @JsonInclude(JsonInclude.Include.NON_DEFAULT)
+  private boolean compiledDagEnabled;
+
+  public AdjacencyListDagDefinition(JobContext jobContext, List<DagNode> dag) {
+    this(jobContext, dag, false);
+  }
 
   @Data
   @NoArgsConstructor

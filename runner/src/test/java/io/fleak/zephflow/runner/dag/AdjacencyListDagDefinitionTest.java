@@ -18,6 +18,8 @@ import static io.fleak.zephflow.lib.utils.YamlUtils.fromYamlString;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import io.fleak.zephflow.lib.utils.JsonUtils;
+import io.fleak.zephflow.lib.utils.YamlUtils;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
@@ -26,6 +28,23 @@ import org.junit.jupiter.api.Test;
 
 /** Created by bolei on 3/21/25 */
 class AdjacencyListDagDefinitionTest {
+
+  @Test
+  void onlyAnOptInAddsAFieldToTheTask() throws IOException {
+    var definition = new AdjacencyListDagDefinition(null, List.of());
+    for (var mapper : List.of(JsonUtils.OBJECT_MAPPER, YamlUtils.OBJECT_MAPPER)) {
+      definition.setCompiledDagEnabled(false);
+      String ordinary = mapper.writeValueAsString(definition);
+      assertFalse(ordinary.contains("compiledDagEnabled"));
+      assertFalse(
+          mapper.readValue(ordinary, AdjacencyListDagDefinition.class).isCompiledDagEnabled());
+      definition.setCompiledDagEnabled(true);
+      String enabled = mapper.writeValueAsString(definition);
+      assertTrue(mapper.readTree(enabled).get("compiledDagEnabled").isBoolean());
+      assertTrue(
+          mapper.readValue(enabled, AdjacencyListDagDefinition.class).isCompiledDagEnabled());
+    }
+  }
 
   @Test
   void testToString() throws IOException {
