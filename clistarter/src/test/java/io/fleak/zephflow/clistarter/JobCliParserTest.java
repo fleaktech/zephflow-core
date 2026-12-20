@@ -39,6 +39,16 @@ import org.junit.jupiter.api.io.TempDir;
 class JobCliParserTest {
 
   @Test
+  void readsTheGridTaskOptInFromTheWorkflowFile(@TempDir Path tempDir) throws Exception {
+    Path file = tempDir.resolve("workflow.yml");
+    Files.writeString(file, "compiledDagEnabled: true\njobContext: {}\ndag: []\n");
+    JobConfig job =
+        JobCliParser.parseArgs(new String[] {"--service", "grid", "-f", file.toString()});
+    assertEquals("grid", job.getService());
+    assertTrue(job.getDagDefinition().isCompiledDagEnabled());
+  }
+
+  @Test
   void parseArgs_loadDagFromCli() throws ParseException {
     String dagDefStr = MiscUtils.loadStringFromResource("/test_dag_stdio.yml");
     String dagDefBase64Str = MiscUtils.toBase64String(dagDefStr.getBytes());
