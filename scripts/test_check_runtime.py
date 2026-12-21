@@ -234,7 +234,7 @@ class RuntimeTest(unittest.TestCase):
         self.assertIn('stale', str(runtime.evaluate(self.directory, {queue})[0]))
 
     def test_command_exit_and_all_diagnostics(self):
-        policy_exit = 0
+        policy_exit = 1
         for scenario, expected in [('ok', 0), ('failed', 7), ('incomplete', 1),
                                    ('class', policy_exit), ('run', policy_exit), ('both', policy_exit),
                                    ('golden-ok', 0), ('golden-both', policy_exit)]:
