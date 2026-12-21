@@ -140,6 +140,78 @@ class SimpleSourceCommandCommitTest {
   }
 
   @Test
+  void aRecordWhoseOutputASinkRejectedAfterHandoverIsDeadLetteredBeforeTheCommit()
+      throws Exception {
+    List<String> calls = new ArrayList<>();
+    List<List<RecordFleakData>> accepted = new ArrayList<>();
+    sourceEventAcceptor =
+        new SourceEventAcceptor() {
+          @Override
+          public void accept(List<RecordFleakData> records) {
+            accepted.add(records);
+          }
+
+          @Override
+          public void beforeCommit() {
+            calls.add("beforeCommit");
+          }
+
+          @Override
+          public List<RejectedInput> takeRejectedInputs() {
+            if (accepted.size() != 3) {
+              return List.of();
+            }
+            // two records of the second input were rejected, and one of an input not handed over
+            return List.of(
+                new RejectedInput(accepted.get(1), "sink", "Kafka send failed (MESSAGE_TOO_LARGE)"),
+                new RejectedInput(accepted.get(1), "sink", "Kafka send failed (INVALID_RECORD)"),
+                new RejectedInput(List.of(), "sink", "Kafka send failed (INVALID_RECORD)"));
+          }
+
+          @Override
+          public void terminate() {}
+        };
+    mockCommitter = () -> calls.add("commit");
+    List<SerializedEvent> testData = createTestData(4);
+    when(encoder.serialize(any())).thenAnswer(invocation -> invocation.getArgument(0));
+    doAnswer(
+            invocation -> {
+              calls.add("deadLetter " + new String(testData.get(1).value()));
+              return null;
+            })
+        .when(dlqWriter)
+        .writeToDlq(
+            anyLong(),
+            same(testData.get(1)),
+            eq("Kafka send failed (MESSAGE_TOO_LARGE)"),
+            eq("sink"));
+    doAnswer(invocation -> calls.add("flushDeadLetters")).when(dlqWriter).flush();
+
+    new TestSourceCommand().testProcessFetchedData(testData, BatchCommitStrategy.ofBatchSize(3));
+
+    assertEquals(
+        List.of(
+            "flushDeadLetters",
+            "beforeCommit",
+            "deadLetter test1",
+            "flushDeadLetters",
+            "commit",
+            "flushDeadLetters",
+            "beforeCommit",
+            "commit"),
+        calls);
+    verify(dlqWriter, times(1)).writeToDlq(anyLong(), any(), anyString(), anyString());
+  }
+
+  @Test
+  void aSourceThatNeverCommitsStillTakesRejectedInputsSoTheyDoNotPileUp() throws Exception {
+    new TestSourceCommand().testProcessFetchedData(createTestData(2), NoCommitStrategy.INSTANCE);
+
+    verify(sourceEventAcceptor).takeRejectedInputs();
+    verify(dlqWriter, never()).writeToDlq(anyLong(), any(), anyString(), anyString());
+  }
+
+  @Test
   void testCommitCoversOnlyRecordsHandedOverSoFar() throws Exception {
     List<Integer> committedThrough = new ArrayList<>();
     mockCommitter =

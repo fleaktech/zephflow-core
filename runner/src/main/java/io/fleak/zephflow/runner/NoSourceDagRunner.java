@@ -29,6 +29,7 @@ import io.fleak.zephflow.api.OperatorCommand;
 import io.fleak.zephflow.api.PipelineTerminatedException;
 import io.fleak.zephflow.api.ScalarCommand;
 import io.fleak.zephflow.api.ScalarSinkCommand;
+import io.fleak.zephflow.api.SourceEventAcceptor;
 import io.fleak.zephflow.api.WindowFlushable;
 import io.fleak.zephflow.api.execution.*;
 import io.fleak.zephflow.api.execution.ExecutionObserver.Invocation;
@@ -427,6 +428,25 @@ public class NoSourceDagRunner {
     return DeliveryCheck.allOf(checks);
   }
 
+  /**
+   * The inputs of {@link #run} a sink rejected a record of after the run returned. Complete for
+   * every run so far once {@link #awaitDeliveryConfirmation} or {@link #markDelivery} has returned.
+   */
+  public List<SourceEventAcceptor.RejectedInput> takeRejectedInputs() {
+    List<SourceEventAcceptor.RejectedInput> rejected = new ArrayList<>();
+    for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
+      OperatorCommand command = node.getNodeContent();
+      if (command instanceof CommitBarrierSink sink && command.isInitialized()) {
+        for (CommitBarrierSink.RejectedWrite write : sink.takeRejectedWrites()) {
+          rejected.add(
+              new SourceEventAcceptor.RejectedInput(
+                  write.input(), node.getId(), write.errorMessage()));
+        }
+      }
+    }
+    return rejected;
+  }
+
   private interface BarrierSinkAction {
     void apply(CommitBarrierSink sink) throws Exception;
   }
@@ -519,6 +539,7 @@ public class NoSourceDagRunner {
             .dagResult(dagResult)
             .metricClientProvider(metricClientProvider)
             .runConfig(runConfig)
+            .input(routeInput ? events : null)
             .build();
     try {
       if (routeInput) {
@@ -712,6 +733,10 @@ public class NoSourceDagRunner {
     ScalarSinkCommand.SinkResult result = null;
     RuntimeException failure = null;
     try {
+      // Without a DLQ nobody takes the rejected writes, so none are kept
+      if (useDlq && sinkCommand instanceof CommitBarrierSink barrierSink) {
+        barrierSink.attributeWritesTo(runContext.input);
+      }
       result = sinkCommand.writeToSink(events, runContext.callingUser, executionContext);
     } catch (RuntimeException e) {
       failure = e;
@@ -1418,6 +1443,9 @@ public class NoSourceDagRunner {
     NoSourceDagRunner.DagRunConfig runConfig;
     BoundedExecution bounded;
     String bindingId;
+
+    /** The records the source handed to this run; null for a flush no input stands behind. */
+    List<RecordFleakData> input;
 
     /** The records each sink received in this run, by identity. */
     @Builder.Default Map<String, Set<RecordFleakData>> sinkInputsByNodeId = new HashMap<>();
