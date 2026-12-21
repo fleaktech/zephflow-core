@@ -25,6 +25,7 @@ import io.fleak.zephflow.lib.commands.eval.compiled.nodes.PathSelectNode;
 import io.fleak.zephflow.lib.commands.eval.compiled.nodes.PrimaryWithStepsNode;
 import io.fleak.zephflow.lib.commands.eval.compiled.nodes.StepNode;
 import io.fleak.zephflow.lib.commands.eval.compiled.nodes.VariableNode;
+import io.fleak.zephflow.lib.utils.AntlrUtils;
 import io.fleak.zephflow.lib.utils.MiscUtils;
 import java.util.List;
 
@@ -91,9 +92,7 @@ class ExistsFunction implements FeelFunction {
     } else {
       throw new IllegalArgumentException(
           "exists expects a path expression such as $.a.b but found: "
-              + (lazyArgTexts.isEmpty()
-                  ? arg.getClass().getSimpleName()
-                  : lazyArgTexts.getFirst()));
+              + AntlrUtils.sourceText(originalCtx.arguments().expression().getFirst()));
     }
 
     if (steps.isEmpty()) {
