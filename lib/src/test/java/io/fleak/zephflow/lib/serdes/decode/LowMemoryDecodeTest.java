@@ -77,15 +77,11 @@ import org.tukaani.xz.XZOutputStream;
 class LowMemoryDecodeTest {
 
   private static final long MIB = 1024L * 1024;
-  private static final long TARGET_BYTES = 300 * MIB;
+  static final long TARGET_BYTES = 300 * MIB;
   static final long STREAM_BYTES = 144 * MIB;
   static final long IDENTIFIER_BYTES = 16 * MIB;
-  private static final DecodeLimits LIMITS = new DecodeLimits(1024 * 1024, 4 * 1024 * 1024);
-  private static final String PAD = "x".repeat(200);
-  private static final String XML_EVENTS =
-      "{\"format\":{\"type\":\"xml\",\"mode\":\"elements\",\"recordPath\":\"/Events/Event\"}}";
-  private static final String YAML_MULTI =
-      "{\"format\":{\"type\":\"yaml\",\"mode\":\"multi_document\"}}";
+  static final DecodeLimits LIMITS = new DecodeLimits(1024 * 1024, 4 * 1024 * 1024);
+  static final String PAD = "x".repeat(200);
   private static final String MULTILINE =
       "{\"format\":{\"type\":\"text\",\"framing\":{\"type\":\"multiline\",\"continuePattern\":\"^\\\\s\"}}}";
 
@@ -243,89 +239,44 @@ class LowMemoryDecodeTest {
             LIMITS));
   }
 
-  @Test
-  void csvFarLargerThanTheHeap() {
-    long records = TARGET_BYTES / 220;
-    InputStream input = generated(records, i -> i + ",\"" + PAD + "\"\n", "id,pad\n", "");
+  static void assertZstdCodec() {
+    assertCodec("zstd", ZstdOutputStreamNoFinalizer::new, TARGET_BYTES);
+  }
+
+  static void assertLz4Codec() {
+    assertCodec("lz4", FramedLZ4CompressorOutputStream::new, TARGET_BYTES);
+  }
+
+  static void assertSnappyAndDeflate() {
+    assertCodec("snappy", FramedSnappyCompressorOutputStream::new, TARGET_BYTES);
+    assertCodec("deflate", DeflaterOutputStream::new, TARGET_BYTES);
+  }
+
+  static void assertXzCodec() {
+    assertCodec("xz", out -> new XZOutputStream(out, new LZMA2Options(1)), TARGET_BYTES);
+  }
+
+  static void assertBzip2Codec() {
+    // bzip2 compresses slowly. 100 MB is still well above the 64 MiB heap.
+    assertCodec("bzip2", BZip2CompressorOutputStream::new, TARGET_BYTES / 3);
+  }
+
+  private static void assertCodec(String codec, Compressor compressor, long bytes) {
+    long records = bytes / 210;
+    InputStream input =
+        compressed(
+            generated(records, i -> PAD + i + "\n", "", ""),
+            out -> new BufferedOutputStream(compressor.wrap(out), 64 * 1024));
     assertEquals(
         Map.of("Decoded", records),
-        count(decoder("{\"format\":{\"type\":\"csv\"}}"), input, LIMITS));
-  }
-
-  @Test
-  void hugeCsvFieldIsOversizedAndTheNextRowStillDecodes() {
-    InputStream input =
-        generated(TARGET_BYTES / 1000, i -> "x".repeat(1000), "id,pad\n1,\"", "\"\n2,ok\n");
-    assertEquals(
-        Map.of("Oversized", 1L, "Decoded", 1L),
-        count(decoder("{\"format\":{\"type\":\"csv\"}}"), input, LIMITS));
-  }
-
-  @Test
-  void xmlElementsFarLargerThanTheHeap() {
-    long records = TARGET_BYTES / 230;
-    InputStream input =
-        generated(
-            records,
-            i -> "<Event id=\"" + i + "\"><p>" + PAD + "</p></Event>",
-            "<Events>",
-            "</Events>");
-    assertEquals(Map.of("Decoded", records), count(decoder(XML_EVENTS), input, LIMITS));
-  }
-
-  @Test
-  void hugeXmlElementIsOversized() {
-    InputStream input =
-        generated(
-            TARGET_BYTES / 1000,
-            i -> "x".repeat(1000),
-            "<Events><Event>1</Event><Event>",
-            "</Event></Events>");
-    assertEquals(Map.of("Decoded", 1L, "Oversized", 1L), count(decoder(XML_EVENTS), input, LIMITS));
-  }
-
-  @Test
-  void yamlDocumentsFarLargerThanTheHeap() {
-    long records = TARGET_BYTES / 220;
-    InputStream input = generated(records, i -> "---\ni: " + i + "\np: " + PAD + "\n", "", "");
-    assertEquals(Map.of("Decoded", records), count(decoder(YAML_MULTI), input, LIMITS));
-  }
-
-  @Test
-  void hugeYamlDocumentIsOversized() {
-    InputStream input =
-        generated(TARGET_BYTES / 1000, i -> "x".repeat(1000), "a: 1\n---\nb: ", "\n");
-    assertEquals(Map.of("Decoded", 1L, "Oversized", 1L), count(decoder(YAML_MULTI), input, LIMITS));
-  }
-
-  static void assertOtherCodecs() {
-    record Case(String codec, Compressor compressor, long bytes) {}
-    List<Case> cases =
-        List.of(
-            new Case("zstd", ZstdOutputStreamNoFinalizer::new, TARGET_BYTES),
-            new Case("lz4", FramedLZ4CompressorOutputStream::new, TARGET_BYTES),
-            new Case("snappy", FramedSnappyCompressorOutputStream::new, TARGET_BYTES),
-            new Case("deflate", DeflaterOutputStream::new, TARGET_BYTES),
-            new Case("xz", out -> new XZOutputStream(out, new LZMA2Options(1)), TARGET_BYTES),
-            // bzip2 compresses slowly; 100 MB is still well above the 64 MiB heap.
-            new Case("bzip2", BZip2CompressorOutputStream::new, TARGET_BYTES / 3));
-    for (Case c : cases) {
-      long records = c.bytes() / 210;
-      InputStream input =
-          compressed(
-              generated(records, i -> PAD + i + "\n", "", ""),
-              out -> new BufferedOutputStream(c.compressor().wrap(out), 64 * 1024));
-      assertEquals(
-          Map.of("Decoded", records),
-          count(
-              decoder(
-                  "{\"compression\":\""
-                      + c.codec()
-                      + "\",\"format\":{\"type\":\"text\",\"framing\":{\"type\":\"line\"}}}"),
-              input,
-              LIMITS),
-          c.codec());
-    }
+        count(
+            decoder(
+                "{\"compression\":\""
+                    + codec
+                    + "\",\"format\":{\"type\":\"text\",\"framing\":{\"type\":\"line\"}}}"),
+            input,
+            LIMITS),
+        codec);
   }
 
   @Test
@@ -665,8 +616,7 @@ class LowMemoryDecodeTest {
         Map.of("Decoded", 2L, "Failed", 1L), count(decoder(protobufConfig()), input, LIMITS));
   }
 
-  private static Map<String, Long> count(
-      RecordDecoder decoder, InputStream input, DecodeLimits limits) {
+  static Map<String, Long> count(RecordDecoder decoder, InputStream input, DecodeLimits limits) {
     Map<String, Long> counts = new LinkedHashMap<>();
     try (RecordCursor cursor = decoder.open(() -> input, limits)) {
       DecodeOutcome outcome;
@@ -679,7 +629,7 @@ class LowMemoryDecodeTest {
     return counts;
   }
 
-  private static InputStream generated(
+  static InputStream generated(
       long count, LongFunction<String> item, String prefix, String suffix) {
     return generated(count, item, prefix, suffix, StandardCharsets.UTF_8);
   }

@@ -5,7 +5,7 @@
 name: golden
 
 on:
-  pull_request:
+  workflow_call:
   push:
     branches: [main]
 
@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: golden-${{ github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        id: checkout
         with:
           fetch-depth: 0          # the fixture-count check diffs against the base branch
 
@@ -35,12 +36,18 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Run golden tests
-        run: ./gradlew :lib:goldenTest --no-daemon
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            python3 -B scripts/check_test_runtime.py golden ./gradlew :lib:goldenTest --no-daemon \
+              --init-script scripts/test-runtime.gradle
+          else
+            ./gradlew :lib:goldenTest --no-daemon
+          fi
 
       # A golden fixture may be added, never silently dropped. No labels, no CODEOWNERS:
       # deleting or renaming a fixture is deliberate — this just makes it visible (red).
       - name: Fixture count must not drop
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.checkout.outcome == 'success' }}
         run: |
           base=$(git ls-tree -r --name-only "origin/${{ github.base_ref }}" -- "$GOLDEN_DIR" | grep -c '/input\.jsonl$' || true)
           head=$(git ls-tree -r --name-only HEAD -- "$GOLDEN_DIR" | grep -c '/input\.jsonl$' || true)

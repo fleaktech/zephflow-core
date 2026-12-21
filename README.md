@@ -44,7 +44,7 @@ and low-memory tests run separately from the queue. Both `check` and `build` run
 `:lib:lowMemoryTest` with a fresh 64 MiB JVM per class. Up to four classes run at once,
 limited by available processors and Gradle workers. To filter the decoder checks, use
 `--tests '*CodecLowMemoryDecodeTest'` for the six codecs, `--tests '*AutomaticLowMemoryDecodeTest'`
-for automatic framing, or `--tests '*LowMemoryDecodeTest'` for all three decoder classes.
+for automatic framing, or `--tests '*LowMemoryDecodeTest'` for all decoder classes.
 
 JUnit XML, HTML and JaCoCo reports keep their usual locations under `lib/build`.
 Per-worker logs, execution timelines and run summaries are under `lib/build/test-queue/runs`.
@@ -52,8 +52,8 @@ Successful runs save class durations in `lib/build/test-queue/durations.json` fo
 later runs; `clean` removes this local history. Classes without recorded durations run first,
 followed by known classes from longest to shortest.
 
-The CI/CD workflow enables the queue with 4 JVMs, each using a 512 MiB maximum heap, on the
-existing `ubuntu-latest` runner. Before the build, it copies the measured starting priorities
+The CI/CD workflow uses 5 queue JVMs for pull requests and 4 for other builds, each with a
+512 MiB maximum heap on the existing `ubuntu-latest` runner. Before the build, it copies the measured starting priorities
 from `scripts/test-queue/durations.json` into the local history file. This gives fresh runners
 a duration-based order on their first run. Successful runs update the copy under `build/`;
 they do not modify the versioned starting priorities. The durations affect scheduling only,

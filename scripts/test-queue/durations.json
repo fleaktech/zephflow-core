@@ -1,8 +1,13 @@
 {
-  "source": "GitHub Actions 50656107922 attempt 1 job seed, revision 4c0fc3238f9d35a936c18ae2e3bea48e29712530, ubuntu-latest JDK 21, 4 workers x 512 MiB, 459 classes, 5043 cases, 15 skipped, no failures. Scheduling priorities only.",
+  "source": "GitHub Actions 50656107922 attempt 1 job seed, revision 4c0fc3238f9d35a936c18ae2e3bea48e29712530, ubuntu-latest JDK 21, 4 workers x 512 MiB, 459 classes, 5043 cases, 15 skipped, no failures. Split S3 and JDBC groups use sums of case times from GitHub Actions 50823602112. Scheduling priorities only. Estimates for the separate LZ4 window and CEF budget classes use the moved cases in GitHub Actions 50864482323.",
   "durations_seconds": {
-    "io.fleak.zephflow.lib.commands.jdbcsink.JdbcSinkFlusherHungDatabaseTest": 75.843339784,
-    "io.fleak.zephflow.lib.commands.s3.BatchS3FlusherTest": 74.081546411,
+    "io.fleak.zephflow.lib.serdes.decode.Lz4WindowCodecDecodeTest": 32.275,
+    "io.fleak.zephflow.lib.serdes.decode.CefBudgetAutoFormatTest": 29.387,
+    "io.fleak.zephflow.lib.commands.jdbcsink.JdbcSinkFlusherHungDatabaseTest": 20.024,
+    "io.fleak.zephflow.lib.commands.jdbcsink.JdbcSinkFlusherConnectionDeadlineTest": 20.145,
+    "io.fleak.zephflow.lib.commands.s3.BatchS3FlusherTest": 14.636,
+    "io.fleak.zephflow.lib.commands.s3.BatchS3FlusherDeliveryTest": 30.872,
+    "io.fleak.zephflow.lib.commands.s3.BatchS3FlusherFormatTest": 15.17,
     "io.fleak.zephflow.lib.commands.s3realtimesource.S3RealtimeSourceCommandIntegrationTest": 57.933157992,
     "io.fleak.zephflow.lib.commands.timescaledbsink.TimescaleDbSinkCommandIntegrationTest": 43.011318256,
     "io.fleak.zephflow.lib.commands.splunkhecsink.SplunkHecSinkFlusherTest": 38.432534285,
