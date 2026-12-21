@@ -240,7 +240,7 @@ def run(command, required):
         errors, violations = evaluate(directory, required)
     for problem in errors + violations:
         print('Test runtime:', problem, file=sys.stderr)
-    return status or int(bool(errors))
+    return status or int(bool(errors or violations))
 
 
 def timed_loader(record, clock):
