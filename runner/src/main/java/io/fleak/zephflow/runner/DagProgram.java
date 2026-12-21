@@ -20,6 +20,7 @@ import io.fleak.zephflow.api.OperatorCommand;
 import io.fleak.zephflow.api.structure.ArrayFleakData;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.assertion.AssertionExecutionContext;
 import io.fleak.zephflow.lib.commands.eval.EvalExecutionContext;
 import io.fleak.zephflow.lib.commands.eval.compiled.CompiledExpression;
 import io.fleak.zephflow.lib.commands.eval.compiled.EvalContext;
@@ -46,7 +47,13 @@ record DagProgram(
     // The command can be reinitialized. Always borrow the live context for this visit only.
     ExecutionContext context(ExecutionContext current) {
       if (expression == null) return current;
-      var eval = (EvalExecutionContext) current;
+      if (current instanceof AssertionExecutionContext assertion) {
+        return assertion.withEvalContext(borrow(assertion.evalContext()));
+      }
+      return borrow((EvalExecutionContext) current);
+    }
+
+    private EvalExecutionContext borrow(EvalExecutionContext eval) {
       return new EvalExecutionContext(
           eval.getInputMessageCounter(),
           eval.getOutputMessageCounter(),

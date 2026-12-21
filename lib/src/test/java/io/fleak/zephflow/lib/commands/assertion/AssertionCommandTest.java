@@ -23,13 +23,20 @@ import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.ScalarCommand;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
+import io.fleak.zephflow.api.structure.BooleanPrimitiveFleakData;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.TestUtils;
+import io.fleak.zephflow.lib.antlr.EvalExpressionParser;
+import io.fleak.zephflow.lib.commands.eval.compiled.CompiledExpression;
+import io.fleak.zephflow.lib.commands.eval.compiled.ExpressionCompiler;
+import io.fleak.zephflow.lib.utils.AntlrUtils;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Created by bolei on 11/13/24 */
 class AssertionCommandTest {
@@ -81,30 +88,195 @@ class AssertionCommandTest {
   }
 
   @Test
-  void assertionFailureMessageKeepsExpressionAsWritten() {
+  void andFailureNamesTheFalseClause() {
     assertEquals(
-        "assertion '$.actor != null and $.account != null' failed",
+        "assertion '$.actor != null and $.account != null' failed: '$.account != null' is false",
         failAssertion("$.actor != null and $.account != null"));
   }
 
   @Test
-  void assertionFailureMessageKeepsLineBreaksInMultiLineExpression() {
+  void andFailureNamesTheFirstFalseClause() {
     assertEquals(
-        "assertion '$.actor != null\n  and $.account != null' failed",
-        failAssertion("\n$.actor != null\n  and $.account != null\n"));
+        "assertion '$.account != null and $.missing != null' failed: '$.account != null' is false",
+        failAssertion("$.account != null and $.missing != null"));
+  }
+
+  @Test
+  void andFailureCountsNullClauseAsFalse() {
+    assertEquals(
+        "assertion '$.actor != null and $.account' failed: '$.account' is false",
+        failAssertion("$.actor != null and $.account"));
+  }
+
+  @Test
+  void orFailureSaysNoClauseIsTrue() {
+    assertEquals(
+        "assertion '$.a == 1 or $.b == 2' failed: no clause is true",
+        failAssertion("$.a == 1 or $.b == 2"));
+  }
+
+  @Test
+  void parenthesisedGroupIsReportedWhole() {
+    assertEquals(
+        "assertion '($.a == 1 or $.b == 2) and $.account != null' failed:"
+            + " '($.a == 1 or $.b == 2)' is false",
+        failAssertion("($.a == 1 or $.b == 2) and $.account != null"));
+  }
+
+  @Test
+  void andClauseThatThrowsIsReportedWithItsReason() {
+    String message = failAssertion("$.actor != null and parse_int($.actor) > 0");
+    assertTrue(
+        message.startsWith(
+            "assertion '$.actor != null and parse_int($.actor) > 0' failed:"
+                + " 'parse_int($.actor) > 0' raised: "),
+        message);
+    assertTrue(message.contains("alice"), message);
+  }
+
+  @Test
+  void orClauseThatThrowsIsReportedWithItsReason() {
+    String message = failAssertion("parse_int($.actor) > 0 or $.b == 2");
+    assertTrue(
+        message.startsWith(
+            "assertion 'parse_int($.actor) > 0 or $.b == 2' failed:"
+                + " 'parse_int($.actor) > 0' raised: "),
+        message);
+  }
+
+  @Test
+  void singleClauseThatThrowsFailsWithoutReason() {
+    assertEquals(
+        "assertion 'parse_int($.actor) > 0' failed", failAssertion("parse_int($.actor) > 0"));
+  }
+
+  @Test
+  void clauseThatThrowsWithoutMessageIsReportedByExceptionType() {
+    assertEquals(
+        "assertion '$.actor and $.a == 1 or $.b == 2' failed:"
+            + " '$.actor and $.a == 1' raised: UnsupportedOperationException",
+        failAssertion("$.actor and $.a == 1 or $.b == 2"));
+  }
+
+  @Test
+  void orFailureCountsNullClausesAsFalse() {
+    assertEquals(
+        "assertion '$.account or $.missing' failed: no clause is true",
+        failAssertion("$.account or $.missing"));
+  }
+
+  @Test
+  void nonBooleanClauseFailsTheAssertion() {
+    assertEquals(
+        "assertion '$.actor != null and dict(a=1)' failed: 'dict(a=1)' is not a boolean",
+        failAssertion("$.actor != null and dict(a=1)"));
+    assertEquals(
+        "assertion 'dict(a=1) or true' failed: 'dict(a=1)' is not a boolean",
+        failAssertion("dict(a=1) or true"));
+  }
+
+  @Test
+  void onlyTheTopLevelIsSplit() {
+    assertEquals(
+        "assertion '$.a == 1 and $.b == 2 or $.c == 3' failed: no clause is true",
+        failAssertion("$.a == 1 and $.b == 2 or $.c == 3"));
+    assertEquals(
+        "assertion '$.c == 3 or $.actor != null and $.account != null' failed: no clause is true",
+        failAssertion("$.c == 3 or $.actor != null and $.account != null"));
+  }
+
+  @Test
+  void clauseTextKeepsLineBreaks() {
+    assertEquals(
+        "assertion '$.actor != null\n  and $.account\n    != null' failed:"
+            + " '$.account\n    != null' is false",
+        failAssertion("\n$.actor != null\n  and $.account\n    != null\n"));
+  }
+
+  @Test
+  void compoundAssertionPassesWhenItHolds() {
+    assertTrue(passesAssertion("$.actor != null and $.actor == 'alice'"));
+    assertTrue(passesAssertion("$.account or $.actor == 'alice'"));
+    // the clause after a true one is not evaluated, so its exception does not fail the record
+    assertTrue(passesAssertion("$.actor == 'alice' or parse_int($.actor) > 0"));
+    assertTrue(passesAssertion("$.a == 1 and $.b == 2 or $.actor == 'alice'"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "$.actor != null and $.account != null",
+        "$.actor != null and $.actor == 'alice'",
+        "$.a == 1 or $.b == 2",
+        "$.a == 1 or $.actor == 'alice'",
+        "$.account or $.actor == 'alice'",
+        "$.actor != null and $.account",
+        "$.actor != null and parse_int($.actor) > 0",
+        "$.account != null and parse_int($.actor) > 0",
+        "$.account != null and dict(a=1)",
+        "$.account or $.missing",
+        "$.actor and $.a == 1 or $.b == 2",
+        "parse_int($.actor) > 0 or true",
+        "$.actor == 'alice' or parse_int($.actor) > 0",
+        "$.actor != null and dict(a=1)",
+        "dict(a=1) or true",
+        "true or dict(a=1)",
+        "false or dict(a=1)",
+        "$.a == 1 and $.b == 2 or $.actor == 'alice'",
+        "($.a == 1 or $.actor == 'alice') and $.actor != null",
+      })
+  void clauseByClauseVerdictMatchesWholeExpression(String expression) {
+    RecordFleakData record = (RecordFleakData) FleakData.wrap(Map.of("actor", "alice"));
+    EvalExpressionParser parser =
+        (EvalExpressionParser) AntlrUtils.parseInput(expression, AntlrUtils.GrammarType.EVAL);
+    CompiledExpression wholeExpression = ExpressionCompiler.compile(parser.language(), null);
+    boolean wholeExpressionHolds;
+    try {
+      wholeExpressionHolds =
+          wholeExpression.evaluate(record) instanceof BooleanPrimitiveFleakData value
+              && value.isTrueValue();
+    } catch (Exception e) {
+      wholeExpressionHolds = false;
+    }
+    assertEquals(wholeExpressionHolds, passesAssertion(expression));
+  }
+
+  @Test
+  void compoundFilterDropsRecordWithoutError() {
+    AssertionCommand filterCommand =
+        (AssertionCommand)
+            new AssertionCommandFactory(false).createCommand("my_node", TestUtils.JOB_CONTEXT);
+    filterCommand.parseAndValidateArg(
+        Map.of("expression", "$.actor != null and $.account != null"));
+    RecordFleakData record = (RecordFleakData) FleakData.wrap(Map.of("actor", "alice"));
+    filterCommand.initialize(metricClientProvider);
+    ScalarCommand.ProcessResult processResult =
+        filterCommand.process(List.of(record), "test_user", filterCommand.getExecutionContext());
+
+    assertTrue(processResult.getOutput().isEmpty());
+    assertTrue(processResult.getFailureEvents().isEmpty());
+    verify(errorCounter, never()).increase(any());
   }
 
   private String failAssertion(String expression) {
+    ScalarCommand.ProcessResult processResult = processResultOf(expression);
+    assertTrue(processResult.getOutput().isEmpty());
+    return processResult.getFailureEvents().getFirst().errorMessage();
+  }
+
+  private boolean passesAssertion(String expression) {
+    return processResultOf(expression).getFailureEvents().isEmpty();
+  }
+
+  private ScalarCommand.ProcessResult processResultOf(String expression) {
     AssertionCommand assertionCommand =
         (AssertionCommand)
             new AssertionCommandFactory(true).createCommand("my_node", TestUtils.JOB_CONTEXT);
     assertionCommand.parseAndValidateArg(Map.of("expression", expression));
     RecordFleakData record = (RecordFleakData) FleakData.wrap(Map.of("actor", "alice"));
     assertionCommand.initialize(metricClientProvider);
-    ScalarCommand.ProcessResult processResult =
-        assertionCommand.process(
-            List.of(record), "test_user", assertionCommand.getExecutionContext());
-    return processResult.getFailureEvents().getFirst().errorMessage();
+    return assertionCommand.process(
+        List.of(record), "test_user", assertionCommand.getExecutionContext());
   }
 
   @Test
