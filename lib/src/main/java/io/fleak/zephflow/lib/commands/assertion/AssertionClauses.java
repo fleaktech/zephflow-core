@@ -70,9 +70,7 @@ final class AssertionClauses {
       return new AssertionClauses(
           expressionText, Join.AND, compile(andClauses, evalContext), boundedDiagnostics);
     }
-    Clause wholeExpression = new Clause(expressionText, evalContext.getCompiledExpression().root());
-    return new AssertionClauses(
-        expressionText, Join.SINGLE, List.of(wholeExpression), boundedDiagnostics);
+    return new AssertionClauses(expressionText, Join.SINGLE, List.of(), boundedDiagnostics);
   }
 
   private static List<Clause> compile(
@@ -88,10 +86,10 @@ final class AssertionClauses {
         .toList();
   }
 
-  Optional<String> failureMessage(RecordFleakData event) {
+  Optional<String> failureMessage(RecordFleakData event, ExpressionNode wholeExpression) {
     EvalContext evaluationContext = EvalContext.create(event, false, boundedDiagnostics);
     if (join == Join.SINGLE) {
-      return holdsIgnoringErrors(clauses.getFirst(), evaluationContext)
+      return holdsIgnoringErrors(wholeExpression, evaluationContext)
           ? Optional.empty()
           : Optional.of(failed(""));
     }
@@ -117,10 +115,10 @@ final class AssertionClauses {
     return join == Join.OR ? Optional.of(failed(": no clause is true")) : Optional.empty();
   }
 
-  private static boolean holdsIgnoringErrors(Clause clause, EvalContext evaluationContext) {
+  private static boolean holdsIgnoringErrors(
+      ExpressionNode expression, EvalContext evaluationContext) {
     try {
-      return clause.expression().evaluate(evaluationContext)
-              instanceof BooleanPrimitiveFleakData value
+      return expression.evaluate(evaluationContext) instanceof BooleanPrimitiveFleakData value
           && value.isTrueValue();
     } catch (Exception e) {
       return false;

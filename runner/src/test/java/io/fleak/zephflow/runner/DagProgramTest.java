@@ -111,6 +111,19 @@ class DagProgramTest {
   }
 
   @Test
+  void compiledCompoundAssertionNamesTheFalseClause() throws Exception {
+    var nodes = List.of(node("check", "assertion", "$.v != null and $.v == 1"));
+    var roots = List.of("check");
+    var normal = run(nodes, roots, false, false);
+    var compiled = run(nodes, roots, true, false);
+    compare(normal, compiled);
+    assertEquals(1, compiled.program.specialized());
+    assertEquals(
+        "assertion '$.v != null and $.v == 1' failed: '$.v == 1' is false",
+        compiled.result.getErrorByStep().get("check").get(SOURCE).getFirst().errorMessage());
+  }
+
+  @Test
   void preservesFieldOrderAndIndependentContainersThroughDictionaryConstruction() throws Exception {
     String literal = "dict(a=dict(b=dict(c=1)), 'a.b'=dict(c=2))";
     String cleanup =

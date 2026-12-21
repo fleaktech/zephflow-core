@@ -79,7 +79,10 @@ public class AssertionCommand extends ScalarCommand {
       AssertionExecutionContext assertionContext) {
     EvalExecutionContext evalContext = assertionContext.evalContext();
     evalContext.getInputMessageCounter().increase(callingUserTagAndEventTags);
-    Optional<String> failureMessage = assertionContext.clauses().failureMessage(event);
+    Optional<String> failureMessage =
+        assertionContext
+            .clauses()
+            .failureMessage(event, evalContext.getCompiledExpression().root());
     if (failureMessage.isEmpty()) {
       evalContext.getOutputMessageCounter().increase(callingUserTagAndEventTags);
       return List.of(event);

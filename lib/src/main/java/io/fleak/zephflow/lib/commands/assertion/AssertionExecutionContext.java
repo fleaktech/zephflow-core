@@ -17,8 +17,12 @@ import io.fleak.zephflow.api.ExecutionContext;
 import io.fleak.zephflow.lib.commands.eval.EvalExecutionContext;
 import java.io.IOException;
 
-record AssertionExecutionContext(EvalExecutionContext evalContext, AssertionClauses clauses)
+public record AssertionExecutionContext(EvalExecutionContext evalContext, AssertionClauses clauses)
     implements ExecutionContext {
+
+  public AssertionExecutionContext withEvalContext(EvalExecutionContext replacement) {
+    return new AssertionExecutionContext(replacement, clauses);
+  }
 
   @Override
   public void close() throws IOException {
