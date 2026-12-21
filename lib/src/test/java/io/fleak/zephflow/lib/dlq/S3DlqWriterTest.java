@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.apache.avro.file.DataFileReader;
 import org.apache.avro.file.SeekableByteArrayInput;
@@ -54,11 +55,11 @@ public class S3DlqWriterTest {
 
   private static final String TEST_KEY_PREFIX = "test-env/pipeline-1/deployment-1/run-1";
 
-  private void createAndOpenDlqWriter(int batchSize, long flushIntervalMillis) {
-    createAndOpenDlqWriter(batchSize, flushIntervalMillis, TEST_KEY_PREFIX);
+  private void createDlqWriter(int batchSize, long flushIntervalMillis) {
+    createDlqWriter(batchSize, flushIntervalMillis, TEST_KEY_PREFIX);
   }
 
-  private void createAndOpenDlqWriter(int batchSize, long flushIntervalMillis, String keyPrefix) {
+  private void createDlqWriter(int batchSize, long flushIntervalMillis, String keyPrefix) {
     String endpoint = minioContainer.getS3URL();
     String accessKey = minioContainer.getUserName();
     String secretKey = minioContainer.getPassword();
@@ -71,12 +72,10 @@ public class S3DlqWriterTest {
             new UsernamePasswordCredential(accessKey, secretKey),
             endpoint,
             keyPrefix);
-    dlqWriter.open();
     dlqWriter.s3Client.createBucket(b -> b.bucket(BUCKET_NAME));
   }
 
-  private void createAndOpenSampleWriter(
-      int batchSize, long flushIntervalMillis, String keyPrefix) {
+  private void createSampleWriter(int batchSize, long flushIntervalMillis, String keyPrefix) {
     String endpoint = minioContainer.getS3URL();
     String accessKey = minioContainer.getUserName();
     String secretKey = minioContainer.getPassword();
@@ -89,7 +88,6 @@ public class S3DlqWriterTest {
             new UsernamePasswordCredential(accessKey, secretKey),
             endpoint,
             keyPrefix);
-    dlqWriter.open();
     dlqWriter.s3Client.createBucket(b -> b.bucket(BUCKET_NAME));
   }
 
@@ -103,15 +101,12 @@ public class S3DlqWriterTest {
   }
 
   @Test
-  void testDeadLettersFlushedOnBatchSize() throws InterruptedException {
+  void testDeadLettersFlushedOnBatchSize() {
     int batchSize = 5;
-    long flushIntervalMillis = 10000; // Set high to avoid scheduled flush during test
-    createAndOpenDlqWriter(batchSize, flushIntervalMillis);
+    long flushIntervalMillis = 10000;
+    createDlqWriter(batchSize, flushIntervalMillis);
     // Write dead letters up to batch size
     writeDeadLetters(5);
-
-    // Allow some time for flush to complete
-    Thread.sleep(2000);
 
     // Verify that the objects are in S3 (MinIO)
     List<String> objectKeys = listS3Objects(dlqWriter.s3Client);
@@ -121,7 +116,8 @@ public class S3DlqWriterTest {
 
   @Test
   void flushUploadsBufferedDeadLettersBeforeItReturns() {
-    createAndOpenDlqWriter(100, 600_000);
+    createDlqWriter(100, 600_000);
+    dlqWriter.open();
     writeDeadLetters(2);
 
     dlqWriter.flush();
@@ -135,11 +131,16 @@ public class S3DlqWriterTest {
   void testDeadLettersFlushedOnFlushInterval() throws InterruptedException {
     int batchSize = 5;
     long flushIntervalMillis = 1000;
-    createAndOpenDlqWriter(batchSize, flushIntervalMillis);
+    createDlqWriter(batchSize, flushIntervalMillis);
+    dlqWriter.open();
 
     writeDeadLetters(2);
 
-    Thread.sleep(3000);
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+    while (listS3Objects(dlqWriter.s3Client).isEmpty()) {
+      assertTrue(System.nanoTime() < deadline, "Timer did not upload the partial batch");
+      Thread.sleep(20);
+    }
 
     List<String> objectKeys = listS3Objects(dlqWriter.s3Client);
     assertEquals(1, objectKeys.size(), "Expected one object in S3 after flush interval.");
@@ -147,12 +148,11 @@ public class S3DlqWriterTest {
   }
 
   @Test
-  void testS3ObjectKeyFormat() throws InterruptedException {
+  void testS3ObjectKeyFormat() {
     int batchSize = 1;
     long flushIntervalMillis = 10000;
-    createAndOpenDlqWriter(batchSize, flushIntervalMillis);
+    createDlqWriter(batchSize, flushIntervalMillis);
     writeDeadLetters(batchSize);
-    Thread.sleep(2000);
 
     List<String> objectKeys = listS3Objects(dlqWriter.s3Client);
     assertEquals(1, objectKeys.size(), "Expected one object in S3.");
@@ -165,12 +165,11 @@ public class S3DlqWriterTest {
   }
 
   @Test
-  void testS3ObjectKeyFormatWithNullPrefix() throws InterruptedException {
+  void testS3ObjectKeyFormatWithNullPrefix() {
     int batchSize = 1;
     long flushIntervalMillis = 10000;
-    createAndOpenDlqWriter(batchSize, flushIntervalMillis, null);
+    createDlqWriter(batchSize, flushIntervalMillis, null);
     writeDeadLetters(batchSize);
-    Thread.sleep(2000);
 
     List<String> objectKeys = listS3Objects(dlqWriter.s3Client);
     assertEquals(1, objectKeys.size());
@@ -182,12 +181,11 @@ public class S3DlqWriterTest {
   }
 
   @Test
-  void testSampleWriterS3ObjectKeyFormat() throws InterruptedException {
+  void testSampleWriterS3ObjectKeyFormat() {
     int batchSize = 1;
     long flushIntervalMillis = 10000;
-    createAndOpenSampleWriter(batchSize, flushIntervalMillis, TEST_KEY_PREFIX);
+    createSampleWriter(batchSize, flushIntervalMillis, TEST_KEY_PREFIX);
     writeDeadLetters(batchSize);
-    Thread.sleep(2000);
 
     List<String> objectKeys = listS3Objects(dlqWriter.s3Client);
     assertEquals(1, objectKeys.size(), "Expected one object in S3.");
@@ -200,12 +198,11 @@ public class S3DlqWriterTest {
   }
 
   @Test
-  void testSampleWriterS3ObjectKeyFormatWithNullPrefix() throws InterruptedException {
+  void testSampleWriterS3ObjectKeyFormatWithNullPrefix() {
     int batchSize = 1;
     long flushIntervalMillis = 10000;
-    createAndOpenSampleWriter(batchSize, flushIntervalMillis, null);
+    createSampleWriter(batchSize, flushIntervalMillis, null);
     writeDeadLetters(batchSize);
-    Thread.sleep(2000);
 
     List<String> objectKeys = listS3Objects(dlqWriter.s3Client);
     assertEquals(1, objectKeys.size());
@@ -217,14 +214,12 @@ public class S3DlqWriterTest {
   }
 
   @Test
-  void testUploadedDeadLettersContent() throws IOException, InterruptedException {
+  void testUploadedDeadLettersContent() throws IOException {
     int batchSize = 3;
     long flushIntervalMillis = 10000;
-    createAndOpenDlqWriter(batchSize, flushIntervalMillis);
+    createDlqWriter(batchSize, flushIntervalMillis);
     List<SerializedEvent> writtenDeadLetters = new ArrayList<>();
     writeDeadLetters(batchSize, writtenDeadLetters);
-
-    Thread.sleep(2000);
 
     List<String> objectKeys = listS3Objects(dlqWriter.s3Client);
     assertEquals(1, objectKeys.size(), "Expected one object in S3 after batch size reached.");
@@ -246,13 +241,11 @@ public class S3DlqWriterTest {
   }
 
   @Test
-  void testUploadedDeadLettersContainNodeId() throws IOException, InterruptedException {
+  void testUploadedDeadLettersContainNodeId() throws IOException {
     int batchSize = 2;
     long flushIntervalMillis = 10000;
-    createAndOpenDlqWriter(batchSize, flushIntervalMillis);
+    createDlqWriter(batchSize, flushIntervalMillis);
     writeDeadLetters(batchSize);
-
-    Thread.sleep(2000);
 
     List<String> objectKeys = listS3Objects(dlqWriter.s3Client);
     assertEquals(1, objectKeys.size());
@@ -265,7 +258,8 @@ public class S3DlqWriterTest {
 
   @Test
   void testWriteNowUploadsOneObjectBeforeReturning() throws IOException {
-    createAndOpenDlqWriter(100, 60000);
+    createDlqWriter(100, 60000);
+    dlqWriter.open();
     List<DeadLetter> deadLetters =
         List.of(
             DeadLetter.newBuilder()
@@ -294,7 +288,8 @@ public class S3DlqWriterTest {
 
   @Test
   void testWriteNowThrowsWhenTheUploadFails() {
-    createAndOpenDlqWriter(100, 60000);
+    createDlqWriter(100, 60000);
+    dlqWriter.open();
     S3DlqWriter missingBucketWriter =
         S3DlqWriter.createS3DlqWriter(
             Region.US_EAST_1.toString(),
@@ -320,7 +315,7 @@ public class S3DlqWriterTest {
   }
 
   @Test
-  void testCreateS3DlqWriterFromConfig() throws InterruptedException {
+  void testCreateS3DlqWriterFromConfig() {
     JobContext.S3DlqConfig config =
         JobContext.S3DlqConfig.builder()
             .region(Region.US_EAST_1.toString())
@@ -333,11 +328,9 @@ public class S3DlqWriterTest {
             .build();
 
     dlqWriter = S3DlqWriter.createS3DlqWriter(config, TEST_KEY_PREFIX, new NoopFleakCounter());
-    dlqWriter.open();
     dlqWriter.s3Client.createBucket(b -> b.bucket(BUCKET_NAME));
 
     writeDeadLetters(1);
-    Thread.sleep(2000);
 
     List<String> objectKeys = listS3Objects(dlqWriter.s3Client);
     assertEquals(1, objectKeys.size());
@@ -345,7 +338,7 @@ public class S3DlqWriterTest {
   }
 
   @Test
-  void testCreateS3SampleWriterFromConfig() throws InterruptedException {
+  void testCreateS3SampleWriterFromConfig() {
     JobContext.S3DlqConfig config =
         JobContext.S3DlqConfig.builder()
             .region(Region.US_EAST_1.toString())
@@ -358,11 +351,9 @@ public class S3DlqWriterTest {
             .build();
 
     dlqWriter = S3DlqWriter.createS3SampleWriter(config, TEST_KEY_PREFIX);
-    dlqWriter.open();
     dlqWriter.s3Client.createBucket(b -> b.bucket(BUCKET_NAME));
 
     writeDeadLetters(1);
-    Thread.sleep(2000);
 
     List<String> objectKeys = listS3Objects(dlqWriter.s3Client);
     assertEquals(1, objectKeys.size());

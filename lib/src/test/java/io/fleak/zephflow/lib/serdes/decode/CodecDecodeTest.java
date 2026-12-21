@@ -28,6 +28,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -486,9 +488,13 @@ class CodecDecodeTest {
 
   @Test
   void lz4BlockWithoutChecksumIsHandedOnAsItDecodes() throws IOException {
-    String text = numbered(200_000);
-    byte[] whole = LZ4.compress(text);
-    byte[] cut = Arrays.copyOf(whole, whole.length / 2);
+    byte[] whole = LZ4.compress(numbered(4_096));
+    // The encoder writes a seven-byte header. No block checksum, content size or dictionary.
+    assertEquals(0, whole[4] & (0x10 | 0x08 | 0x01));
+    int blockSize = ByteBuffer.wrap(whole).order(ByteOrder.LITTLE_ENDIAN).getInt(7);
+    // The high bit of an uncompressed block makes its signed size negative.
+    assertTrue(blockSize > 1 && blockSize <= whole.length - 11, "Expected a compressed block");
+    byte[] cut = Arrays.copyOf(whole, 11 + blockSize / 2);
     ByteArrayOutputStream released = new ByteArrayOutputStream();
     try (InputStream reference =
         new FramedLZ4CompressorInputStream(new ByteArrayInputStream(cut))) {
@@ -499,6 +505,7 @@ class CodecDecodeTest {
     } catch (IOException expected) {
       // The cut.
     }
+    assertTrue(released.size() > 2 * (256 + 16), "Reference must release complete lines");
     List<Object> actual = decode(LZ4.config(), cut);
     long delivered =
         actual.stream()

@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.commands.activemqsource;
 
 import static io.fleak.zephflow.lib.utils.JsonUtils.OBJECT_MAPPER;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -73,8 +74,6 @@ public class ActiveMqSourceCommandTest {
 
     sendMessages(queueName, false);
 
-    TestSourceEventAcceptor eventAcceptor = new TestSourceEventAcceptor();
-
     ActiveMqSourceCommandFactory factory = new ActiveMqSourceCommandFactory();
     ActiveMqSourceCommand command = factory.createCommand("my_node", TestUtils.JOB_CONTEXT);
 
@@ -89,34 +88,11 @@ public class ActiveMqSourceCommandTest {
 
     command.parseAndValidateArg(OBJECT_MAPPER.convertValue(config, new TypeReference<>() {}));
 
-    ExecutorService executor = Executors.newSingleThreadExecutor();
-    try {
-      Future<?> future =
-          executor.submit(
-              () -> {
-                command.initialize(new MetricClientProvider.NoopMetricClientProvider());
-                command.execute("test_user", eventAcceptor);
-                return null;
-              });
-
-      try {
-        future.get(10, TimeUnit.SECONDS);
-      } catch (TimeoutException e) {
-        // Expected
-      } finally {
-        future.cancel(true);
-      }
-
-      List<RecordFleakData> events = eventAcceptor.getReceivedEvents();
-      assertEquals(3, events.size());
-      assertEquals(1L, events.get(0).unwrap().get("id"));
-      assertEquals("test1", events.get(0).unwrap().get("value"));
-      assertEquals(2L, events.get(1).unwrap().get("id"));
-      assertEquals(3L, events.get(2).unwrap().get("id"));
-    } finally {
-      executor.shutdownNow();
-      executor.awaitTermination(5, TimeUnit.SECONDS);
-    }
+    var events = receiveThree(command, null);
+    assertEquals(1L, events.get(0).unwrap().get("id"));
+    assertEquals("test1", events.get(0).unwrap().get("value"));
+    assertEquals(2L, events.get(1).unwrap().get("id"));
+    assertEquals(3L, events.get(2).unwrap().get("id"));
   }
 
   // Start a durable topic subscriber first, then send 3 messages to the topic.
@@ -130,8 +106,6 @@ public class ActiveMqSourceCommandTest {
     String subscriptionName = "test-sub";
 
     // First create the durable subscription by starting the consumer
-    TestSourceEventAcceptor eventAcceptor = new TestSourceEventAcceptor();
-
     ActiveMqSourceCommandFactory factory = new ActiveMqSourceCommandFactory();
     ActiveMqSourceCommand command = factory.createCommand("my_node", TestUtils.JOB_CONTEXT);
 
@@ -148,35 +122,39 @@ public class ActiveMqSourceCommandTest {
 
     command.parseAndValidateArg(OBJECT_MAPPER.convertValue(config, new TypeReference<>() {}));
 
+    receiveThree(command, topicName);
+  }
+
+  private List<RecordFleakData> receiveThree(ActiveMqSourceCommand command, String topic)
+      throws Exception {
+    var ready = new CompletableFuture<Void>();
+    var acceptor = new TestSourceEventAcceptor();
     ExecutorService executor = Executors.newSingleThreadExecutor();
+    var worker =
+        CompletableFuture.runAsync(
+            () -> {
+              command.initialize(new MetricClientProvider.NoopMetricClientProvider());
+              ready.complete(null);
+              command.execute("test_user", acceptor);
+            },
+            executor);
     try {
-      Future<?> future =
-          executor.submit(
-              () -> {
-                command.initialize(new MetricClientProvider.NoopMetricClientProvider());
-                command.execute("test_user", eventAcceptor);
-                return null;
-              });
-
-      // Give consumer time to start and subscribe
-      Thread.sleep(3000);
-
-      // Now send messages to the topic
-      sendMessages(topicName, true);
-
-      try {
-        future.get(10, TimeUnit.SECONDS);
-      } catch (TimeoutException e) {
-        // Expected
-      } finally {
-        future.cancel(true);
-      }
-
-      assertEquals(3, eventAcceptor.getReceivedEvents().size());
+      CompletableFuture.anyOf(ready, worker).get(10, TimeUnit.SECONDS);
+      assertFalse(worker.isDone(), "Consumer exited during initialization");
+      if (topic != null) sendMessages(topic, true);
+      awaitTrue(() -> acceptor.getReceivedEvents().size() >= 3 || worker.isDone());
+      assertFalse(worker.isDone(), "Consumer stopped before shutdown was requested");
     } finally {
-      executor.shutdownNow();
-      executor.awaitTermination(5, TimeUnit.SECONDS);
+      command.requestStop();
+      try {
+        worker.get(10, TimeUnit.SECONDS);
+      } finally {
+        executor.shutdownNow();
+        assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS), "Consumer did not stop");
+      }
     }
+    assertEquals(3, acceptor.getReceivedEvents().size());
+    return acceptor.getReceivedEvents();
   }
 
   @Test

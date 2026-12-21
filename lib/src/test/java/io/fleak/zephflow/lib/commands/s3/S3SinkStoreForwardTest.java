@@ -182,22 +182,25 @@ class S3SinkStoreForwardTest {
       throws Exception {
     CapturingMetrics firstRun = new CapturingMetrics();
     S3SinkCommand first = start(jsonConfig(storeDir, true), firstRun);
-    first.writeToSink(records(0, 50), "user", first.getExecutionContext());
-    await(() -> firstRun.total(BUFFERED) == 50);
-    sinks.remove(first);
+    // The timer-flush test covers a missing bucket. Start this one with a durable backlog.
+    SinkStoreForward original = store(first);
+    original.stopReplay();
+    assertEquals(50, original.offer(records(0, 50)));
+    assertEquals(50, original.pendingRecords());
+    assertEquals(counts(50, 0, 0, 0, 0), firstRun.totals());
     first.terminate();
+    sinks.remove(first);
     createBucket();
 
     CapturingMetrics secondRun = new CapturingMetrics();
     S3SinkCommand second = start(jsonConfig(storeDir, true), secondRun);
     SinkStoreForward store = store(second);
-    await(() -> secondRun.total(REPLAYED) == 50 && !store.isBuffering());
+    await(
+        () ->
+            secondRun.total(REPLAYED) == 50 && store.pendingRecords() == 0 && !store.isBuffering());
 
-    assertEquals(
-        List.of(
-            counts(0, 50, 0, 50, 0),
-            IntStream.range(0, 50).boxed().collect(Collectors.toCollection(TreeSet::new))),
-        List.of(secondRun.totals(), uploadedIds()));
+    assertEquals(counts(0, 50, 0, 50, 0), secondRun.totals());
+    assertEquals(IntStream.range(0, 50).boxed().toList(), uploadedIdStream().sorted().toList());
   }
 
   @Test
@@ -315,11 +318,14 @@ class S3SinkStoreForwardTest {
   }
 
   private TreeSet<Integer> uploadedIds() {
+    return uploadedIdStream().collect(Collectors.toCollection(TreeSet::new));
+  }
+
+  private Stream<Integer> uploadedIdStream() {
     return uploadedObjects().stream()
         .flatMap(content -> Arrays.stream(content.split("\n")))
         .filter(line -> !line.isBlank())
-        .map(S3SinkStoreForwardTest::id)
-        .collect(Collectors.toCollection(TreeSet::new));
+        .map(S3SinkStoreForwardTest::id);
   }
 
   private static int id(String jsonLine) {

@@ -14,12 +14,17 @@
 package io.fleak.zephflow.lib.commands.kafkasource;
 
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.net.ConnectException;
+import java.net.InetSocketAddress;
 import java.time.Duration;
-import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.net.ssl.SSLSocketFactory;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.junit.jupiter.api.Test;
 
@@ -46,21 +51,25 @@ public class KafkaSourceConnectionFailureTest {
   }
 
   @Test
-  public void testNoExceptionThrown() {
-    // This demonstrates our base assumption that no exception is thrown when the consumer
-    // cannot connect to a broker. The address only needs to be resolvable, but not have an
-    // accessible kafka cluster.
-    // The consumer will try to connect indefinitely.
-    // If this is not true anymore we need to reevaluate our error handling.
+  public void testNoExceptionThrown() throws IOException {
+    InetSocketAddress endpoint = new InetSocketAddress("127.0.0.1", 1);
+    try (var probe = SSLSocketFactory.getDefault().createSocket()) {
+      assertThrows(ConnectException.class, () -> probe.connect(endpoint, 1000));
+    }
     var consumerFactory = new KafkaConsumerClientFactory();
     var consumerProps = new Properties();
-    consumerProps.put("bootstrap.servers", "localhost:9091");
+    consumerProps.put("bootstrap.servers", endpoint.getHostString() + ":" + endpoint.getPort());
     consumerProps.put("key.deserializer", ByteArrayDeserializer.class.getName());
     consumerProps.put("value.deserializer", ByteArrayDeserializer.class.getName());
     consumerProps.put("group.id", "test");
     var consumer = consumerFactory.createKafkaConsumer(consumerProps);
-    consumer.subscribe(List.of("topic1"));
-    consumer.poll(Duration.of(10, ChronoUnit.SECONDS));
-    consumer.close();
+    try {
+      consumer.subscribe(List.of("topic1"));
+      // Match one KafkaSourceFetcher.fetch call. The monitor reports connection failures
+      // separately.
+      assertTrue(consumer.poll(Duration.ofSeconds(1)).isEmpty());
+    } finally {
+      consumer.close(Duration.ofSeconds(5));
+    }
   }
 }

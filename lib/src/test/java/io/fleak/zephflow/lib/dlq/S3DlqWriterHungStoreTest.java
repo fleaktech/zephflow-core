@@ -15,7 +15,9 @@ package io.fleak.zephflow.lib.dlq;
 
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -28,55 +30,69 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 
 class S3DlqWriterHungStoreTest {
 
   private final FleakCounter unwrittenDeadLetterCounter = mock(FleakCounter.class);
 
   @Test
-  void givesUpATenMegabyteBatchOnAStoreThatNeverAnswersWithinNinetySeconds() throws Exception {
-    try (HungS3Server store = new HungS3Server();
-        DlqWriter writer = writer(store.endpoint(), 1)) {
-      writer.open();
-      long elapsedMillis =
-          assertTimeoutPreemptively(
-              Duration.ofSeconds(150),
-              () -> {
-                long start = System.nanoTime();
-                writer.writeToDlq(1L, event(new byte[10_000_000]), "error", "node-1");
-                return Duration.ofNanos(System.nanoTime() - start).toMillis();
-              });
-
-      assertTrue(elapsedMillis < 90_000, "gave up after " + elapsedMillis + " ms");
-      verify(unwrittenDeadLetterCounter).increase(1, Map.of());
+  void uploadSetsAnAttemptDeadlineBasedOnSerializedBytes() {
+    S3Client client = mock();
+    try (S3DlqWriter writer = storageWriter(client, 1)) {
+      writer.writeToDlq(1L, event(new byte[12_345]), "error", "node-1");
+      var request = ArgumentCaptor.forClass(PutObjectRequest.class);
+      var body = ArgumentCaptor.forClass(RequestBody.class);
+      verify(client).putObject(request.capture(), body.capture());
+      long bytes = body.getValue().optionalContentLength().orElseThrow();
+      var limits = request.getValue().overrideConfiguration().orElseThrow();
+      assertEquals(
+          Duration.ofSeconds(15).plusMillis(bytes / 1000),
+          limits.apiCallAttemptTimeout().orElseThrow());
+      assertTrue(limits.apiCallTimeout().isEmpty());
     }
   }
 
   @Test
-  void closeCountsBufferedDeadLettersAsNotWrittenOnceItsDeadlinePasses() throws Exception {
-    try (HungS3Server store = new HungS3Server()) {
-      DlqWriter writer = writer(store.endpoint(), 100);
-      writer.open();
+  void closeSharesItsDeadlineAcrossThreeAttemptsAndCountsTheBatchOnce() {
+    S3Client client = mock();
+    when(client.putObject(any(PutObjectRequest.class), any(RequestBody.class)))
+        .thenThrow(new IllegalStateException("store unavailable"));
+    try (S3DlqWriter writer = storageWriter(client, 100)) {
       writer.writeToDlq(1L, event("a".getBytes()), "error", "node-1");
       writer.writeToDlq(2L, event("b".getBytes()), "error", "node-1");
-
-      long elapsedMillis =
-          assertTimeoutPreemptively(
-              Duration.ofSeconds(90),
-              () -> {
-                long start = System.nanoTime();
-                writer.close();
-                return Duration.ofNanos(System.nanoTime() - start).toMillis();
-              });
-
-      assertTrue(elapsedMillis < 40_000, "closed after " + elapsedMillis + " ms");
-      verify(unwrittenDeadLetterCounter).increase(2, Map.of());
     }
+
+    var request = ArgumentCaptor.forClass(PutObjectRequest.class);
+    verify(client, times(3)).putObject(request.capture(), any(RequestBody.class));
+    var previous = Duration.ofSeconds(30);
+    for (var put : request.getAllValues()) {
+      var remaining = put.overrideConfiguration().orElseThrow().apiCallTimeout().orElseThrow();
+      assertTrue(remaining.isPositive() && remaining.compareTo(previous) < 0);
+      previous = remaining;
+    }
+    verify(unwrittenDeadLetterCounter).increase(2, Map.of());
+  }
+
+  private S3DlqWriter storageWriter(S3Client client, int batchSize) {
+    return new S3DlqWriter(
+        client,
+        "dlq",
+        batchSize,
+        600_000,
+        "prefix",
+        "dead-letters",
+        "deadletter",
+        unwrittenDeadLetterCounter,
+        S3DlqWriter.STORAGE_UPLOADS);
   }
 
   @Test
   void interruptStopsRetryingKeepsTheFlagAndCountsTheBatch() throws Exception {
-    DlqWriter writer = writer(HungS3Server.refusingEndpoint(), 1);
+    DlqWriter writer = writer(HungS3Server.refusingEndpoint(), 1, unwrittenDeadLetterCounter);
     writer.open();
     AtomicBoolean interruptedAfterWrite = new AtomicBoolean();
     Thread pipeline =
@@ -97,7 +113,7 @@ class S3DlqWriterHungStoreTest {
     writer.close();
   }
 
-  private DlqWriter writer(String endpoint, int batchSize) {
+  static DlqWriter writer(String endpoint, int batchSize, FleakCounter unwrittenDeadLetterCounter) {
     MetricClientProvider metricClientProvider = mock(MetricClientProvider.class);
     when(metricClientProvider.counter(METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN, Map.of()))
         .thenReturn(unwrittenDeadLetterCounter);
@@ -114,7 +130,7 @@ class S3DlqWriterHungStoreTest {
     return DlqWriterFactory.createDlqWriter(config, "prefix", metricClientProvider, Map.of());
   }
 
-  private static SerializedEvent event(byte[] value) {
+  static SerializedEvent event(byte[] value) {
     return new SerializedEvent(null, value, Map.of());
   }
 }
