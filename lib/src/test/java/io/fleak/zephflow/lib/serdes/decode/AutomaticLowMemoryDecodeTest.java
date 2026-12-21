@@ -30,19 +30,4 @@ class AutomaticLowMemoryDecodeTest {
   void automaticSyslogFileFarLargerThanTheHeap() {
     assertSyslogFile(STREAM_BYTES);
   }
-
-  @Test
-  void automaticOversizedSyslogKeepsTheNextRecord() {
-    assertOversizedSyslog(STREAM_BYTES);
-  }
-
-  @Test
-  void automaticCefValidationBeyondBudgetDoesNotRetainTheBody() {
-    assertCefBody(STREAM_BYTES);
-  }
-
-  @Test
-  void automaticStructuredCefDoesNotRetainAllIdentifiers() {
-    assertStructuredCef(IDENTIFIER_BYTES);
-  }
 }

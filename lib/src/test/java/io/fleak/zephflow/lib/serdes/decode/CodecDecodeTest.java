@@ -108,7 +108,7 @@ class CodecDecodeTest {
           "snappy data is corrupt: Unskippable chunk with type 103 (hex 67) detected.",
           "snappy data is corrupt: Not a framed Snappy stream",
           "snappy data is corrupt: Not a framed Snappy stream");
-  private static final Codec LZ4 =
+  static final Codec LZ4 =
       new Codec(
           "lz4",
           FramedLZ4CompressorOutputStream::new,
@@ -173,7 +173,7 @@ class CodecDecodeTest {
         true);
   }
 
-  private static String numbered(int count) {
+  static String numbered(int count) {
     StringBuilder text = new StringBuilder();
     for (int i = 0; i < count; i++) {
       text.append("line-").append(i).append('\n');
@@ -182,7 +182,7 @@ class CodecDecodeTest {
   }
 
   /** Expected outcomes for the complete lines of {@code text}, as numbered() writes them. */
-  private static List<Object> completeLines(String text) {
+  static List<Object> completeLines(String text) {
     List<Object> expected = new ArrayList<>();
     long offset = 0;
     int newline;
@@ -606,18 +606,6 @@ class CodecDecodeTest {
     for (HeaderCase c : cases) {
       assertEquals(c.expected(), decode(LZ4.config(), c.frame()), c.name());
     }
-  }
-
-  @Test
-  void lz4LinkedBlocksWithoutBlockChecksumsStreamThroughTheWindow() throws IOException {
-    String text = numbered(50_000);
-    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-    try (OutputStream out =
-        new FramedLZ4CompressorOutputStream(
-            bytes, new Parameters(BlockSize.K64, true, false, true))) {
-      out.write(utf8(text));
-    }
-    assertEquals(completeLines(text), decode(LZ4.config(), bytes.toByteArray()));
   }
 
   @Test

@@ -21,7 +21,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  golden-fixtures:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/golden.yml
+
+  # Branch protection requires the check named "golden". A skipped dependency cannot pass it.
+  golden:
+    if: always() && github.event_name == 'pull_request'
+    needs: [build-and-publish, golden-fixtures]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require both PR test runs
+        env:
+          FIXTURES: ${{ needs.golden-fixtures.result }}
+          MAIN_TESTS: ${{ needs.build-and-publish.outputs.runtime }}
+        run: |
+          test "$FIXTURES" = success
+          test "$MAIN_TESTS" = success
+
   build-and-publish:
+    outputs:
+      runtime: ${{ steps.runtime.outcome }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -49,9 +72,20 @@ jobs:
           cp scripts/test-queue/durations.json lib/build/test-queue/durations.json
 
       - name: Build with Gradle
-        run: ./gradlew build -PtestQueue=true -DtestForks=4
+        id: runtime
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            python3 -B scripts/check_test_runtime.py build bash -ec '
+              ./gradlew :testRuntimePolicy build --parallel -PtestQueue=true -DtestForks=5 \
+                --init-script scripts/test-runtime.gradle
+              echo "gradle_succeeded=true" >> "$GITHUB_OUTPUT"
+            '
+          else
+            ./gradlew build -PtestQueue=true -DtestForks=4
+          fi
 
       - name: Test Report
+        id: report
         uses: dorny/test-reporter@v1
         if: success() || failure()
         timeout-minutes: 10
@@ -66,9 +100,15 @@ jobs:
           max-annotations: 5
 
       - name: Generate JaCoCo Report
+        id: coverage
+        # Keep coverage on a timing failure only when Gradle and the test report both passed.
+        if: >-
+          success() || (failure() && steps.runtime.outputs.gradle_succeeded == 'true' &&
+          steps.report.outcome == 'success')
         run: ./gradlew jacocoTestReport -PtestQueue=true -DtestForks=4
 
       - name: Upload coverage to Codecov
+        if: success() || (failure() && steps.coverage.outcome == 'success' && steps.runtime.outputs.gradle_succeeded == 'true')
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
