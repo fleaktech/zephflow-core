@@ -520,6 +520,10 @@ public class NoSourceDagRunner {
             .metricClientProvider(metricClientProvider)
             .runConfig(runConfig)
             .build();
+    boolean recordsOutputByStep = runConfig != null && runConfig.includeOutputByStep();
+    if (recordsOutputByStep && routeInput) {
+      dagResult.recordSourceEvents(events);
+    }
     try {
       if (routeInput) {
         routeToDownstream(sourceNodeId, commandName, events, edgesFromSource, runContext);
@@ -532,6 +536,9 @@ public class NoSourceDagRunner {
       MDC.clear();
     }
     dagResult.consolidateSinkResult(); // merge all sinkResults and put them into outputEvents
+    if (recordsOutputByStep) {
+      dagResult.consolidateOutputSources();
+    }
     if (log.isDebugEnabled() && MapUtils.isNotEmpty(dagResult.getErrorByStep())) {
       log.debug("failed to process events: {}", toJsonString(dagResult.errorByStep));
     }
@@ -637,6 +644,9 @@ public class NoSourceDagRunner {
         // Process the event through a scalar command
         ScalarCommand.ProcessResult result =
             scalarCommand.process(events, runContext.callingUser, executionContext);
+        // A keyed or windowed command releases records it held from earlier inputs, so an output
+        // record need not come from the input it was returned with.
+        boolean namesSources = !(command instanceof KeyedStatefulCommand);
         runContext.dagResult.handleNodeResult(
             runContext.callingUserTag,
             currentNodeId,
@@ -645,7 +655,9 @@ public class NoSourceDagRunner {
             runContext.runConfig,
             result.getOutput(),
             result.getFailureEvents(),
-            counters);
+            counters,
+            namesSources ? events : null,
+            namesSources ? result.getSourceIndexes() : null);
         if (CollectionUtils.isNotEmpty(result.getFailureEvents())) {
           counters.recordProcessingErrorSample(result.getFailureEvents().getFirst().errorMessage());
         }

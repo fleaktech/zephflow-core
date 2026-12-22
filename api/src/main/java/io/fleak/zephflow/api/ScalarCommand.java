@@ -18,7 +18,6 @@ import io.fleak.zephflow.api.execution.ExecutionStoppedException;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import java.util.ArrayList;
 import java.util.List;
-import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -52,11 +51,13 @@ public abstract class ScalarCommand extends OperatorCommand {
       List<RecordFleakData> events, String callingUser, ExecutionContext context) {
     ProcessResult processResult = new ProcessResult();
     try {
-      for (RecordFleakData event : events) {
+      for (int index = 0; index < events.size(); index++) {
+        RecordFleakData event = events.get(index);
         executionCheckpoint();
         try {
           List<RecordFleakData> oneOutput = processOneEvent(event, callingUser, context);
           processResult.output.addAll(oneOutput);
+          processResult.addSources(index, oneOutput.size());
         } catch (ExecutionStoppedException e) {
           throw e;
         } catch (Exception e) {
@@ -97,14 +98,39 @@ public abstract class ScalarCommand extends OperatorCommand {
 
   @Data
   @NoArgsConstructor
-  @AllArgsConstructor
   public static class ProcessResult {
     List<RecordFleakData> output = new ArrayList<>();
     List<ErrorOutput> failureEvents = new ArrayList<>();
     Throwable invocationFailure;
 
+    /**
+     * For each record of {@link #output}, in order, the index in the processed {@code events} of
+     * the record it came from. Null when the command does not say, as one that overrides {@link
+     * #process} without filling it in: the runner then reports no sources for the node.
+     */
+    List<Integer> sourceIndexes = new ArrayList<>();
+
+    public ProcessResult(
+        List<RecordFleakData> output,
+        List<ErrorOutput> failureEvents,
+        Throwable invocationFailure) {
+      this.output = output;
+      this.failureEvents = failureEvents;
+      this.invocationFailure = invocationFailure;
+      this.sourceIndexes = null;
+    }
+
     public ProcessResult(List<RecordFleakData> output, List<ErrorOutput> failureEvents) {
       this(output, failureEvents, null);
+    }
+
+    /**
+     * Notes that the last {@code count} records of {@link #output} came from input {@code index}.
+     */
+    public void addSources(int index, int count) {
+      for (int added = 0; added < count; added++) {
+        sourceIndexes.add(index);
+      }
     }
   }
 }
