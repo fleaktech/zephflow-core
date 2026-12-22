@@ -1,0 +1,72 @@
+// Applied only to the PR test invocation. All task intervals use the same JVM clock.
+import groovy.json.JsonOutput
+import java.util.concurrent.ConcurrentHashMap
+import org.gradle.api.tasks.testing.Test
+
+if (gradle.parent != null) return
+gradle.rootProject { root ->
+  root.tasks.register('testRuntimePolicy', Exec) {
+    workingDir root.projectDir
+    commandLine 'python3', '-B', 'scripts/check_test_runtime.py', '--infrastructure'
+  }
+}
+
+// Build the CLI archives and compile tests before starting the competing JVMs.
+gradle.projectsEvaluated {
+  def root = gradle.rootProject
+  def cli = root.project(':clistarter')
+  def lib = root.project(':lib')
+  def runner = root.project(':runner')
+  def prepare = [cli.tasks.named('assemble'), cli.tasks.named('testClasses'),
+                 lib.tasks.named('testClasses'), runner.tasks.named('testClasses')]
+  [runner.tasks.named('test'), lib.tasks.named('test'), lib.tasks.named('lowMemoryTest')].each { suite ->
+    suite.configure { mustRunAfter prepare }
+  }
+}
+
+def directory = new File(System.getenv('CI_TEST_TIMING_DIR'))
+def events = new File(directory, 'gradle.jsonl')
+def starts = new ConcurrentHashMap<String, Long>()
+def record = { Map event ->
+  synchronized (events) {
+    events.append(JsonOutput.toJson(event) + '\n', 'UTF-8')
+  }
+}
+def covered = { task -> task instanceof Test || task.path == ':testRuntimePolicy' }
+
+gradle.taskGraph.whenReady { graph ->
+  record(kind: 'graph', tasks: graph.allTasks.findAll(covered)*.path)
+  graph.allTasks.findAll(covered).each { task ->
+    task.outputs.upToDateWhen { false }
+    task.outputs.doNotCacheIf('PR timing needs fresh results') { true }
+    if (task.path == ':runner:test') task.maxParallelForks = 2
+    if (task instanceof Test) {
+      // The queue and the 64 MiB decoder forks share a small hosted runner.
+      if (task.path in [':lib:test', ':lib:lowMemoryTest']) {
+        task.jvmArgs '-XX:+UseSerialGC'
+      }
+      if (task.path in [':lib:test', ':runner:test']) {
+        // Avoid optimizing one-off integration code. Retain the normal tiered code cache size.
+        task.jvmArgs '-XX:TieredStopAtLevel=1', '-XX:ReservedCodeCacheSize=240m'
+      }
+      task.afterSuite { descriptor, result ->
+        if (descriptor.parent == null) {
+          record(kind: 'suite', task: task.path, tests: result.testCount)
+        } else if (descriptor.className != null && descriptor.parent.className == null) {
+          record(kind: 'class', task: task.path, name: descriptor.className,
+              tests: result.testCount, duration_ms: result.endTime - result.startTime)
+        }
+      }
+    }
+  }
+}
+gradle.taskGraph.beforeTask { task ->
+  if (covered(task)) starts.put(task.path, System.nanoTime())
+}
+gradle.taskGraph.afterTask { task, state ->
+  if (covered(task)) {
+    def end = System.nanoTime()
+    record(kind: 'task', task: task.path, start: starts.remove(task.path), end: end,
+        skipped: state.skipped, reason: state.skipMessage, failed: state.failure != null)
+  }
+}

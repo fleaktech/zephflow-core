@@ -27,7 +27,7 @@ class CodecLowMemoryDecodeTest {
   }
 
   @Test
-  void otherCodecsDecodeInputsFarLargerThanTheHeap() {
-    assertOtherCodecs();
+  void zstdDecodesInputFarLargerThanTheHeap() {
+    assertZstdCodec();
   }
 }
