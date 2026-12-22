@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess  # nosec B404 - the CLI regression runs this same interpreter
 import sys
@@ -29,8 +30,9 @@ def native(duration=60000, end=450 * SECOND):
 
 
 def fixture_command(scenario):
+    if scenario == 'missing':
+        return 0
     # A child process writes the same files as Gradle and the queue in its own invocation.
-    import os
     directory = Path(os.environ['CI_TEST_TIMING_DIR'])
     if scenario.startswith('golden-'):
         records = [dict(row, task=':lib:goldenTest') for row in native()]
@@ -236,17 +238,42 @@ class RuntimeTest(unittest.TestCase):
     def test_command_exit_and_all_diagnostics(self):
         policy_exit = 1
         for scenario, expected in [('ok', 0), ('failed', 7), ('incomplete', 1),
+                                   ('missing', 1),
                                    ('class', policy_exit), ('run', policy_exit), ('both', policy_exit),
                                    ('golden-ok', 0), ('golden-both', policy_exit)]:
             with self.subTest(scenario=scenario):
+                environment = dict(os.environ, GITHUB_ACTIONS='true')
+                if scenario == 'class':
+                    environment.pop('GITHUB_ACTIONS')
                 invocation = 'golden' if scenario.startswith('golden-') else 'build'
                 # Both programs are local scripts run by this interpreter with fixed fixture names.
                 # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
                 result = subprocess.run(  # nosec B603
                     [sys.executable, '-B', runtime.__file__, invocation,
                      sys.executable, '-B', __file__, '--fixture', scenario],
-                    capture_output=True, text=True, shell=False)
+                    capture_output=True, text=True, shell=False, env=environment)
                 self.assertEqual(expected, result.returncode, result.stderr)
+                overrun = scenario in ('class', 'run', 'both', 'incomplete', 'golden-both')
+                heading = 'TEST RUNTIME LIMIT EXCEEDED'
+                self.assertEqual(int(overrun), result.stderr.count(heading))
+                self.assertEqual(int(overrun and 'GITHUB_ACTIONS' in environment),
+                                 result.stdout.count('::error title=Test runtime limit exceeded::'))
+                if overrun:
+                    border = '=' * 84
+                    self.assertIn(
+                        f'\n{border}\n{heading}\n{border}\n'
+                        'Each test class has a 60-second limit.\n'
+                        'We optimized for a 45-second target to leave 15 seconds of headroom.\n'
+                        'Only times above 60 seconds fail the per-class check.\n\n'
+                        'Test runtime: ', result.stderr)
+                    self.assertTrue(result.stderr.endswith(
+                        '\n\nThese limits already include generous headroom.\n'
+                        '1. Find and optimize the slow tests before proposing a higher limit.\n'
+                        '2. No one may raise a limit without team agreement.\n'
+                        '3. Report every change to test runtime metrics or limits to @engineering on Slack.\n'
+                        f'{border}\n\n'), result.stderr)
+                if scenario == 'missing':
+                    self.assertIn('Missing test task graph', result.stderr)
                 if scenario == 'golden-both':
                     self.assertIn(':lib:goldenTest Example', result.stderr)
                     self.assertIn('exceeds 450s', result.stderr)

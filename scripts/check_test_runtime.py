@@ -229,6 +229,25 @@ def evaluate(directory, required):
     return errors, violations
 
 
+def report_violations(violations):
+    if os.environ.get('GITHUB_ACTIONS') == 'true':
+        print('::error title=Test runtime limit exceeded::Optimize slow tests first. '
+              'See the TEST RUNTIME LIMIT EXCEEDED section in the test log.', flush=True)
+    border = '=' * 84
+    headroom = CLASS_SECONDS - CLASS_TARGET_SECONDS
+    details = '\n'.join(f'Test runtime: {violation}' for violation in violations)
+    print(f'\n{border}\nTEST RUNTIME LIMIT EXCEEDED\n{border}\n'
+          f'Each test class has a {CLASS_SECONDS}-second limit.\n'
+          f'We optimized for a {CLASS_TARGET_SECONDS}-second target to leave {headroom} seconds of headroom.\n'
+          f'Only times above {CLASS_SECONDS} seconds fail the per-class check.\n\n'
+          f'{details}\n\n'
+          'These limits already include generous headroom.\n'
+          '1. Find and optimize the slow tests before proposing a higher limit.\n'
+          '2. No one may raise a limit without team agreement.\n'
+          '3. Report every change to test runtime metrics or limits to @engineering on Slack.\n'
+          f'{border}\n', file=sys.stderr)
+
+
 def run(command, required):
     with tempfile.TemporaryDirectory(prefix='test-runtime-') as name:
         directory = Path(name) / str(uuid4())
@@ -238,8 +257,11 @@ def run(command, required):
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
         status = subprocess.call(command, env=environment, shell=False)  # nosec B603
         errors, violations = evaluate(directory, required)
-    for problem in errors + violations:
+    sys.stdout.flush()
+    for problem in errors:
         print('Test runtime:', problem, file=sys.stderr)
+    if violations:
+        report_violations(violations)
     return status or int(bool(errors or violations))
 
 
