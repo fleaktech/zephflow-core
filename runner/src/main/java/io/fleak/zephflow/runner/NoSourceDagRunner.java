@@ -441,7 +441,7 @@ public class NoSourceDagRunner {
         for (CommitBarrierSink.RejectedWrite write : sink.takeRejectedWrites()) {
           rejected.add(
               new SourceEventAcceptor.RejectedInput(
-                  write.input(), node.getId(), write.errorMessage()));
+                  write.input(), write.written(), node.getId(), write.errorMessage()));
         }
       }
       if (command instanceof CommitBarrierSink && commandsClosed) {

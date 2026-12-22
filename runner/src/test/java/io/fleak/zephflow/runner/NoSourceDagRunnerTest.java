@@ -1637,7 +1637,10 @@ class NoSourceDagRunnerTest {
         .thenAnswer(
             invocation ->
                 attributed.stream()
-                    .map(traced -> new CommitBarrierSink.RejectedWrite(traced, "too large"))
+                    .map(
+                        traced ->
+                            new CommitBarrierSink.RejectedWrite(
+                                traced, traced.getFirst(), "too large"))
                     .toList());
     Dag<OperatorCommand> dag =
         new Dag<>(
@@ -1657,6 +1660,7 @@ class NoSourceDagRunnerTest {
     assertEquals(useDlq ? 1 : 0, rejected.size());
     if (useDlq) {
       assertSame(input, rejected.getFirst().input());
+      assertSame(input.getFirst(), rejected.getFirst().written());
       assertEquals(
           List.of(SINK_ID, "too large"),
           List.of(rejected.getFirst().nodeId(), rejected.getFirst().errorMessage()));

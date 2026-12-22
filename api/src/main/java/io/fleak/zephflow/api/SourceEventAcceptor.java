@@ -50,6 +50,10 @@ public interface SourceEventAcceptor extends Consumer<List<RecordFleakData>> {
     return List.of();
   }
 
-  /** The list given to {@link #accept}, by identity, and the sink that rejected a record of it. */
-  record RejectedInput(List<RecordFleakData> input, String nodeId, String errorMessage) {}
+  /**
+   * The list given to {@link #accept}, by identity, the record the sink was handed for it, which is
+   * one of the list's unless a node before the sink made it, and the sink that rejected it.
+   */
+  record RejectedInput(
+      List<RecordFleakData> input, RecordFleakData written, String nodeId, String errorMessage) {}
 }

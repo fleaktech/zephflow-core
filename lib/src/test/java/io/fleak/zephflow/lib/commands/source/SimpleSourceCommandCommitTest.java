@@ -163,9 +163,11 @@ class SimpleSourceCommandCommitTest {
             }
             // two records of the second input were rejected, and one of an input not handed over
             return List.of(
-                new RejectedInput(accepted.get(1), "sink", "Kafka send failed (MESSAGE_TOO_LARGE)"),
-                new RejectedInput(accepted.get(1), "sink", "Kafka send failed (INVALID_RECORD)"),
-                new RejectedInput(List.of(), "sink", "Kafka send failed (INVALID_RECORD)"));
+                new RejectedInput(
+                    accepted.get(1), null, "sink", "Kafka send failed (MESSAGE_TOO_LARGE)"),
+                new RejectedInput(
+                    accepted.get(1), null, "sink", "Kafka send failed (INVALID_RECORD)"),
+                new RejectedInput(List.of(), null, "sink", "Kafka send failed (INVALID_RECORD)"));
           }
 
           @Override

@@ -58,6 +58,9 @@ public interface CommitBarrierSink {
     return List.of();
   }
 
-  /** A write the target system rejected, with the input given to {@link #attributeWritesTo}. */
-  record RejectedWrite(List<RecordFleakData> input, String errorMessage) {}
+  /**
+   * A write the target system rejected, with the input given to {@link #attributeWritesTo} and the
+   * record handed to the sink, which is one of the input's unless a node before the sink made it.
+   */
+  record RejectedWrite(List<RecordFleakData> input, RecordFleakData written, String errorMessage) {}
 }

@@ -193,7 +193,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         continue;
       }
       try {
-        PendingAck ack = new PendingAck(eventValue.length, metricTags, writeInput);
+        PendingAck ack = new PendingAck(event, eventValue.length, metricTags, writeInput);
         producer.send(new ProducerRecord<>(topic, eventKey, eventValue), ack);
         Exception rejection = ack.rejectionDuringSend();
         if (rejection != null) {
@@ -620,12 +620,18 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
    */
   private final class PendingAck implements Callback {
     private final AtomicBoolean settled = new AtomicBoolean();
+    private final RecordFleakData event;
     private final int size;
     private final Map<String, String> metricTags;
     private final List<RecordFleakData> input;
     private volatile Exception rejection;
 
-    PendingAck(int size, Map<String, String> metricTags, List<RecordFleakData> input) {
+    PendingAck(
+        RecordFleakData event,
+        int size,
+        Map<String, String> metricTags,
+        List<RecordFleakData> input) {
+      this.event = event;
       this.size = size;
       this.metricTags = metricTags;
       this.input = input;
@@ -647,7 +653,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
       asyncErrorCounter.recordErrorSample(sendFailed(exception));
       holdCommitUnlessPermanent(exception);
       if (input != null && isPermanentRecordFailure(exception)) {
-        rejectedWrites.add(new RejectedWrite(input, sendFailed(exception)));
+        rejectedWrites.add(new RejectedWrite(input, event, sendFailed(exception)));
       }
     }
 
