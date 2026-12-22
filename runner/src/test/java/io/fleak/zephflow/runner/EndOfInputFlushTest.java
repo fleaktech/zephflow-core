@@ -16,6 +16,12 @@ package io.fleak.zephflow.runner;
 import static io.fleak.zephflow.lib.utils.JsonUtils.toJsonString;
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_ENV;
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_SERVICE;
+import static io.fleak.zephflow.runner.RunnerTestKit.DEBUG_CONFIG;
+import static io.fleak.zephflow.runner.RunnerTestKit.SOURCE;
+import static io.fleak.zephflow.runner.RunnerTestKit.USER;
+import static io.fleak.zephflow.runner.RunnerTestKit.edge;
+import static io.fleak.zephflow.runner.RunnerTestKit.event;
+import static io.fleak.zephflow.runner.RunnerTestKit.node;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -33,6 +39,7 @@ import io.fleak.zephflow.lib.commands.sample.SampleCommandFactory;
 import io.fleak.zephflow.lib.commands.source.*;
 import io.fleak.zephflow.lib.commands.throttle.ThrottleCommandFactory;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
+import io.fleak.zephflow.runner.RunnerTestKit.CountingPassThrough;
 import io.fleak.zephflow.runner.dag.AdjacencyListDagDefinition;
 import io.fleak.zephflow.runner.dag.AdjacencyListDagDefinition.DagNode;
 import io.fleak.zephflow.runner.dag.Dag;
@@ -45,7 +52,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -53,11 +59,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class EndOfInputFlushTest {
 
-  private static final String SOURCE = "source";
   private static final String SINK = "sink";
-  static final String USER = "u";
-  static final NoSourceDagRunner.DagRunConfig DEBUG_CONFIG =
-      new NoSourceDagRunner.DagRunConfig(true, true);
   private static final JobContext JOB_CONTEXT =
       JobContext.builder().metricTags(Map.of(METRIC_TAG_SERVICE, "t", METRIC_TAG_ENV, "t")).build();
 
@@ -66,10 +68,6 @@ class EndOfInputFlushTest {
   @BeforeEach
   void reset() {
     EXECUTOR_SINK_OUTPUT.clear();
-  }
-
-  static RecordFleakData event(String host) {
-    return (RecordFleakData) FleakData.wrap(Map.of("host", host));
   }
 
   private static List<RecordFleakData> events(String host, int n) {
@@ -98,32 +96,9 @@ class EndOfInputFlushTest {
     return cmd;
   }
 
-  static Node<OperatorCommand> node(String id, OperatorCommand cmd) {
-    return Node.<OperatorCommand>builder().id(id).nodeContent(cmd).build();
-  }
-
-  static Edge edge(String from, String to) {
-    return Edge.builder().from(from).to(to).build();
-  }
-
   private static NoSourceDagRunner runner(
       List<Node<OperatorCommand>> nodes, List<Edge> edges, List<String> entryNodeIds) {
-    return runner(false, nodes, edges, entryNodeIds);
-  }
-
-  static NoSourceDagRunner runner(
-      boolean compiled,
-      List<Node<OperatorCommand>> nodes,
-      List<Edge> edges,
-      List<String> entryNodeIds) {
-    return GeneratedCodeProbe.runner(
-        compiled,
-        entryNodeIds.stream().map(id -> edge(SOURCE, id)).toList(),
-        new Dag<>(nodes, edges),
-        new MetricClientProvider.NoopMetricClientProvider(),
-        DagRunCounters.createPipelineCounters(
-            new MetricClientProvider.NoopMetricClientProvider(), Map.of()),
-        false);
+    return RunnerTestKit.runner(false, nodes, edges, entryNodeIds);
   }
 
   private static NoSourceDagRunner sampleToSink(int rate, CapturingSinkCommand sink) {
@@ -132,7 +107,7 @@ class EndOfInputFlushTest {
 
   private static NoSourceDagRunner sampleToSink(
       boolean compiled, int rate, CapturingSinkCommand sink) {
-    return runner(
+    return RunnerTestKit.runner(
         compiled,
         List.of(node("s", sample("s", rate)), node(SINK, sink)),
         List.of(edge("s", SINK)),
@@ -586,41 +561,6 @@ class EndOfInputFlushTest {
         Map.of(), "n", "a", "c", DEBUG_CONFIG, List.of(event("a")), List.of(), counters);
 
     assertEquals(List.of(event("z"), event("a")), flattened(result, "n"));
-  }
-
-  static class CountingPassThrough extends ScalarCommand {
-    final AtomicInteger processCalls = new AtomicInteger();
-
-    CountingPassThrough(String nodeId) {
-      super(nodeId, null, new NoopConfigParser(), new NoopConfigValidator());
-    }
-
-    @Override
-    public String commandName() {
-      return "countingpassthrough";
-    }
-
-    @Override
-    public ProcessResult process(
-        List<RecordFleakData> events, String callingUser, ExecutionContext context) {
-      processCalls.incrementAndGet();
-      return super.process(events, callingUser, context);
-    }
-
-    @Override
-    protected ExecutionContext createExecutionContext(
-        MetricClientProvider metricClientProvider,
-        JobContext jobContext,
-        CommandConfig commandConfig,
-        String nodeId) {
-      return () -> {};
-    }
-
-    @Override
-    protected List<RecordFleakData> processOneEvent(
-        RecordFleakData event, String callingUser, ExecutionContext context) {
-      return List.of(event);
-    }
   }
 
   static class FailingFlushCommand extends ScalarCommand implements EndOfInputFlushable {

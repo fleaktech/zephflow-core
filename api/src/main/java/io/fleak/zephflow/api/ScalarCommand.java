@@ -50,6 +50,10 @@ public abstract class ScalarCommand extends OperatorCommand {
   public ProcessResult process(
       List<RecordFleakData> events, String callingUser, ExecutionContext context) {
     ProcessResult processResult = new ProcessResult();
+    // A keyed or windowed command releases records it held from earlier inputs, so its output
+    // records need not come from the input they were returned with.
+    int[] outputCounts = this instanceof KeyedStatefulCommand ? null : new int[events.size()];
+    processResult.outputCountsByInput = outputCounts;
     try {
       for (int index = 0; index < events.size(); index++) {
         RecordFleakData event = events.get(index);
@@ -57,7 +61,9 @@ public abstract class ScalarCommand extends OperatorCommand {
         try {
           List<RecordFleakData> oneOutput = processOneEvent(event, callingUser, context);
           processResult.output.addAll(oneOutput);
-          processResult.addSources(index, oneOutput.size());
+          if (outputCounts != null) {
+            outputCounts[index] = oneOutput.size();
+          }
         } catch (ExecutionStoppedException e) {
           throw e;
         } catch (Exception e) {
@@ -104,11 +110,11 @@ public abstract class ScalarCommand extends OperatorCommand {
     Throwable invocationFailure;
 
     /**
-     * For each record of {@link #output}, in order, the index in the processed {@code events} of
-     * the record it came from. Null when the command does not say, as one that overrides {@link
-     * #process} without filling it in: the runner then reports no sources for the node.
+     * For each processed input, in order, how many records of {@link #output} came from it: the
+     * output holds each input's records together, in input order. Null when the command does not
+     * say, as a keyed one or one that overrides {@link #process} without filling it in.
      */
-    List<Integer> sourceIndexes = new ArrayList<>();
+    int[] outputCountsByInput;
 
     public ProcessResult(
         List<RecordFleakData> output,
@@ -117,20 +123,10 @@ public abstract class ScalarCommand extends OperatorCommand {
       this.output = output;
       this.failureEvents = failureEvents;
       this.invocationFailure = invocationFailure;
-      this.sourceIndexes = null;
     }
 
     public ProcessResult(List<RecordFleakData> output, List<ErrorOutput> failureEvents) {
       this(output, failureEvents, null);
-    }
-
-    /**
-     * Notes that the last {@code count} records of {@link #output} came from input {@code index}.
-     */
-    public void addSources(int index, int count) {
-      for (int added = 0; added < count; added++) {
-        sourceIndexes.add(index);
-      }
     }
   }
 }

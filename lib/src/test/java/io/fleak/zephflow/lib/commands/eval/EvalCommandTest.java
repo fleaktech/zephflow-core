@@ -1366,7 +1366,7 @@ dict(
             evalCommand.getExecutionContext());
 
     assertEquals(4, processResult.getOutput().size());
-    assertEquals(List.of(0, 0, 1, 1), processResult.getSourceIndexes());
+    assertArrayEquals(new int[] {2, 2}, processResult.getOutputCountsByInput());
   }
 
   private void testEval(RecordFleakData inputEvent, String evalExpr, FleakData expected) {

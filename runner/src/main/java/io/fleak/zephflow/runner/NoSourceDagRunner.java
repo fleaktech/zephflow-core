@@ -512,6 +512,10 @@ public class NoSourceDagRunner {
 
     DagResult dagResult = new DagResult();
     dagResult.setSourceNodeId(sourceNodeId);
+    OutputSourceTracker sourceTracker =
+        runConfig != null && runConfig.includeOutputByStep()
+            ? new OutputSourceTracker(sourceNodeId, routeInput ? events : List.of())
+            : null;
     RunContext runContext =
         RunContext.builder()
             .callingUser(callingUser)
@@ -519,11 +523,8 @@ public class NoSourceDagRunner {
             .dagResult(dagResult)
             .metricClientProvider(metricClientProvider)
             .runConfig(runConfig)
+            .sourceTracker(sourceTracker)
             .build();
-    boolean recordsOutputByStep = runConfig != null && runConfig.includeOutputByStep();
-    if (recordsOutputByStep && routeInput) {
-      dagResult.recordSourceEvents(events);
-    }
     try {
       if (routeInput) {
         routeToDownstream(sourceNodeId, commandName, events, edgesFromSource, runContext);
@@ -536,8 +537,8 @@ public class NoSourceDagRunner {
       MDC.clear();
     }
     dagResult.consolidateSinkResult(); // merge all sinkResults and put them into outputEvents
-    if (recordsOutputByStep) {
-      dagResult.consolidateOutputSources();
+    if (sourceTracker != null) {
+      dagResult.setOutputSources(sourceTracker.outputSources(dagResult.getOutputByStep()));
     }
     if (log.isDebugEnabled() && MapUtils.isNotEmpty(dagResult.getErrorByStep())) {
       log.debug("failed to process events: {}", toJsonString(dagResult.errorByStep));
@@ -644,9 +645,6 @@ public class NoSourceDagRunner {
         // Process the event through a scalar command
         ScalarCommand.ProcessResult result =
             scalarCommand.process(events, runContext.callingUser, executionContext);
-        // A keyed or windowed command releases records it held from earlier inputs, so an output
-        // record need not come from the input it was returned with.
-        boolean namesSources = !(command instanceof KeyedStatefulCommand);
         runContext.dagResult.handleNodeResult(
             runContext.callingUserTag,
             currentNodeId,
@@ -655,9 +653,15 @@ public class NoSourceDagRunner {
             runContext.runConfig,
             result.getOutput(),
             result.getFailureEvents(),
-            counters,
-            namesSources ? events : null,
-            namesSources ? result.getSourceIndexes() : null);
+            counters);
+        if (runContext.sourceTracker != null) {
+          runContext.sourceTracker.record(
+              currentNodeId,
+              upstreamNodeId,
+              result.getOutput(),
+              events,
+              result.getOutputCountsByInput());
+        }
         if (CollectionUtils.isNotEmpty(result.getFailureEvents())) {
           counters.recordProcessingErrorSample(result.getFailureEvents().getFirst().errorMessage());
         }
@@ -1091,6 +1095,11 @@ public class NoSourceDagRunner {
         output,
         List.of(),
         counters);
+    if (runContext.sourceTracker != null) {
+      // Released from records held earlier, so with no single input each; noted so the nodes
+      // downstream can still name them as sources.
+      runContext.sourceTracker.record(nodeId, endOfInputUpstreams.get(nodeId), output, null, null);
+    }
     routeToDownstream(
         nodeId,
         command.commandName(),
@@ -1430,6 +1439,9 @@ public class NoSourceDagRunner {
     NoSourceDagRunner.DagRunConfig runConfig;
     BoundedExecution bounded;
     String bindingId;
+
+    /** With step output only: notes where each output record came from. */
+    OutputSourceTracker sourceTracker;
 
     /** The records each sink received in this run, by identity. */
     @Builder.Default Map<String, Set<RecordFleakData>> sinkInputsByNodeId = new HashMap<>();

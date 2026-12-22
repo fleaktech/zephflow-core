@@ -13,12 +13,12 @@
  */
 package io.fleak.zephflow.runner;
 
-import static io.fleak.zephflow.runner.EndOfInputFlushTest.DEBUG_CONFIG;
-import static io.fleak.zephflow.runner.EndOfInputFlushTest.USER;
-import static io.fleak.zephflow.runner.EndOfInputFlushTest.edge;
-import static io.fleak.zephflow.runner.EndOfInputFlushTest.event;
-import static io.fleak.zephflow.runner.EndOfInputFlushTest.node;
-import static io.fleak.zephflow.runner.EndOfInputFlushTest.runner;
+import static io.fleak.zephflow.runner.RunnerTestKit.DEBUG_CONFIG;
+import static io.fleak.zephflow.runner.RunnerTestKit.USER;
+import static io.fleak.zephflow.runner.RunnerTestKit.edge;
+import static io.fleak.zephflow.runner.RunnerTestKit.event;
+import static io.fleak.zephflow.runner.RunnerTestKit.node;
+import static io.fleak.zephflow.runner.RunnerTestKit.runner;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
@@ -106,7 +106,7 @@ class OutputSourcesTest {
   }
 
   /** A command that turns each record into the records {@code process} gives for it. */
-  private static class PerRecord extends EndOfInputFlushTest.CountingPassThrough {
+  private static class PerRecord extends RunnerTestKit.CountingPassThrough {
     private final Function<RecordFleakData, List<RecordFleakData>> process;
 
     PerRecord(String nodeId, Function<RecordFleakData, List<RecordFleakData>> process) {
