@@ -55,8 +55,8 @@ class EndOfInputFlushTest {
 
   private static final String SOURCE = "source";
   private static final String SINK = "sink";
-  private static final String USER = "u";
-  private static final NoSourceDagRunner.DagRunConfig DEBUG_CONFIG =
+  static final String USER = "u";
+  static final NoSourceDagRunner.DagRunConfig DEBUG_CONFIG =
       new NoSourceDagRunner.DagRunConfig(true, true);
   private static final JobContext JOB_CONTEXT =
       JobContext.builder().metricTags(Map.of(METRIC_TAG_SERVICE, "t", METRIC_TAG_ENV, "t")).build();
@@ -68,7 +68,7 @@ class EndOfInputFlushTest {
     EXECUTOR_SINK_OUTPUT.clear();
   }
 
-  private static RecordFleakData event(String host) {
+  static RecordFleakData event(String host) {
     return (RecordFleakData) FleakData.wrap(Map.of("host", host));
   }
 
@@ -98,11 +98,11 @@ class EndOfInputFlushTest {
     return cmd;
   }
 
-  private static Node<OperatorCommand> node(String id, OperatorCommand cmd) {
+  static Node<OperatorCommand> node(String id, OperatorCommand cmd) {
     return Node.<OperatorCommand>builder().id(id).nodeContent(cmd).build();
   }
 
-  private static Edge edge(String from, String to) {
+  static Edge edge(String from, String to) {
     return Edge.builder().from(from).to(to).build();
   }
 
@@ -111,7 +111,7 @@ class EndOfInputFlushTest {
     return runner(false, nodes, edges, entryNodeIds);
   }
 
-  private static NoSourceDagRunner runner(
+  static NoSourceDagRunner runner(
       boolean compiled,
       List<Node<OperatorCommand>> nodes,
       List<Edge> edges,
