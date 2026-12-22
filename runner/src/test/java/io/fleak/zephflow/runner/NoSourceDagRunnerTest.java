@@ -1621,6 +1621,77 @@ class NoSourceDagRunnerTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
+  void rejectedWrites_areTracedToTheRunInputAndTheSinkNodeWhenADlqIsConfigured(boolean useDlq) {
+    ScalarSinkCommand barrierSink =
+        mock(ScalarSinkCommand.class, withSettings().extraInterfaces(CommitBarrierSink.class));
+    when(barrierSink.isInitialized()).thenReturn(true);
+    when(barrierSink.commandName()).thenReturn(SINK_CMD_NAME);
+    when(barrierSink.writeToSink(any(), any(), any()))
+        .thenReturn(new ScalarSinkCommand.SinkResult(1, 1, List.of()));
+    List<RecordFleakData> input = List.of((RecordFleakData) FleakData.wrap(Map.of("num", 1)));
+    List<List<RecordFleakData>> attributed = new ArrayList<>();
+    doAnswer(invocation -> attributed.add(invocation.getArgument(0)))
+        .when((CommitBarrierSink) barrierSink)
+        .attributeWritesTo(any());
+    when(((CommitBarrierSink) barrierSink).takeRejectedWrites())
+        .thenAnswer(
+            invocation ->
+                attributed.stream()
+                    .map(
+                        traced ->
+                            new CommitBarrierSink.RejectedWrite(
+                                traced, traced.getFirst(), "too large"))
+                    .toList());
+    Dag<OperatorCommand> dag =
+        new Dag<>(
+            List.of(Node.<OperatorCommand>builder().id(SINK_ID).nodeContent(barrierSink).build()),
+            List.of());
+    noSourceDagRunner =
+        new NoSourceDagRunner(
+            List.of(Edge.builder().from(SOURCE_NODE_ID).to(SINK_ID).build()),
+            dag,
+            mockMetricProvider,
+            mockCounters,
+            useDlq);
+
+    noSourceDagRunner.run(input, "test_user", new NoSourceDagRunner.DagRunConfig(false, false));
+
+    List<SourceEventAcceptor.RejectedInput> rejected = noSourceDagRunner.takeRejectedInputs();
+    assertEquals(useDlq ? 1 : 0, rejected.size());
+    if (useDlq) {
+      assertSame(input, rejected.getFirst().input());
+      assertSame(input.getFirst(), rejected.getFirst().written());
+      assertEquals(
+          List.of(SINK_ID, "too large"),
+          List.of(rejected.getFirst().nodeId(), rejected.getFirst().errorMessage()));
+    }
+  }
+
+  @Test
+  void rejectedWrites_cannotBeTakenOnceTheSinksAreClosed() {
+    ScalarSinkCommand barrierSink =
+        mock(ScalarSinkCommand.class, withSettings().extraInterfaces(CommitBarrierSink.class));
+    when(barrierSink.isInitialized()).thenReturn(true);
+    when(barrierSink.commandName()).thenReturn(SINK_CMD_NAME);
+    Dag<OperatorCommand> dag =
+        new Dag<>(
+            List.of(Node.<OperatorCommand>builder().id(SINK_ID).nodeContent(barrierSink).build()),
+            List.of());
+    noSourceDagRunner =
+        new NoSourceDagRunner(
+            List.of(Edge.builder().from(SOURCE_NODE_ID).to(SINK_ID).build()),
+            dag,
+            mockMetricProvider,
+            mockCounters,
+            true);
+
+    noSourceDagRunner.terminate();
+
+    assertThrows(DeliveryNotConfirmedException.class, noSourceDagRunner::takeRejectedInputs);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
   void deliveryConfirmation_failureNamesTheSinkNode(boolean compiled) throws Exception {
     ScalarSinkCommand barrierSink =
         mock(ScalarSinkCommand.class, withSettings().extraInterfaces(CommitBarrierSink.class));

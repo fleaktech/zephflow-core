@@ -40,4 +40,20 @@ public interface SourceEventAcceptor extends Consumer<List<RecordFleakData>> {
     beforeCommit();
     return DeliveryCheck.DELIVERED;
   }
+
+  /**
+   * Returns, once each, the inputs a sink rejected a record of after {@link #accept} returned. The
+   * source calls it after {@link #beforeCommit} or {@link #markDelivery}, and dead-letters the
+   * source records behind these inputs before it commits past them.
+   */
+  default List<RejectedInput> takeRejectedInputs() {
+    return List.of();
+  }
+
+  /**
+   * The list given to {@link #accept}, by identity, the record the sink was handed for it, which is
+   * one of the list's unless a node before the sink made it, and the sink that rejected it.
+   */
+  record RejectedInput(
+      List<RecordFleakData> input, RecordFleakData written, String nodeId, String errorMessage) {}
 }

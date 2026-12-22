@@ -26,10 +26,13 @@ import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -310,6 +313,170 @@ class SimpleSourceCommandBatchEmittingTest {
             }));
 
     assertEquals(List.of("ack a", "flush dlq", "commit"), events);
+  }
+
+  @Test
+  void aRecordASinkRejectedAfterItsBatchReturnedIsDeadLetteredAsItsJsonBeforeTheCommit() {
+    fetchOneRecordWithAPositionCommitter();
+    // a-1 is rejected while a-2 is handed over, a-2 only during the delivery wait
+    rejectOnTake(
+        batches -> List.of(),
+        batches -> List.of(rejected(batches.get(0), batches.get(0).getFirst())),
+        batches -> List.of(rejected(batches.get(1), batches.get(1).getFirst())));
+    doAnswer(invocation -> events.add("flush dlq " + dlq.size())).when(dlqWriter).flush();
+
+    run(new TwoBatches());
+
+    assertEquals(
+        List.of(
+            "accept a-1",
+            "accept a-2",
+            "ack a",
+            "flush dlq 1",
+            "delivered",
+            "flush dlq 2",
+            "commit"),
+        events);
+    assertEquals(
+        List.of(rejectedEntry("{\"id\":\"a-1\"}"), rejectedEntry("{\"id\":\"a-2\"}")), dlq);
+    assertEquals(Arrays.asList(null, null), dlqMetadata);
+  }
+
+  @Test
+  void aRejectedRecordMadeByANodeBeforeTheSinkPutsItsWholeBatchInTheDlqOnce() {
+    fetchOneRecordWithAPositionCommitter();
+    rejectOnTake(
+        batches -> List.of(rejected(batches.get(0), record("made"))),
+        batches ->
+            List.of(
+                rejected(batches.get(0), record("made")),
+                rejected(batches.get(0), record("made"))));
+
+    run(converter((sourceRecord, emitter) -> emitter.accept(List.of(record("r1"), record("r2")))));
+
+    assertEquals(List.of(rejectedEntry("{\"id\":\"r1\"}"), rejectedEntry("{\"id\":\"r2\"}")), dlq);
+  }
+
+  @Test
+  void theFetchedRecordStandsForARejectedRecordTooLargeForTheDlq() {
+    fetchOneRecordWithAPositionCommitter();
+    rejectOnTake(batches -> List.of(rejected(batches.get(0), batches.get(0).getFirst())));
+
+    run(
+        converter(
+            (sourceRecord, emitter) -> emitter.accept(List.of(record("x".repeat(128 * 1024))))));
+
+    assertEquals(
+        List.of(
+            new DlqEntry(
+                null,
+                "a",
+                "Kafka send failed (MESSAGE_TOO_LARGE); the record's JSON is over 128 KiB, so the"
+                    + " notification stands for it",
+                "sink")),
+        dlq);
+    assertEquals(List.of(Map.of("encodedFrom", "a")), dlqMetadata);
+  }
+
+  @Test
+  void aRejectedRecordTheDlqCannotTakeStopsTheCommitWithoutFailingTheNextBatch() {
+    fetchOneRecordWithAPositionCommitter();
+    rejectOnTake(batches -> List.of(rejected(batches.get(0), batches.get(0).getFirst())));
+    doThrow(new IllegalStateException("DLQ unavailable"))
+        .when(dlqWriter)
+        .writeToDlq(anyLong(), any(), anyString(), anyString());
+
+    run(new TwoBatches());
+
+    assertEquals(List.of("accept a-1", "accept a-2", "ack a", "delivered"), events);
+  }
+
+  @Test
+  void rejectedRecordsAreTakenBetweenBatchesSoTheyDoNotPileUpWhileARecordIsEmitted() {
+    when(fetcher.fetch()).thenReturn(List.of("a"));
+    when(fetcher.isExhausted()).thenReturn(true);
+    when(acceptor.takeRejectedInputs())
+        .thenAnswer(
+            invocation -> {
+              events.add("take");
+              return List.of();
+            });
+
+    run(new TwoBatches());
+
+    assertEquals(
+        List.of("accept a-1", "take", "accept a-2", "take", "ack a", "take", "commit"), events);
+  }
+
+  @Test
+  void sinksClosedWhileARecordIsEmittedFailItsCommitNotItsBatches() {
+    when(fetcher.fetch()).thenReturn(List.of("a"));
+    when(fetcher.isExhausted()).thenReturn(true);
+    when(acceptor.takeRejectedInputs())
+        .thenThrow(
+            new DeliveryNotConfirmedException("sink", new IllegalStateException("sink closed")));
+
+    assertThrows(DeliveryNotConfirmedException.class, () -> run(new TwoBatches()));
+
+    assertEquals(List.of("accept a-1", "accept a-2", "ack a"), events);
+    assertEquals(List.of(), dlq);
+  }
+
+  private void fetchOneRecordWithAPositionCommitter() {
+    when(fetcher.fetch()).thenReturn(List.of("a"));
+    when(fetcher.isExhausted()).thenReturn(true);
+    when(fetcher.committer())
+        .thenReturn(
+            new Fetcher.PositionCommitter() {
+              @Override
+              public void commit() {
+                throw new AssertionError("expected a position commit");
+              }
+
+              @Override
+              public Fetcher.Position positionThrough(int handledRecords) {
+                return () -> events.add("commit");
+              }
+            });
+    when(acceptor.markDelivery())
+        .thenAnswer(
+            invocation -> {
+              events.add("delivered");
+              return DeliveryCheck.DELIVERED;
+            });
+  }
+
+  /** Answers each take in turn from the batches handed over so far; later takes find nothing. */
+  @SafeVarargs
+  private void rejectOnTake(
+      Function<List<List<RecordFleakData>>, List<SourceEventAcceptor.RejectedInput>>... takes) {
+    List<List<RecordFleakData>> batches = new ArrayList<>();
+    doAnswer(
+            invocation -> {
+              List<RecordFleakData> batch = invocation.getArgument(0);
+              batches.add(batch);
+              batch.forEach(r -> events.add("accept " + r.unwrap().get("id")));
+              return null;
+            })
+        .when(acceptor)
+        .accept(anyList());
+    AtomicInteger taken = new AtomicInteger();
+    when(acceptor.takeRejectedInputs())
+        .thenAnswer(
+            invocation -> {
+              int take = taken.getAndIncrement();
+              return take < takes.length ? takes[take].apply(batches) : List.of();
+            });
+  }
+
+  private static SourceEventAcceptor.RejectedInput rejected(
+      List<RecordFleakData> batch, RecordFleakData written) {
+    return new SourceEventAcceptor.RejectedInput(
+        batch, written, "sink", "Kafka send failed (MESSAGE_TOO_LARGE)");
+  }
+
+  private static DlqEntry rejectedEntry(String json) {
+    return new DlqEntry(null, json, "Kafka send failed (MESSAGE_TOO_LARGE)", "sink");
   }
 
   @Test

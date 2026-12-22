@@ -13,6 +13,9 @@
  */
 package io.fleak.zephflow.api;
 
+import io.fleak.zephflow.api.structure.RecordFleakData;
+import java.util.List;
+
 /**
  * A sink that can return from a write before the target system confirms it, provided the source
  * waits for those confirmations before committing its read position.
@@ -39,4 +42,25 @@ public interface CommitBarrierSink {
     awaitDeliveryConfirmation();
     return DeliveryCheck.DELIVERED;
   }
+
+  /**
+   * Names the input behind the writes that follow, so a write rejected after it returned can be
+   * traced to that input. Null for writes no input stands behind.
+   */
+  default void attributeWritesTo(List<RecordFleakData> input) {}
+
+  /**
+   * Returns, once each, the attributed writes the target system rejected for what they hold after
+   * the write returned. Complete for every write made so far once {@link
+   * #awaitDeliveryConfirmation} or {@link #markDelivery} has returned.
+   */
+  default List<RejectedWrite> takeRejectedWrites() {
+    return List.of();
+  }
+
+  /**
+   * A write the target system rejected, with the input given to {@link #attributeWritesTo} and the
+   * record handed to the sink, which is one of the input's unless a node before the sink made it.
+   */
+  record RejectedWrite(List<RecordFleakData> input, RecordFleakData written, String errorMessage) {}
 }

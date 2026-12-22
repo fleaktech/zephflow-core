@@ -430,6 +430,20 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   }
 
   @Override
+  public void attributeWritesTo(List<RecordFleakData> input) {
+    if (getExecutionContext() instanceof SinkExecutionContext<?> sinkContext) {
+      sinkContext.flusher().attributeWritesTo(input);
+    }
+  }
+
+  @Override
+  public List<RejectedWrite> takeRejectedWrites() {
+    return getExecutionContext() instanceof SinkExecutionContext<?> sinkContext
+        ? sinkContext.flusher().takeRejectedWrites()
+        : List.of();
+  }
+
+  @Override
   public DeliveryCheck markDelivery() throws Exception {
     if (getExecutionContext() instanceof SinkExecutionContext<?> sinkContext) {
       return boundedByTermination(sinkContext.flusher(), sinkContext.flusher()::markDelivery);
@@ -780,6 +794,14 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     default DeliveryCheck markDelivery() throws Exception {
       awaitDeliveryConfirmation();
       return DeliveryCheck.DELIVERED;
+    }
+
+    /** See {@link CommitBarrierSink#attributeWritesTo}. */
+    default void attributeWritesTo(List<RecordFleakData> input) {}
+
+    /** See {@link CommitBarrierSink#takeRejectedWrites}. */
+    default List<CommitBarrierSink.RejectedWrite> takeRejectedWrites() {
+      return List.of();
     }
 
     /** Records {@link #flush} has taken that are not delivered yet, such as ones held in memory. */
