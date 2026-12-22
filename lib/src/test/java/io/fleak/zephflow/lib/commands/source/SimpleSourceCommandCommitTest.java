@@ -212,6 +212,14 @@ class SimpleSourceCommandCommitTest {
   }
 
   @Test
+  void aFetchThatIsNotCommittedStillTakesRejectedInputsSoTheyDoNotPileUp() throws Exception {
+    committedThrough(2, BatchCommitStrategy.ofBatchSize(1), 1, 2);
+
+    verify(sourceEventAcceptor).takeRejectedInputs();
+    verify(dlqWriter, times(2)).writeToDlq(anyLong(), any(), anyString(), anyString());
+  }
+
+  @Test
   void testCommitCoversOnlyRecordsHandedOverSoFar() throws Exception {
     List<Integer> committedThrough = new ArrayList<>();
     mockCommitter =

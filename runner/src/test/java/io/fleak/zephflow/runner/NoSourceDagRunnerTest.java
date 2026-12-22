@@ -1663,6 +1663,29 @@ class NoSourceDagRunnerTest {
     }
   }
 
+  @Test
+  void rejectedWrites_cannotBeTakenOnceTheSinksAreClosed() {
+    ScalarSinkCommand barrierSink =
+        mock(ScalarSinkCommand.class, withSettings().extraInterfaces(CommitBarrierSink.class));
+    when(barrierSink.isInitialized()).thenReturn(true);
+    when(barrierSink.commandName()).thenReturn(SINK_CMD_NAME);
+    Dag<OperatorCommand> dag =
+        new Dag<>(
+            List.of(Node.<OperatorCommand>builder().id(SINK_ID).nodeContent(barrierSink).build()),
+            List.of());
+    noSourceDagRunner =
+        new NoSourceDagRunner(
+            List.of(Edge.builder().from(SOURCE_NODE_ID).to(SINK_ID).build()),
+            dag,
+            mockMetricProvider,
+            mockCounters,
+            true);
+
+    noSourceDagRunner.terminate();
+
+    assertThrows(DeliveryNotConfirmedException.class, noSourceDagRunner::takeRejectedInputs);
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void deliveryConfirmation_failureNamesTheSinkNode(boolean compiled) throws Exception {

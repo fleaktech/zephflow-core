@@ -431,6 +431,7 @@ public class NoSourceDagRunner {
   /**
    * The inputs of {@link #run} a sink rejected a record of after the run returned. Complete for
    * every run so far once {@link #awaitDeliveryConfirmation} or {@link #markDelivery} has returned.
+   * Fails once the commands are closed, since a closed sink no longer reports what it rejected.
    */
   public List<SourceEventAcceptor.RejectedInput> takeRejectedInputs() {
     List<SourceEventAcceptor.RejectedInput> rejected = new ArrayList<>();
@@ -442,6 +443,10 @@ public class NoSourceDagRunner {
               new SourceEventAcceptor.RejectedInput(
                   write.input(), node.getId(), write.errorMessage()));
         }
+      }
+      if (command instanceof CommitBarrierSink && commandsClosed) {
+        throw new DeliveryNotConfirmedException(
+            node.getId(), new IllegalStateException("The sink was closed"));
       }
     }
     return rejected;

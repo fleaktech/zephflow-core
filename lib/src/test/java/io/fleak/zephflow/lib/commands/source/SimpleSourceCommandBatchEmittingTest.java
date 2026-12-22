@@ -313,6 +313,77 @@ class SimpleSourceCommandBatchEmittingTest {
   }
 
   @Test
+  void recordsASinkRejectedAfterTheirBatchReturnedPutTheFetchedRecordInTheDlqOnce() {
+    when(fetcher.fetch()).thenReturn(List.of("a", "b"));
+    when(fetcher.isExhausted()).thenReturn(true);
+    when(acceptor.takeRejectedInputs())
+        .thenReturn(List.of(rejected("MESSAGE_TOO_LARGE")))
+        .thenReturn(List.of())
+        .thenReturn(List.of(rejected("INVALID_RECORD"), rejected("INVALID_RECORD")))
+        .thenReturn(List.of());
+    doAnswer(invocation -> events.add("beforeCommit")).when(acceptor).beforeCommit();
+    doAnswer(invocation -> events.add("flush dlq " + dlq.size())).when(dlqWriter).flush();
+
+    run(new TwoBatches());
+
+    assertEquals(
+        List.of(
+            "accept a-1",
+            "accept a-2",
+            "ack a",
+            "flush dlq 0",
+            "beforeCommit",
+            "flush dlq 1",
+            "commit",
+            "accept b-1",
+            "accept b-2",
+            "ack b",
+            "flush dlq 1",
+            "beforeCommit",
+            "commit"),
+        events);
+    assertEquals(
+        List.of(new DlqEntry(null, "a", "Kafka send failed (MESSAGE_TOO_LARGE)", "sink")), dlq);
+    verify(dlqWriter).writeToDlq(anyLong(), any(), contains("3 records"), eq("sink"));
+  }
+
+  @Test
+  void rejectedRecordsAreTakenBetweenBatchesSoTheyDoNotPileUpWhileARecordIsEmitted() {
+    when(fetcher.fetch()).thenReturn(List.of("a"));
+    when(fetcher.isExhausted()).thenReturn(true);
+    when(acceptor.takeRejectedInputs())
+        .thenAnswer(
+            invocation -> {
+              events.add("take");
+              return List.of();
+            });
+
+    run(new TwoBatches());
+
+    assertEquals(
+        List.of("accept a-1", "take", "accept a-2", "take", "ack a", "take", "commit"), events);
+  }
+
+  @Test
+  void sinksClosedWhileARecordIsEmittedFailItsCommitNotItsBatches() {
+    when(fetcher.fetch()).thenReturn(List.of("a"));
+    when(fetcher.isExhausted()).thenReturn(true);
+    when(acceptor.takeRejectedInputs())
+        .thenThrow(
+            new DeliveryNotConfirmedException("sink", new IllegalStateException("sink closed")));
+
+    assertThrows(DeliveryNotConfirmedException.class, () -> run(new TwoBatches()));
+
+    assertEquals(List.of("accept a-1", "accept a-2", "ack a"), events);
+    assertEquals(List.of(), dlq);
+  }
+
+  private static SourceEventAcceptor.RejectedInput rejected(String error) {
+    return new SourceEventAcceptor.RejectedInput(
+        List.of(record("rejected")), "sink", "Kafka send failed (" + error + ")");
+  }
+
+  @Test
   void aNodeExecutionExceptionEscapingEmitNamesTheFailingNode() {
     when(fetcher.fetch()).thenReturn(List.of("a"));
     when(fetcher.isExhausted()).thenReturn(true);
