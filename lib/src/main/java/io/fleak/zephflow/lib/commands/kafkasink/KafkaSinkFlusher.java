@@ -631,7 +631,8 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         int size,
         Map<String, String> metricTags,
         List<RecordFleakData> input) {
-      this.event = event;
+      // Held until the ack only when a rejection will be reported
+      this.event = input == null ? null : event;
       this.size = size;
       this.metricTags = metricTags;
       this.input = input;

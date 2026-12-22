@@ -234,7 +234,9 @@ fetcher's three entries carry an action too.
   128 KiB, so it is never held whole.
 - A record **rejected after `accept` returned** gets the same value and key. `SimpleSourceCommand`
   writes it, so its error text is the sink's error alone, with no stack trace, object name or
-  `recordIndex`. If its DLQ write fails, the source ends without committing the message.
+  `recordIndex`. If the DLQ writer
+  throws, the source ends without committing the message; a failed S3 upload is only logged and
+  counted, as for every other entry.
 - The **source-data flag** is the metadata `fleak.sourceData=true` (`DlqMetadata.SOURCE_DATA`), on
   every entry that replay must not decode: record entries (the bytes the decoder rejected), object
   summaries, `OBJECT_TOO_LARGE`, the fetcher's three entries, a converter exception's entry and
