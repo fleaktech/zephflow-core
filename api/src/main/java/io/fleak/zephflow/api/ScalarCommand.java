@@ -19,7 +19,9 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import java.util.ArrayList;
 import java.util.List;
 import lombok.Data;
+import lombok.EqualsAndHashCode;
 import lombok.NoArgsConstructor;
+import lombok.ToString;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
@@ -50,9 +52,9 @@ public abstract class ScalarCommand extends OperatorCommand {
   public ProcessResult process(
       List<RecordFleakData> events, String callingUser, ExecutionContext context) {
     ProcessResult processResult = new ProcessResult();
-    // A keyed or windowed command releases records it held from earlier inputs, so its output
-    // records need not come from the input they were returned with.
-    int[] outputCounts = this instanceof KeyedStatefulCommand ? null : new int[events.size()];
+    // A command that holds records until a flush may release them with a later input, so its
+    // output records need not come from the input they were returned with.
+    int[] outputCounts = this instanceof EndOfInputFlushable ? null : new int[events.size()];
     processResult.outputCountsByInput = outputCounts;
     try {
       for (int index = 0; index < events.size(); index++) {
@@ -112,9 +114,10 @@ public abstract class ScalarCommand extends OperatorCommand {
     /**
      * For each processed input, in order, how many records of {@link #output} came from it: the
      * output holds each input's records together, in input order. Null when the command does not
-     * say, as a keyed one or one that overrides {@link #process} without filling it in.
+     * say, as one that holds records until a flush or one that overrides {@link #process} without
+     * filling it in. Left out of equality, so results compare as they did before it existed.
      */
-    int[] outputCountsByInput;
+    @EqualsAndHashCode.Exclude @ToString.Exclude int[] outputCountsByInput;
 
     public ProcessResult(
         List<RecordFleakData> output,

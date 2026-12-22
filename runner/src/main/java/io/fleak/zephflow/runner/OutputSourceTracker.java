@@ -18,7 +18,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,19 +27,28 @@ import java.util.Set;
  * Notes, during a run with step output, where each record a node outputs came from, and works out
  * {@link DagResult#outputSources} from that at the end. Lives only as long as the run.
  *
- * <p>Records are matched by object: the runner routes each output record on to the next node as is,
- * and commands must not mutate their inputs.
+ * <p>Records are placed by position, not by object: the same record object can reach a node through
+ * two branches, or be output twice. The runner routes depth first, handing each batch a node
+ * outputs, as the same list, to every node downstream before that node outputs another; so a node's
+ * inputs are the batch its upstream output last.
  */
 final class OutputSourceTracker {
 
   /** A record in a node's output: the upstream whose records it came with, and its index there. */
   private record Place(String upstreamNodeId, int index) {}
 
+  /** A batch a node output: the list it routed on, and where its first record sits. */
+  private record Batch(List<RecordFleakData> output, Place first) {
+    Place place(int index) {
+      return new Place(first.upstreamNodeId(), first.index() + index);
+    }
+  }
+
   private final String sourceNodeId;
   private final int sourceEventCount;
 
-  /** Per node, each record it output and where it sits in the node's output. */
-  private final Map<String, Map<RecordFleakData, Place>> placesByNode = new HashMap<>();
+  /** Per node, the batch it output last. */
+  private final Map<String, Batch> lastBatchByNode = new HashMap<>();
 
   /** Per node and upstream, for each output record in order, where its input record sits. */
   private final Map<String, Map<String, List<Place>>> sourcesByNode = new HashMap<>();
@@ -50,11 +58,7 @@ final class OutputSourceTracker {
   OutputSourceTracker(String sourceNodeId, List<RecordFleakData> sourceEvents) {
     this.sourceNodeId = sourceNodeId;
     this.sourceEventCount = sourceEvents.size();
-    Map<RecordFleakData, Place> places = new IdentityHashMap<>();
-    for (int index = 0; index < sourceEvents.size(); index++) {
-      places.putIfAbsent(sourceEvents.get(index), new Place(sourceNodeId, index));
-    }
-    placesByNode.put(sourceNodeId, places);
+    lastBatchByNode.put(sourceNodeId, new Batch(sourceEvents, new Place(sourceNodeId, 0)));
   }
 
   /**
@@ -72,22 +76,18 @@ final class OutputSourceTracker {
         sourcesByNode
             .computeIfAbsent(nodeId, k -> new LinkedHashMap<>())
             .computeIfAbsent(upstreamNodeId, k -> new ArrayList<>());
-    Map<RecordFleakData, Place> places =
-        placesByNode.computeIfAbsent(nodeId, k -> new IdentityHashMap<>());
-    int start = sources.size();
-    for (int index = 0; index < output.size(); index++) {
-      places.putIfAbsent(output.get(index), new Place(upstreamNodeId, start + index));
-    }
-    if (!fits(output, inputs, outputCountsByInput)) {
+    lastBatchByNode.put(nodeId, new Batch(output, new Place(upstreamNodeId, sources.size())));
+    Batch inputBatch = lastBatchByNode.get(upstreamNodeId);
+    // Compared as lists, not by contents: the batch the upstream routed here is that same list.
+    if (inputBatch == null
+        || inputBatch.output() != inputs
+        || !fits(output, inputs, outputCountsByInput)) {
       nodesWithoutSources.add(nodeId);
       sources.addAll(Collections.nCopies(output.size(), null));
       return;
     }
-    Map<RecordFleakData, Place> upstreamPlaces =
-        placesByNode.getOrDefault(upstreamNodeId, Map.of());
     for (int input = 0; input < inputs.size(); input++) {
-      Place place = upstreamPlaces.get(inputs.get(input));
-      sources.addAll(Collections.nCopies(outputCountsByInput[input], place));
+      sources.addAll(Collections.nCopies(outputCountsByInput[input], inputBatch.place(input)));
     }
   }
 
@@ -100,6 +100,9 @@ final class OutputSourceTracker {
     }
     int total = 0;
     for (int count : outputCountsByInput) {
+      if (count < 0) {
+        return false;
+      }
       total += count;
     }
     return total == output.size();

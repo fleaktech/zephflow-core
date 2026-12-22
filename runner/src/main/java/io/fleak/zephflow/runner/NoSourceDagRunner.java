@@ -1472,6 +1472,7 @@ public class NoSourceDagRunner {
 
     /** With step output only: notes where each output record came from. */
     OutputSourceTracker sourceTracker;
+
     /** The records the source handed to this run; null for a flush no input stands behind. */
     List<RecordFleakData> input;
 

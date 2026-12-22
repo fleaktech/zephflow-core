@@ -84,6 +84,25 @@ class OutputSourcesTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
+  void placesARecordThatArrivesThroughTwoBranchesOncePerArrival(boolean compiled) {
+    // Both filters pass the same record object on, so the merge outputs that object twice.
+    DagResult result =
+        runner(
+                compiled,
+                List.of(
+                    node("left", filter("left")),
+                    node("right", filter("right")),
+                    node("merge", filter("merge")),
+                    node("after", filter("after"))),
+                List.of(edge("left", "merge"), edge("right", "merge"), edge("merge", "after")),
+                List.of("left", "right"))
+            .run(List.of(event("a")), USER, DEBUG_CONFIG);
+
+    assertEquals(List.of(0, 1), result.getOutputSources().get("after"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
   void leavesOutANodeThatDoesNotSay(boolean compiled) {
     PerRecord unsaid =
         new PerRecord("unsaid", List::of) {
