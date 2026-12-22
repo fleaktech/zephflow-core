@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.commands.kafkasink;
 
 import static io.fleak.zephflow.lib.utils.JsonUtils.toJsonString;
 
+import io.fleak.zephflow.api.CommitBarrierSink.RejectedWrite;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.RecordFleakData;
@@ -29,6 +30,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -59,7 +62,8 @@ import org.apache.kafka.common.protocol.Errors;
  * deliveryMode: FIRE_AND_FORGET}) it returns as soon as records are in the producer's client-side
  * buffer and reports delivery via async callbacks. In <b>deferred-confirmation</b> mode ({@code
  * WAIT_FOR_ACK} under a source that calls the commit barrier) it sends like fire-and-forget and
- * {@link #awaitDeliveryConfirmation} waits for the acks before the source commits.
+ * {@link #awaitDeliveryConfirmation} waits for the acks before the source commits; records the
+ * broker rejected for what they hold are then reported by {@link #takeRejectedWrites}.
  */
 @Slf4j
 public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakData> {
@@ -83,6 +87,8 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
   private final boolean deferredConfirmation;
   private final ConnectionFailureClassifier connectionFailureClassifier;
   private final AtomicReference<Exception> undeliveredFailure = new AtomicReference<>();
+  private final Queue<RejectedWrite> rejectedWrites = new ConcurrentLinkedQueue<>();
+  private volatile List<RecordFleakData> writeInput;
 
   // Mid-batch connectivity failures are rethrown only when store-and-forward can buffer and
   // replay the whole batch; without that, records whose acks already succeeded would be
@@ -187,7 +193,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         continue;
       }
       try {
-        PendingAck ack = new PendingAck(eventValue.length, metricTags);
+        PendingAck ack = new PendingAck(event, eventValue.length, metricTags, writeInput);
         producer.send(new ProducerRecord<>(topic, eventKey, eventValue), ack);
         Exception rejection = ack.rejectionDuringSend();
         if (rejection != null) {
@@ -272,6 +278,21 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
               "Kafka did not acknowledge every record sent", errorCode(failure)),
           failure);
     }
+  }
+
+  @Override
+  public void attributeWritesTo(List<RecordFleakData> input) {
+    writeInput = input;
+  }
+
+  @Override
+  public List<RejectedWrite> takeRejectedWrites() {
+    List<RejectedWrite> taken = new ArrayList<>();
+    RejectedWrite write;
+    while ((write = rejectedWrites.poll()) != null) {
+      taken.add(write);
+    }
+    return taken;
   }
 
   private SimpleSinkCommand.FlushResult flushFireAndForget(
@@ -599,13 +620,22 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
    */
   private final class PendingAck implements Callback {
     private final AtomicBoolean settled = new AtomicBoolean();
+    private final RecordFleakData event;
     private final int size;
     private final Map<String, String> metricTags;
+    private final List<RecordFleakData> input;
     private volatile Exception rejection;
 
-    PendingAck(int size, Map<String, String> metricTags) {
+    PendingAck(
+        RecordFleakData event,
+        int size,
+        Map<String, String> metricTags,
+        List<RecordFleakData> input) {
+      // Held until the ack only when a rejection will be reported
+      this.event = input == null ? null : event;
       this.size = size;
       this.metricTags = metricTags;
+      this.input = input;
     }
 
     @Override
@@ -623,6 +653,9 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
       asyncErrorCounter.increase(metricTags);
       asyncErrorCounter.recordErrorSample(sendFailed(exception));
       holdCommitUnlessPermanent(exception);
+      if (input != null && isPermanentRecordFailure(exception)) {
+        rejectedWrites.add(new RejectedWrite(input, event, sendFailed(exception)));
+      }
     }
 
     Exception rejectionDuringSend() {

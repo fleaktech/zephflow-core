@@ -193,6 +193,11 @@ public record DagExecutor(
             }
 
             @Override
+            public List<RejectedInput> takeRejectedInputs() {
+              return noSourceDagRunner.takeRejectedInputs();
+            }
+
+            @Override
             public void accept(List<RecordFleakData> recordFleakData) {
               try {
                 noSourceDagRunner.run(
