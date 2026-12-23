@@ -29,8 +29,9 @@ import java.util.Set;
  *
  * <p>Records are placed by position, not by object: the same record object can reach a node through
  * two branches, or be output twice. The runner routes depth first, handing each batch a node
- * outputs, as the same list, to every node downstream before that node outputs another; so a node's
- * inputs are the batch its upstream output last.
+ * outputs to every node downstream before that node outputs another; so a node's inputs are the
+ * batch its upstream output last, as the same list, or, for a not-matched filter, the records of it
+ * that no sibling filter kept, in order.
  */
 final class OutputSourceTracker {
 
@@ -78,17 +79,42 @@ final class OutputSourceTracker {
             .computeIfAbsent(upstreamNodeId, k -> new ArrayList<>());
     lastBatchByNode.put(nodeId, new Batch(output, new Place(upstreamNodeId, sources.size())));
     Batch inputBatch = lastBatchByNode.get(upstreamNodeId);
-    // Compared as lists, not by contents: the batch the upstream routed here is that same list.
-    if (inputBatch == null
-        || inputBatch.output() != inputs
-        || !fits(output, inputs, outputCountsByInput)) {
+    int[] positions =
+        inputBatch == null || !fits(output, inputs, outputCountsByInput)
+            ? null
+            : positionsIn(inputBatch.output(), inputs);
+    if (positions == null) {
       nodesWithoutSources.add(nodeId);
       sources.addAll(Collections.nCopies(output.size(), null));
       return;
     }
     for (int input = 0; input < inputs.size(); input++) {
-      sources.addAll(Collections.nCopies(outputCountsByInput[input], inputBatch.place(input)));
+      sources.addAll(
+          Collections.nCopies(outputCountsByInput[input], inputBatch.place(positions[input])));
     }
+  }
+
+  /**
+   * Where each of {@code inputs} sits in {@code batch}: the same list, or records of it in order,
+   * matched as objects; null when they are neither.
+   */
+  private static int[] positionsIn(List<RecordFleakData> batch, List<RecordFleakData> inputs) {
+    int[] positions = new int[inputs.size()];
+    int at = 0;
+    for (int input = 0; input < inputs.size(); input++) {
+      if (batch == inputs) {
+        positions[input] = input;
+        continue;
+      }
+      while (at < batch.size() && batch.get(at) != inputs.get(input)) {
+        at++;
+      }
+      if (at == batch.size()) {
+        return null;
+      }
+      positions[input] = at++;
+    }
+    return positions;
   }
 
   private static boolean fits(

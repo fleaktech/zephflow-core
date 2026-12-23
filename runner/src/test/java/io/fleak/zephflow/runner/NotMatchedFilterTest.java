@@ -89,6 +89,25 @@ class NotMatchedFilterTest {
   }
 
   @Test
+  void namesWhereEachRecordTheNotMatchedFilterKeptCameFrom() {
+    List<DagNode> dag =
+        List.of(
+            route("one", "rest"), filter("one", "$.a == 1"), node("rest", "filter", NOT_MATCHED));
+    NoSourceDagRunner runner = SERVICE.createForTestRun(dag, JOB_CONTEXT);
+    try {
+      DagResult result =
+          runner.run(
+              List.of(event(1), event(2), event(1), event(3)),
+              USER,
+              new NoSourceDagRunner.DagRunConfig(true, true));
+
+      assertEquals(List.of(1, 3), result.getOutputSources().get("rest"));
+    } finally {
+      runner.terminate();
+    }
+  }
+
+  @Test
   void nonFilterSiblingsDoNotCountAsMatching() {
     List<DagNode> dag =
         List.of(
