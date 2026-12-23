@@ -44,6 +44,14 @@ gradle.taskGraph.whenReady { graph ->
       // The queue and the 64 MiB decoder forks share a small hosted runner.
       if (task.path in [':lib:test', ':lib:lowMemoryTest']) {
         task.jvmArgs '-XX:+UseSerialGC'
+        // Skip probes in third-party codecs and clients loaded in every fresh decoder JVM.
+        // Our own classes include org.apache.parquet and com.databricks, so keep those packages.
+        task.jacoco.excludes = (task.jacoco.excludes ?: []) + [
+          'org.apache.commons.compress.*', 'org.apache.avro.*', 'org.apache.hadoop.*',
+          'org.apache.kafka.*', 'com.fasterxml.jackson.*', 'org.yaml.snakeyaml.*',
+          'software.amazon.awssdk.*', 'org.testcontainers.*', 'net.bytebuddy.*',
+          'org.mockito.*', 'org.junit.*'
+        ]
       }
       if (task.path in [':lib:test', ':runner:test']) {
         // Avoid optimizing one-off integration code. Retain the normal tiered code cache size.
