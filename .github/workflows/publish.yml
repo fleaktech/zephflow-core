@@ -47,6 +47,7 @@ jobs:
       runtime: ${{ steps.runtime.outcome }}
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
       checks: write
       pull-requests: write
@@ -71,10 +72,19 @@ jobs:
           mkdir -p lib/build/test-queue
           cp scripts/test-queue/durations.json lib/build/test-queue/durations.json
 
+      - name: Restore PR test queue estimates
+        continue-on-error: true
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_QUEUE_HISTORY: ${{ runner.temp }}/pr-queue
+        run: python3 -B scripts/restore_queue_history.py
+
       - name: Build with Gradle
         id: runtime
         run: |
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            export CI_QUEUE_HISTORY="$RUNNER_TEMP/pr-queue"
             python3 -B scripts/check_test_runtime.py build bash -ec '
               ./gradlew :testRuntimePolicy build --parallel -PtestQueue=true -DtestForks=5 \
                 --init-script scripts/test-runtime.gradle
@@ -83,6 +93,15 @@ jobs:
           else
             ./gradlew build -PtestQueue=true -DtestForks=4
           fi
+
+      - name: Save PR test queue estimates
+        if: success() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-queue-times-v1
+          path: ${{ runner.temp }}/pr-queue/queue-times.json
+          retention-days: 14
 
       - name: Test Report
         id: report

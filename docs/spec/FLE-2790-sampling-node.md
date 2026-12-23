@@ -5,7 +5,8 @@
 Some streams are too loud to keep in full (health checks, `200` access logs, debug output), but
 dropping them loses "how much traffic was there?". New node `sample`: a list of filter rules, each
 with a constant N. Per rule, matched events are collected in batches of N; one **picked at random**
-is kept and tagged with N (so a consumer can multiply back up), the other N−1 are dropped. Events no
+is kept and tagged with N (so a consumer can multiply back up), the other N−1 are dropped. A batch
+still incomplete at end of input keeps one event too, tagged with the batch's actual size. Events no
 rule matches pass through unchanged. Random rather than "first of every N" makes the kept event an
 unbiased sample of its batch: a periodic pattern in the input (e.g. every 3rd event from the same
 host) can't line up with a fixed position and skew what survives.
@@ -15,7 +16,7 @@ host) can't line up with a fixed position and skew what survives.
 | Param | Required? | Default         | What it does |
 |---|---|-----------------|---|
 | `rules` | yes | —               | Non-empty ordered list of `{condition?, sampleRate}`. |
-| `sampleRateField` | no | `"__sampled__"` | Top-level field that receives N (as an integer) on kept events; override to avoid clashing with an existing field. The value is a literal key, not a path: `"a.b"` writes a top-level key named `a.b` (read downstream as `$["a.b"]`). |
+| `sampleRateField` | no | `"__sampled__"` | Top-level field that receives the batch size (as an integer) on kept events: N for a full batch, the actual size k < N for a batch still incomplete at end of input; override to avoid clashing with an existing field. The value is a literal key, not a path: `"a.b"` writes a top-level key named `a.b` (read downstream as `$["a.b"]`). |
 
 There are no other parameters.
 
@@ -39,10 +40,11 @@ message naming the key. A rule without `condition` before other rules is allowed
   applied), touching no batch.
 - **Per-rule batch of N.** Each rule has its own batch. A matched event joins it and produces no
   output by itself. When the batch reaches N, one of the N (each with probability 1/N) is emitted,
-  the rest dropped, and the batch is emptied.
-  - The kept event is emitted when the **N-th** event arrives, at that event's position within the
-    `process()` call — so it can come after later pass-through events and other rules' output;
-    output order ≠ input order.
+  the rest dropped, and the batch is emptied. A batch still incomplete at end of input emits its
+  candidate then (see partial batches below).
+  - A full batch's kept event is emitted when the **N-th** event arrives, at that event's position
+    within the `process()` call — so it can come after later pass-through events and other rules'
+    output; output order ≠ input order.
   - N = 1: every matched event is emitted immediately.
 - **Pick algorithm (fixed, so seeded output is defined by the spec): single-slot reservoir.** Per
   rule, hold one candidate and a count k:
@@ -58,11 +60,12 @@ message naming the key. A rule without `condition` before other rules is allowed
   `new java.util.Random()`; `parseAndValidateArg`/`initialize` never reassign it, so an injected
   generator survives. `GoldenRunner` injects `new Random(GOLDEN_SEED)` into
   `RandomAware` commands before `parseAndValidateArg`. No user-facing seed.
-- **Tagging.** Every kept event gets `sampleRateField` = N, **including N = 1** (so "sampled at 1:1"
-  differs from "never sampled"), overwriting any existing field of that name. The output is a copy
-  of the input with the tag merged in (`copyAndMerge`, like throttle); input is never mutated. The
-  held candidate is kept by reference, relying on the runner's no-mutation contract for events
-  shared across fan-out branches.
+- **Tagging.** Every kept event gets `sampleRateField` = the size of its batch: N for a full batch,
+  **including N = 1** (so "sampled at 1:1" differs from "never sampled"), and the actual size k < N
+  for a batch still incomplete at end of input. The tag overwrites any existing field of that name.
+  The output is a copy of the input with the tag merged in (`copyAndMerge`, like throttle); input is
+  never mutated. The held candidate is kept by reference, relying on the runner's no-mutation
+  contract for events shared across fan-out branches.
 - **Runner integration.** Implements `EndOfInputFlushable`, a `KeyedStatefulCommand` (no key, but
   it holds per-rule state across events), **not** `WindowFlushable` (no time-based flush; see
   partial batches below). The marker makes

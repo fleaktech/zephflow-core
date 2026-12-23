@@ -237,17 +237,81 @@ class ColumnarBatchConverterTest {
             .getLong(0));
   }
 
-  @Test
-  void numericTimestampStringStillReadsAsEpochMillis() {
-    assertEquals(ISO_TIMESTAMP_MICROS, column(TimestampType.TIMESTAMP, "1781967831000").getLong(0));
+  @ParameterizedTest
+  @MethodSource("epochMillisTimestamps")
+  void epochMillisTimestampWritesTheSameInstantAtEveryNestingLevel(
+      DataType timestampType, Object epochMillis) {
+    StructType nested =
+        new StructType()
+            .add("at", timestampType, true)
+            .add("history", new ArrayType(timestampType, true), true);
+    Map<String, Object> struct = Map.of("at", epochMillis, "history", List.of(epochMillis));
+    ColumnVector structVector = column(nested, struct);
+    ColumnVector structInArray = column(new ArrayType(nested, true), List.of(struct)).getChild(0);
+    ColumnVector structInMap =
+        column(new MapType(StringType.STRING, nested, true), Map.of("key", struct))
+            .getMap(0)
+            .getValues();
+
+    assertEquals(ISO_TIMESTAMP_MICROS, column(timestampType, epochMillis).getLong(0));
+    for (ColumnVector structColumn : List.of(structVector, structInArray, structInMap)) {
+      assertEquals(ISO_TIMESTAMP_MICROS, structColumn.getChild(0).getLong(0));
+      assertEquals(ISO_TIMESTAMP_MICROS, structColumn.getChild(1).getChild(0).getLong(0));
+    }
+  }
+
+  private static Stream<Arguments> epochMillisTimestamps() {
+    return Stream.of(TimestampType.TIMESTAMP, TimestampNTZType.TIMESTAMP_NTZ)
+        .flatMap(
+            type ->
+                Stream.of(
+                    Arguments.of(type, 1_781_967_831_000L), Arguments.of(type, "1781967831000")));
   }
 
   @Test
-  void nestedNumericTimestampKeepsItsValue() {
+  void integerTimestampReadsAsEpochMillisWhenNested() {
     StructType nested = new StructType().add("at", TimestampType.TIMESTAMP, true);
-    assertEquals(
-        1_781_967_831_000L,
-        column(nested, Map.of("at", 1_781_967_831_000L)).getChild(0).getLong(0));
+    assertEquals(1_000L, column(TimestampType.TIMESTAMP, 1).getLong(0));
+    assertEquals(1_000L, column(nested, Map.of("at", 1)).getChild(0).getLong(0));
+  }
+
+  @Test
+  void nonIntegralTimestampNumberIsRejectedWhenNested() {
+    StructType nested = new StructType().add("at", TimestampType.TIMESTAMP, true);
+    assertThrows(
+        InvalidRecordException.class, () -> column(TimestampType.TIMESTAMP, 1_781_967_831_000.0));
+    assertThrows(
+        InvalidRecordException.class,
+        () -> column(nested, Map.of("at", 1_781_967_831_000.0)).getChild(0).getLong(0));
+  }
+
+  @Test
+  void nestedEpochMillisOutsideTheMicrosRangeIsRejected() {
+    StructType nested = new StructType().add("at", TimestampType.TIMESTAMP, true);
+    for (Object nanoseconds : List.of(1_750_000_000_000_000_000L, "1750000000000000000")) {
+      assertThrows(
+          InvalidRecordException.class,
+          () -> column(nested, Map.of("at", nanoseconds)).getChild(0).getLong(0));
+    }
+  }
+
+  @Test
+  void topLevelEpochMillisOutsideTheMicrosRangeIsRejectedNamingFieldAndValue() {
+    for (Object nanoseconds : List.of(1_750_000_000_000_000_000L, "1750000000000000000")) {
+      InvalidRecordException scalar =
+          assertThrows(
+              InvalidRecordException.class, () -> column(TimestampType.TIMESTAMP, nanoseconds));
+      assertEquals(
+          "Cannot convert value '1750000000000000000' to timestamp for field 'value'",
+          scalar.getMessage());
+      InvalidRecordException element =
+          assertThrows(
+              InvalidRecordException.class,
+              () -> column(new ArrayType(TimestampType.TIMESTAMP, true), List.of(nanoseconds)));
+      assertEquals(
+          "Cannot convert value '1750000000000000000' to timestamp for field 'value[element]'",
+          element.getMessage());
+    }
   }
 
   @Test
@@ -260,14 +324,6 @@ class ColumnarBatchConverterTest {
           InvalidRecordException.class,
           () -> column(nested, Map.of("at", text)).getChild(0).getLong(0));
     }
-  }
-
-  @Test
-  void nestedNumericTimestampStringIsRejected() {
-    StructType nested = new StructType().add("at", TimestampType.TIMESTAMP, true);
-    assertThrows(
-        InvalidRecordException.class,
-        () -> column(nested, Map.of("at", "1781967831000")).getChild(0).getLong(0));
   }
 
   private static ColumnVector column(DataType type, Object value) {

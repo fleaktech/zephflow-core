@@ -140,12 +140,10 @@ public class ColumnarBatchConverter {
       case ShortColumnVector v -> v.set(rowId, numberValue(value, dataType).shortValue());
       case IntColumnVector v -> v.set(rowId, numberValue(value, dataType).intValue());
       case LongColumnVector v -> {
-        Object longValue = parseUnconvertedNestedTimestampText(value, dataType);
-        if (longValue instanceof java.sql.Timestamp ts) {
-          java.time.Instant inst = ts.toInstant();
-          v.set(rowId, inst.getEpochSecond() * 1_000_000 + inst.getNano() / 1000);
+        if (dataType instanceof TimestampType || dataType instanceof TimestampNTZType) {
+          v.set(rowId, epochMicros(convertToTimestamp(value, "[nested value]").toInstant()));
         } else {
-          v.set(rowId, numberValue(longValue, dataType).longValue());
+          v.set(rowId, numberValue(value, dataType).longValue());
         }
       }
       case FloatColumnVector v -> v.set(rowId, numberValue(value, dataType).floatValue());
@@ -167,15 +165,6 @@ public class ColumnarBatchConverter {
       case ObjectColumnVector v -> v.set(rowId, value);
       default -> {}
     }
-  }
-
-  // Nested numbers are written as raw micros, so nested digit strings must not be read as millis.
-  private static Object parseUnconvertedNestedTimestampText(Object value, DataType dataType) {
-    boolean timestampType =
-        dataType instanceof TimestampType || dataType instanceof TimestampNTZType;
-    return timestampType && value instanceof CharSequence text
-        ? parseIsoInstant(text.toString(), "[nested value]")
-        : value;
   }
 
   private static Number numberValue(Object value, DataType type) {
@@ -372,35 +361,37 @@ public class ColumnarBatchConverter {
     }
   }
 
-  private static Object convertToTimestamp(Object unwrappedValue, String fieldName) {
-    return switch (unwrappedValue) {
-      case java.sql.Timestamp ts -> ts;
-      case java.time.Instant inst -> java.sql.Timestamp.from(inst);
-      case Long l -> new java.sql.Timestamp(l);
-      default -> parseEpochMillisOrIsoInstant(unwrappedValue.toString(), fieldName);
-    };
-  }
-
-  private static java.sql.Timestamp parseEpochMillisOrIsoInstant(String text, String fieldName) {
-    try {
-      return new java.sql.Timestamp(Long.parseLong(text));
-    } catch (NumberFormatException notEpochMillis) {
-      return parseIsoInstant(text, fieldName);
-    }
-  }
-
   // Instants outside the micros range are rejected rather than overflowing on write.
-  private static java.sql.Timestamp parseIsoInstant(String text, String fieldName) {
+  private static java.sql.Timestamp convertToTimestamp(Object unwrappedValue, String fieldName) {
     try {
-      java.time.Instant instant = java.time.Instant.parse(text);
-      Math.addExact(
-          Math.multiplyExact(instant.getEpochSecond(), 1_000_000L), instant.getNano() / 1000);
+      java.time.Instant instant =
+          switch (unwrappedValue) {
+            case java.sql.Timestamp ts -> ts.toInstant();
+            case java.time.Instant inst -> inst;
+            case Long l -> java.time.Instant.ofEpochMilli(l);
+            default -> parseEpochMillisOrIsoInstant(unwrappedValue.toString());
+          };
+      epochMicros(instant);
       return java.sql.Timestamp.from(instant);
     } catch (java.time.format.DateTimeParseException | ArithmeticException notMicrosInstant) {
       throw new InvalidRecordException(
-          String.format("Cannot convert value '%s' to timestamp for field '%s'", text, fieldName),
+          String.format(
+              "Cannot convert value '%s' to timestamp for field '%s'", unwrappedValue, fieldName),
           notMicrosInstant);
     }
+  }
+
+  private static java.time.Instant parseEpochMillisOrIsoInstant(String text) {
+    try {
+      return java.time.Instant.ofEpochMilli(Long.parseLong(text));
+    } catch (NumberFormatException notEpochMillis) {
+      return java.time.Instant.parse(text);
+    }
+  }
+
+  private static long epochMicros(java.time.Instant instant) {
+    return Math.addExact(
+        Math.multiplyExact(instant.getEpochSecond(), 1_000_000L), instant.getNano() / 1000);
   }
 
   private static Object convertToDouble(Object unwrappedValue, String fieldName) {

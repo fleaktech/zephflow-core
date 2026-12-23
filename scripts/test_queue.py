@@ -18,6 +18,8 @@ import time
 # Parses only locally generated JUnit reports from this runner or its fixtures.
 import xml.etree.ElementTree as ET  # nosec B405
 
+import queue_history
+
 WORKER_SHUTDOWN_SECONDS = 10
 
 
@@ -388,6 +390,11 @@ def execute(configuration):
     require(len(classes) == len(set(classes)), 'Duplicate classes discovered')
     require(classes or any(configuration.get('filters', {}).values()), 'No test classes discovered')
     durations = load_durations(Path(configuration['durations_file']))
+    history = os.environ.get('CI_QUEUE_HISTORY')
+    if configuration['task'] != ':lib:test' or not os.environ.get('CI_TEST_TIMING_DIR'):
+        history = None
+    if history:
+        durations = queue_history.estimates(history, configuration, classes, durations)
     classes = ordered_classes(classes, durations)
     (directory / 'order.json').write_text(json.dumps(classes, indent=2))
     emit('starting', task=configuration['task'], workers=configuration['workers'],
@@ -416,6 +423,8 @@ def execute(configuration):
               'seconds': time.monotonic() - started, 'completed_classes': len(completed),
               'selected_classes': len(classes), 'success': not failures and failed_tests == 0}
     (directory / 'result.json').write_text(json.dumps(result, indent=2))
+    if history:
+        queue_history.save(history, result, completed)
     if result['success']:
         durations.update(completed)
         duration_file = Path(configuration['durations_file'])

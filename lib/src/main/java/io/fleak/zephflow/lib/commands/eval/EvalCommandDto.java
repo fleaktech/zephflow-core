@@ -17,5 +17,13 @@ import io.fleak.zephflow.api.CommandConfig;
 
 /** Created by bolei on 10/19/24 */
 public interface EvalCommandDto {
-  record Config(String expression, boolean assertion) implements CommandConfig {}
+  /**
+   * @param notMatched a filter that keeps the events none of its sibling filters kept; the runner
+   *     routes it only those events
+   */
+  record Config(String expression, boolean assertion, boolean notMatched) implements CommandConfig {
+    public Config(String expression, boolean assertion) {
+      this(expression, assertion, false);
+    }
+  }
 }
