@@ -9,8 +9,13 @@ import subprocess  # nosec B404 - the CLI regression runs this same interpreter
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
 
 import check_test_runtime as runtime
+import queue_history
+import restore_queue_history
+import test_queue
 
 TASK = ':example:test'
 SECOND = 1_000_000_000
@@ -71,6 +76,92 @@ def fixture_command(scenario):
         records[1]['end'] = 460 * SECOND
     write(directory / 'gradle.jsonl', records)
     return 7 if scenario == 'failed' else 0
+
+
+class QueueHistoryTest(unittest.TestCase):
+    def setUp(self):
+        # Keep simulated cache hits and misses out of the real PR queue log.
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.config = dict(task=runtime.QUEUE, workers=5, max_heap='512m')
+        self.result = dict(self.config, success=True, selected_classes=2, completed_classes=2)
+        self.seed = {'Long': 22, 'Short': 2, 'Deleted': 99}
+        self.selected = ['Long', 'New', 'Short']
+        self.output = self.directory / 'queue-times.json'
+        self.input = self.directory / 'prior-0.json'
+
+    def read(self):
+        return queue_history.estimates(self.directory, self.config, self.selected, self.seed)
+
+    def test_next_build_learns_actual_times_and_keeps_discovery_authoritative(self):
+        self.assertEqual({'Long': 22, 'New': 12, 'Short': 2}, self.read())
+        queue_history.save(self.directory, self.result, {'Long': 8, 'Removed': 50})
+        self.assertEqual({'Long': 8, 'Removed': 50},
+                         json.loads(self.output.read_text())['durations_seconds'])
+        self.output.replace(self.input)
+        self.assertEqual({'Long': 8, 'New': 5, 'Short': 2}, self.read())
+        self.assertEqual(['Long', 'New', 'Short'], test_queue.ordered_classes(self.selected, self.read()))
+
+    def test_failed_or_partial_queues_cannot_publish(self):
+        queue_history.save(self.directory, dict(self.result, success=False), {'A': 1, 'B': 2})
+        queue_history.save(self.directory, self.result, {'A': 1})
+        queue_history.save(self.directory, dict(self.result, selected_classes=3), {'A': 1, 'B': 2})
+        self.assertFalse(self.output.exists())
+
+    def test_corrupt_or_incompatible_history_uses_the_seed(self):
+        baseline = self.read()
+        valid = dict(self.result, durations_seconds={'Long': 7, 'Short': 3})
+        invalid = [dict(valid, **change) for change in (
+            dict(success=False), dict(task=':other:test'), dict(workers=99), dict(max_heap='1g'),
+            dict(selected_classes=3), dict(completed_classes=1), dict(durations_seconds=['x', 'y']))]
+        for value in (True, -3, '1', None, float('inf'), float('nan')):
+            invalid.append(dict(valid, durations_seconds={'Long': 1, 'Short': value}))
+        for raw in [json.dumps(item) for item in invalid] + [
+                '{', '[]', 'x' * (queue_history.MAX_BYTES + 1),
+                json.dumps(valid).replace('"Long": 7', '"Long": 9, "Long": 7')]:
+            self.input.write_text(raw)
+            self.assertEqual(baseline, self.read())
+
+    def test_uses_median_of_recent_observations_per_class(self):
+        for i, seconds in enumerate([8, 41, 5]):
+            sample = dict(self.result, durations_seconds={'Long': seconds, 'Short': 2})
+            (self.directory / f'prior-{i}.json').write_text(json.dumps(sample))
+        self.assertEqual({'Long': 8, 'New': 5, 'Short': 2}, self.read())
+
+    @staticmethod
+    def archive(filename):
+        data = io.BytesIO()
+        with ZipFile(data, 'w') as archive:
+            archive.writestr(filename, 'data')
+        return data.getvalue()
+
+    def test_restore_reads_only_an_expected_pr_artifact(self):
+        items = [dict(id=i, expired=False, size_in_bytes=200,
+                      workflow_run=dict(id=i, head_repository_id=repo))
+                 for i, repo in enumerate([101, 100, 100, 100, 100])]
+        replies = {
+            'artifacts?name=pr-queue-times-v1&per_page=5': json.dumps(dict(artifacts=items)),
+            'runs/1': json.dumps(dict(event='push', path='.github/workflows/publish.yml')),
+            'runs/2': json.dumps(dict(event='pull_request', path='other')),
+            'runs/3': json.dumps(dict(event='pull_request', path='.github/workflows/publish.yml')),
+            'runs/4': json.dumps(dict(event='pull_request', path='.github/workflows/publish.yml')),
+            'artifacts/3/zip': self.archive('../queue-times.json'),
+            'artifacts/4/zip': self.archive('queue-times.json'),
+        }
+        with patch.dict('os.environ', GITHUB_REPOSITORY_ID='100'), \
+                patch.object(restore_queue_history, 'api', side_effect=replies.__getitem__) as api:
+            restore_queue_history.restore(self.directory)
+        self.assertEqual(['data'], [p.read_text() for p in self.directory.iterdir()])
+        self.assertCountEqual([c.args[0] for c in api.call_args_list], replies)
+
+    def test_restore_tolerates_unavailable_history(self):
+        with patch.object(restore_queue_history, 'api', side_effect=OSError):
+            restore_queue_history.restore(self.directory)
+        self.assertEqual([], list(self.directory.iterdir()))
 
 
 class RuntimeTest(unittest.TestCase):

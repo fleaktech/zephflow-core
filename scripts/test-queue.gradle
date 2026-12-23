@@ -31,6 +31,7 @@ def processes = objects.newInstance(TestQueueProcesses)
 nativeTest.configure {
   dependsOn { queueEnabled() ? [compileWorker] : [] }
   inputs.files(rootProject.file('scripts/test_queue.py'),
+      rootProject.file('scripts/queue_history.py'),
       rootProject.file('scripts/test-queue.gradle'),
       rootProject.file('scripts/test_queue_report.py'),
       rootProject.file('scripts/test-queue/QueueWorker.java'))
