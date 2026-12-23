@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.commands.assertion;
 
 import io.fleak.zephflow.api.CommandFactory;
 import io.fleak.zephflow.api.CommandType;
+import io.fleak.zephflow.api.ConfigParser;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
 import io.fleak.zephflow.lib.commands.eval.EvalConfigParser;
@@ -30,9 +31,8 @@ public class AssertionCommandFactory extends CommandFactory {
 
   @Override
   public OperatorCommand createCommand(String nodeId, JobContext jobContext) {
-    EvalConfigParser evalConfigParser = new EvalConfigParser(assertion);
-    EvalConfigValidator evalConfigValidator = new EvalConfigValidator();
-    return new AssertionCommand(nodeId, jobContext, evalConfigParser, evalConfigValidator);
+    ConfigParser configParser = assertion ? new EvalConfigParser(true) : new FilterConfigParser();
+    return new AssertionCommand(nodeId, jobContext, configParser, new EvalConfigValidator());
   }
 
   @Override

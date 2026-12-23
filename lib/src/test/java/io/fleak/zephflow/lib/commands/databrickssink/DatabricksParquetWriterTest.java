@@ -30,6 +30,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
@@ -37,6 +38,8 @@ import org.apache.parquet.schema.Type;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 class DatabricksParquetWriterTest {
 
@@ -340,8 +343,9 @@ class DatabricksParquetWriterTest {
     }
   }
 
-  @Test
-  void nestedIsoTimestampStringWritesRealParquet() throws Exception {
+  @ParameterizedTest
+  @MethodSource("isoStringAndEpochMillisOfOneInstant")
+  void nestedTimestampWritesRealParquet(Object value) throws Exception {
     StructType schema =
         new StructType()
             .add(
@@ -354,8 +358,7 @@ class DatabricksParquetWriterTest {
                 true);
     Map<String, Object> input =
         Map.of(
-            "ProductionPerformance",
-            Map.of("ApplicationArea", Map.of("CreationDateTime", "2026-06-20T15:03:51Z")));
+            "ProductionPerformance", Map.of("ApplicationArea", Map.of("CreationDateTime", value)));
 
     List<Group> groups =
         readGroups(new DatabricksParquetWriter(schema).writeParquetFiles(List.of(input), tempDir));
@@ -364,6 +367,10 @@ class DatabricksParquetWriterTest {
         (Map<?, ?>) decodeRecord(groups.getFirst(), schema).get("ProductionPerformance");
     Map<?, ?> applicationArea = (Map<?, ?>) productionPerformance.get("ApplicationArea");
     assertEquals(1_781_967_831_000_000L, applicationArea.get("CreationDateTime"));
+  }
+
+  private static Stream<Object> isoStringAndEpochMillisOfOneInstant() {
+    return Stream.of("2026-06-20T15:03:51Z", 1_781_967_831_000L);
   }
 
   @Test
