@@ -109,8 +109,8 @@ public class SplunkHecSinkCommand extends SimpleSinkCommand<SplunkHecOutboundEve
               counters.outputSizeCounter(),
               counters.sinkErrorCounter());
       opened = flusher;
-      SimpleSinkCommand.SinkMessagePreProcessor<SplunkHecOutboundEvent> messagePreProcessor =
-          SplunkHecSinkMessageProcessor.fromConfig(config);
+      var messagePreProcessor = SplunkHecSinkMessageProcessor.fromConfig(config);
+      messagePreProcessor.observeWith(runObserver, nodeId);
 
       HecDestinationFailureClassifier classifier = new HecDestinationFailureClassifier();
       SinkStoreForward storeForward =
@@ -132,7 +132,8 @@ public class SplunkHecSinkCommand extends SimpleSinkCommand<SplunkHecOutboundEve
             flusher.initialize();
             storeForward.start(
                 flusher.replayTarget(
-                    messagePreProcessor,
+                    // The observer saw these records before they were buffered.
+                    SplunkHecSinkMessageProcessor.fromConfig(config),
                     counters.sinkOutputCounter(),
                     counters.outputSizeCounter(),
                     counters.sinkErrorCounter(),

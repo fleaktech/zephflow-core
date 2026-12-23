@@ -19,6 +19,7 @@ import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_SERVICE;
 
 import com.google.common.base.Preconditions;
 import io.fleak.zephflow.api.*;
+import io.fleak.zephflow.api.execution.RunObserver;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.NodeExecutionException;
@@ -139,6 +140,21 @@ public record DagExecutor(
     DrainControl drainControl = new DrainControl(controlFile, sourceCommand, bufferState);
     RunStatsFileWriter statsWriter = null;
     try {
+      if (statsFile != null && "grid".equals(jobConfig.getService())) {
+        try {
+          var observer = ServiceLoader.load(RunObserver.class).findFirst().orElse(null);
+          if (observer != null) {
+            observer.start(statsFile, sourceNodeId);
+            sourceCommand.setRunObserver(observer);
+            noSourceDagRunner.observeWith(observer);
+          }
+        } catch (RuntimeException
+            | ServiceConfigurationError
+            | LinkageError
+            | AssertionError ignored) {
+          log.warn("Run observations unavailable");
+        }
+      }
       // Initialize source command before execution
       sourceCommand.initialize(metricClientProvider);
       shutdownFlushHook.install();

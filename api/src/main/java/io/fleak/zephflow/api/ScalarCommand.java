@@ -15,6 +15,7 @@ package io.fleak.zephflow.api;
 
 import io.fleak.zephflow.api.execution.ExecutionProgressStoppedException;
 import io.fleak.zephflow.api.execution.ExecutionStoppedException;
+import io.fleak.zephflow.api.execution.RunObserver;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import java.util.ArrayList;
 import java.util.List;
@@ -26,6 +27,14 @@ import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
 public abstract class ScalarCommand extends OperatorCommand {
+
+  protected final void observeResult(
+      RecordFleakData input, List<RecordFleakData> outputs, boolean failed) {
+    if (runObserver != null) {
+      RunObserver.observe(
+          runObserver, observer -> observer.scalarResult(nodeId, input, outputs, failed));
+    }
+  }
 
   protected ScalarCommand(
       String nodeId,
@@ -61,8 +70,9 @@ public abstract class ScalarCommand extends OperatorCommand {
       for (RecordFleakData event : events) {
         int index = nextIndex++;
         executionCheckpoint();
+        List<RecordFleakData> oneOutput;
         try {
-          List<RecordFleakData> oneOutput = processOneEvent(event, callingUser, context);
+          oneOutput = processOneEvent(event, callingUser, context);
           processResult.output.addAll(oneOutput);
           if (outputCounts != null) {
             outputCounts[index] = oneOutput.size();
@@ -78,7 +88,9 @@ public abstract class ScalarCommand extends OperatorCommand {
                 nodeId,
                 e.getClass().getSimpleName());
           processResult.failureEvents.add(errorOutput);
+          oneOutput = null;
         }
+        observeResult(event, oneOutput == null ? List.of() : oneOutput, oneOutput == null);
         executionCheckpoint();
       }
     } catch (ExecutionStoppedException stopped) {

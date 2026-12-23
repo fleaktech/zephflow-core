@@ -117,6 +117,14 @@ public class NoSourceDagRunner {
   private final DagProgram program;
   private final BoundedDefinition boundedDefinition;
   private BoundedExecution boundedExecution;
+  private RunObserver runObserver;
+
+  void observeWith(RunObserver observer) {
+    runObserver = observer;
+    for (var node : compiledDagWithoutSource.getNodes()) {
+      node.getNodeContent().setRunObserver(observer);
+    }
+  }
 
   private final List<Node<OperatorCommand>> windowedNodes;
   private final boolean hasWindowedNodes;
@@ -687,6 +695,7 @@ public class NoSourceDagRunner {
       return processEvent(edge.getTo(), target, currentNodeId, events, runContext);
     } catch (NodeExecutionException nee) {
       if (runContext.bounded != null) throw nee;
+      RunObserver.observe(runObserver, RunObserver::gap);
       runContext.dagResult.recordUnidentifiedFailure(
           nee.getNodeId(), nee.getCommandName(), nee.getMessage(), events.size());
       Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
@@ -736,6 +745,9 @@ public class NoSourceDagRunner {
       ExecutionContext executionContext = command.getExecutionContext();
       if (command instanceof ScalarCommand scalarCommand) {
         if (target != null) executionContext = target.context(executionContext);
+        if (command instanceof KeyedStatefulCommand) {
+          RunObserver.observe(runObserver, RunObserver::gap);
+        }
         // Process the event through a scalar command
         ScalarCommand.ProcessResult result =
             scalarCommand.process(events, runContext.callingUser, executionContext);
@@ -1339,7 +1351,19 @@ public class NoSourceDagRunner {
         }
       }
     } finally {
+      finishObservation();
       terminationFinished.countDown();
+    }
+  }
+
+  private void finishObservation() {
+    if (runObserver == null) return;
+    if (sinkWriter != null || abandonedSinkWriter != null)
+      RunObserver.observe(runObserver, RunObserver::gap);
+    try {
+      runObserver.finish();
+    } catch (RuntimeException | LinkageError | AssertionError | StackOverflowError ignored) {
+      // The missing terminal report is itself a coverage gap.
     }
   }
 
@@ -1521,10 +1545,11 @@ public class NoSourceDagRunner {
     }
   }
 
-  private static void terminateCommand(OperatorCommand command) {
+  private void terminateCommand(OperatorCommand command) {
     try {
       command.terminate();
     } catch (Exception e) {
+      RunObserver.observe(runObserver, RunObserver::gap);
       log.error("failed to terminate command: {}", command, e);
     }
   }

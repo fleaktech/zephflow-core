@@ -139,6 +139,8 @@ public class EvalCommand extends ScalarCommand {
       int index = nextIndex++;
       Map<String, String> tags = getCallingUserTagAndEventTags(callingUser, event);
       evalContext.getInputMessageCounter().increase(tags);
+      int start = result.getOutput().size();
+      int failures = result.getFailureEvents().size();
       try {
         FleakData fleakData = evalContext.getCompiledExpression().evaluate(event);
         if (fleakData == null) {
@@ -174,6 +176,13 @@ public class EvalCommand extends ScalarCommand {
       } catch (Exception e) {
         evalContext.getErrorCounter().increase(tags);
         result.getFailureEvents().add(new ErrorOutput(event, e.getMessage()));
+      } finally {
+        if (runObserver != null) {
+          observeResult(
+              event,
+              result.getOutput().subList(start, result.getOutput().size()),
+              failures != result.getFailureEvents().size());
+        }
       }
     }
     return result;

@@ -13,8 +13,10 @@
  */
 package io.fleak.zephflow.lib.commands.kafkasource;
 
+import io.fleak.zephflow.api.execution.RunObserver;
 import io.fleak.zephflow.lib.commands.source.BatchCommitStrategy;
 import io.fleak.zephflow.lib.commands.source.CommitStrategy;
+import io.fleak.zephflow.lib.commands.source.ConvertedResult;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.SourceBacklog;
 import io.fleak.zephflow.lib.kafka.KafkaHealthMonitor;
@@ -50,6 +52,17 @@ public final class KafkaSourceFetcher implements Fetcher<SerializedEvent> {
   // Partition and offset of each record of the latest fetch, in the order fetch() returned them.
   private List<TopicPartition> fetchedPartitions = List.of();
   private long[] fetchedOffsets = new long[0];
+
+  @Override
+  public void observe(int index, ConvertedResult<?> result, RunObserver active) {
+    var partition = fetchedPartitions.get(index);
+    active.decoded(
+        partition.topic(),
+        partition.partition(),
+        fetchedOffsets[index],
+        result.transformedData(),
+        result.error() != null);
+  }
 
   // Offsets handed to commitAsync since the last pause, re-committed synchronously on pause.
   private final Map<TopicPartition, OffsetAndMetadata> committedOffsets = new HashMap<>();
