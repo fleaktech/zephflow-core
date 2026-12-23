@@ -661,6 +661,43 @@ class BoundedDagRunnerTest {
     }
   }
 
+  @Test
+  void notMatchedFilterObservesOnlyTheRecordsNoSiblingFilterKept() {
+    Capture capture = new Capture();
+    var runner =
+        runner(
+            List.of(
+                node("source", "noop", Map.of(), "low", "rest"),
+                node("low", "filter", Map.of("expression", "$.id < 2")),
+                node("rest", "filter", Map.of("notMatched", true))),
+            Map.of("source", BoundedDefinition.BoundaryRole.SOURCE_OUTPUT));
+    BoundInput input = input("source", Side.OUTPUT, 4);
+    runner.runBounded(List.of(input), "user", capture, () -> {});
+    runner.disposeBounded(CompletionDisposition.FINISHED);
+    assertEquals(input.records().subList(2, 4), capture.records("rest", Side.INPUT));
+    assertEquals(input.records().subList(2, 4), capture.records("rest", Side.OUTPUT));
+  }
+
+  @Test
+  void rejectsRecordsBoundStraightToANotMatchedFilter() {
+    var runner =
+        runner(
+            List.of(
+                node("low", "filter", Map.of("expression", "$.id < 2")),
+                node("rest", "filter", Map.of("notMatched", true))),
+            Map.of());
+    var failure =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                runner.runBounded(
+                    List.of(input("low", Side.INPUT, 4), input("rest", Side.INPUT, 4)),
+                    "user",
+                    new Capture(),
+                    () -> {}));
+    assertTrue(failure.getMessage().contains("bind its upstream node instead: rest"));
+  }
+
   private NoSourceDagRunner runner(
       List<DagNode> nodes, Map<String, BoundedDefinition.BoundaryRole> boundaries) {
     return service.createForBoundedRun(

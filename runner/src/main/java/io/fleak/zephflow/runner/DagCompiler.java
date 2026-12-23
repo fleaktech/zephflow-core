@@ -13,11 +13,14 @@
  */
 package io.fleak.zephflow.runner;
 
+import static io.fleak.zephflow.lib.utils.MiscUtils.COMMAND_NAME_FILTER;
+
 import io.fleak.zephflow.api.CommandFactory;
 import io.fleak.zephflow.api.CommandType;
 import io.fleak.zephflow.api.ConfigurationValidationException;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
+import io.fleak.zephflow.lib.commands.assertion.AssertionCommand;
 import io.fleak.zephflow.runner.dag.*;
 import java.util.List;
 import java.util.Map;
@@ -93,7 +96,49 @@ public record DagCompiler(Map<String, CommandFactory> commandFactoryMap) {
             .map(e -> Edge.builder().from(e.getFrom()).to(e.getTo()).build())
             .toList();
 
-    return new Dag<>(compiledNodes, compiledEdges);
+    Dag<OperatorCommand> dag = new Dag<>(compiledNodes, compiledEdges);
+    validateNotMatchedFilters(dag);
+    return dag;
+  }
+
+  private static void validateNotMatchedFilters(Dag<OperatorCommand> dag) {
+    for (Node<OperatorCommand> node : dag.getNodes()) {
+      if (!AssertionCommand.isNotMatchedFilter(node.getNodeContent())) {
+        continue;
+      }
+      List<Edge> upstreamEdges = dag.upstreamEdges(node.getId());
+      if (upstreamEdges.size() > 1) {
+        throw notMatchedFilterFailure(node, "must have exactly one upstream node");
+      }
+      List<OperatorCommand> siblings = siblingCommands(dag, upstreamEdges);
+      if (siblings.stream().filter(AssertionCommand::isNotMatchedFilter).count() > 1) {
+        throw notMatchedFilterFailure(node, "must be the only not-matched filter of its upstream");
+      }
+      if (siblings.stream().noneMatch(AssertionCommand::isExpressionFilter)) {
+        throw notMatchedFilterFailure(node, "needs a sibling filter with an expression");
+      }
+    }
+  }
+
+  private static List<OperatorCommand> siblingCommands(
+      Dag<OperatorCommand> dag, List<Edge> upstreamEdges) {
+    // entry nodes all receive the run input, so they are siblings of each other
+    if (upstreamEdges.isEmpty()) {
+      return dag.getEntryNodes().stream().map(Node::getNodeContent).toList();
+    }
+    return dag.downstreamEdges(upstreamEdges.getFirst().getFrom()).stream()
+        .map(edge -> dag.lookupNode(edge.getTo()).getNodeContent())
+        .toList();
+  }
+
+  private static DagCompilationException notMatchedFilterFailure(
+      Node<OperatorCommand> node, String reason) {
+    return new DagCompilationException(
+        DagCompilationException.ErrorType.VALIDATION_FAILED,
+        node.getId(),
+        COMMAND_NAME_FILTER,
+        "not-matched filter " + node.getId() + " " + reason,
+        null);
   }
 
   private static DagCompilationException compilationFailure(

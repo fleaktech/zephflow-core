@@ -554,6 +554,32 @@ class DagProgramTest {
   }
 
   @Test
+  void compiledNotMatchedFilterKeepsWhatNoSiblingFilterKeeps() throws Exception {
+    var nodes =
+        List.of(
+            node("split", "noop", null, "rest", "one"),
+            new DagNode("rest", "filter", Map.of("notMatched", true), List.of("endRest")),
+            node("one", "filter", "$.v == 1", "endOne"),
+            node("endRest", "eval", "dict(v=$.v + 10)"),
+            node("endOne", "eval", "dict(v=$.v)"));
+    var roots = List.of("split");
+    var normal = run(nodes, roots, false, false);
+    var compiled = run(nodes, roots, true, false);
+    compare(normal, compiled);
+    assertEquals(3, compiled.program.specialized());
+    assertEquals(
+        List.of(1L),
+        compiled.result.getOutputEvents().get("endOne").stream()
+            .map(event -> event.getPayload().get("v").unwrap())
+            .toList());
+    assertEquals(
+        List.of(12L),
+        compiled.result.getOutputEvents().get("endRest").stream()
+            .map(event -> event.getPayload().get("v").unwrap())
+            .toList());
+  }
+
+  @Test
   void programsAreTaskLocalAndReusableByConcurrentBatches() throws Exception {
     var nodes = List.of(node(EVAL, "eval", "dict(v=$.v + 1)"));
     var first =
