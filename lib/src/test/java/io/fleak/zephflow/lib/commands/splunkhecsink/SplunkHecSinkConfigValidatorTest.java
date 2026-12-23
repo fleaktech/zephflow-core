@@ -24,6 +24,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SplunkHecSinkConfigValidatorTest {
 
@@ -126,6 +128,64 @@ class SplunkHecSinkConfigValidatorTest {
         IllegalArgumentException.class,
         () -> validator.validateConfig(noInterval, "node", TEST_JOB_CONTEXT));
     assertDoesNotThrow(() -> validator.validateConfig(storeOff, "node", TEST_JOB_CONTEXT));
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "/services/collector/raw",
+        "/services/collector/raw/1.0",
+        "/services/collector/raw/",
+        "/splunk/services/collector/raw",
+        "/services/collector/ack",
+        "/services/collector/health",
+        "/services/collector/health/1.0",
+        "/services/collector/mint",
+        "/services/collector/s2s"
+      })
+  void validateConfig_nonEventHecEndpoint_rejectedWithoutTheUrl(String path) {
+    SplunkHecSinkDto.Config c = validConfig();
+    c.setHecUrl("https://user:s3cr3t-sentinel@splunk:8088" + path);
+
+    Exception e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> validator.validateConfig(c, "node", TEST_JOB_CONTEXT));
+
+    String messages = String.join("\n", causeChainMessages(e));
+    assertTrue(messages.contains("/services/collector/event"), messages);
+    assertFalse(messages.contains("s3cr3t-sentinel"), messages);
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "",
+        "/services/collector",
+        "/services/collector/event",
+        "/services/collector/event/1.0",
+        "/services/collector/event?auto_extract_timestamp=true",
+        "/splunk/services/collector/event",
+        "/proxy/raw"
+      })
+  void validateConfig_eventEndpointOrProxyPath_isValid(String pathAndQuery) {
+    SplunkHecSinkDto.Config c = validConfig();
+    c.setHecUrl("https://splunk:8088" + pathAndQuery);
+    assertDoesNotThrow(() -> validator.validateConfig(c, "node", TEST_JOB_CONTEXT));
+  }
+
+  @Test
+  void validateConfig_flushIntervalMillis() {
+    SplunkHecSinkDto.Config c = validConfig();
+    assertEquals(10_000L, c.getFlushIntervalMillis());
+    for (Long valid : new Long[] {null, 1L, 1_000L}) {
+      c.setFlushIntervalMillis(valid);
+      assertDoesNotThrow(() -> validator.validateConfig(c, "node", TEST_JOB_CONTEXT));
+    }
+    c.setFlushIntervalMillis(0L);
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> validator.validateConfig(c, "node", TEST_JOB_CONTEXT));
   }
 
   @Test

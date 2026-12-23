@@ -20,6 +20,7 @@ import lombok.*;
 public interface SplunkHecSinkDto {
 
   int DEFAULT_BATCH_SIZE = 500;
+  long DEFAULT_FLUSH_INTERVAL_MILLIS = 10_000L;
 
   @Data
   @Builder
@@ -39,6 +40,9 @@ public interface SplunkHecSinkDto {
     @Builder.Default private Boolean verifySsl = true;
 
     @Builder.Default private Integer batchSize = DEFAULT_BATCH_SIZE;
+
+    /** Longest time an event waits for its batch to fill before the batch is sent. */
+    @Builder.Default private Long flushIntervalMillis = DEFAULT_FLUSH_INTERVAL_MILLIS;
 
     private EncodingConfig encoding;
 

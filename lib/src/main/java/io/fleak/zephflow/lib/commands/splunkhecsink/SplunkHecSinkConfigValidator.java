@@ -28,6 +28,7 @@ import io.fleak.zephflow.lib.serdes.encode.WriterCapability.Unit;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Set;
+import java.util.regex.Pattern;
 import org.apache.commons.lang3.StringUtils;
 
 public class SplunkHecSinkConfigValidator implements ConfigValidator {
@@ -40,6 +41,10 @@ public class SplunkHecSinkConfigValidator implements ConfigValidator {
           Set.of(JsonFormatConfig.Mode.OBJECT),
           true,
           Set.of());
+
+  // a deny-list, because a proxy in front of HEC may serve the event endpoint under any path
+  private static final Pattern NON_EVENT_HEC_PATH =
+      Pattern.compile(".*/services/collector/(raw|ack|health|mint|s2s)(/.*)?");
 
   @Override
   public void validateConfig(CommandConfig commandConfig, String nodeId, JobContext jobContext) {
@@ -70,6 +75,12 @@ public class SplunkHecSinkConfigValidator implements ConfigValidator {
         of("hecUrl"),
         "hecUrl must include a host.",
         "hecUrl must include a host");
+    require(
+        uri.getPath() == null || !NON_EVENT_HEC_PATH.matcher(uri.getPath()).matches(),
+        of("hecUrl"),
+        "hecUrl must be the HEC event endpoint, such as /services/collector/event. This sink sends"
+            + " event envelopes, which the raw, ack, health, mint and s2s endpoints do not read.",
+        "hecUrl must be the HEC event endpoint, such as /services/collector/event");
 
     require(
         StringUtils.isNotBlank(config.getCredentialId()),
@@ -83,6 +94,14 @@ public class SplunkHecSinkConfigValidator implements ConfigValidator {
           of("batchSize"),
           "batchSize must be at least 1.",
           "batchSize must be at least 1");
+    }
+
+    if (config.getFlushIntervalMillis() != null) {
+      require(
+          config.getFlushIntervalMillis() >= 1,
+          of("flushIntervalMillis"),
+          "flushIntervalMillis must be at least 1.",
+          "flushIntervalMillis must be at least 1");
     }
 
     SinkEncoding.validate(config.getEncoding(), CAPABILITY);

@@ -50,8 +50,6 @@ import okhttp3.OkHttpClient;
 
 public class SplunkHecSinkCommand extends SimpleSinkCommand<SplunkHecOutboundEvent> {
 
-  static final long FLUSH_INTERVAL_MS = 10_000;
-
   private static final ThreadFactory DISPATCHER_THREADS =
       Thread.ofPlatform().name("splunk-hec-http-", 0).daemon().factory();
 
@@ -87,6 +85,10 @@ public class SplunkHecSinkCommand extends SimpleSinkCommand<SplunkHecOutboundEve
 
     int batchSize =
         config.getBatchSize() != null ? config.getBatchSize() : SplunkHecSinkDto.DEFAULT_BATCH_SIZE;
+    long flushIntervalMillis =
+        config.getFlushIntervalMillis() != null
+            ? config.getFlushIntervalMillis()
+            : SplunkHecSinkDto.DEFAULT_FLUSH_INTERVAL_MILLIS;
     DlqWriter dlqWriter =
         createDlqWriter(
             jobContext,
@@ -101,7 +103,7 @@ public class SplunkHecSinkCommand extends SimpleSinkCommand<SplunkHecOutboundEve
               hecToken,
               httpClient,
               batchSize,
-              FLUSH_INTERVAL_MS,
+              flushIntervalMillis,
               dlqWriter,
               jobContext,
               nodeId,
