@@ -296,6 +296,25 @@ class ColumnarBatchConverterTest {
   }
 
   @Test
+  void topLevelEpochMillisOutsideTheMicrosRangeIsRejectedNamingFieldAndValue() {
+    for (Object nanoseconds : List.of(1_750_000_000_000_000_000L, "1750000000000000000")) {
+      InvalidRecordException scalar =
+          assertThrows(
+              InvalidRecordException.class, () -> column(TimestampType.TIMESTAMP, nanoseconds));
+      assertEquals(
+          "Cannot convert value '1750000000000000000' to timestamp for field 'value'",
+          scalar.getMessage());
+      InvalidRecordException element =
+          assertThrows(
+              InvalidRecordException.class,
+              () -> column(new ArrayType(TimestampType.TIMESTAMP, true), List.of(nanoseconds)));
+      assertEquals(
+          "Cannot convert value '1750000000000000000' to timestamp for field 'value[element]'",
+          element.getMessage());
+    }
+  }
+
+  @Test
   void timestampStringsWithoutZoneOrInvalidAreRejected() {
     StructType nested = new StructType().add("at", TimestampType.TIMESTAMP, true);
     for (String text :
