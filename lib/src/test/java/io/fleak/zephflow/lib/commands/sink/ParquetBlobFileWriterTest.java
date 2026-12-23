@@ -149,4 +149,43 @@ class ParquetBlobFileWriterTest {
       assertNull(reader.read());
     }
   }
+
+  @Test
+  void epochMillisInNestedTimestampWritesTheSameInstantAsAtTopLevel() throws Exception {
+    Map<String, Object> timestampMicros = Map.of("type", "long", "logicalType", "timestamp-micros");
+    Map<String, Object> schema =
+        Map.of(
+            "type",
+            "record",
+            "name",
+            "Event",
+            "fields",
+            List.of(
+                Map.of("name", "created", "type", timestampMicros),
+                Map.of(
+                    "name",
+                    "app",
+                    "type",
+                    Map.of(
+                        "type",
+                        "record",
+                        "name",
+                        "App",
+                        "fields",
+                        List.of(Map.of("name", "CreationDateTime", "type", timestampMicros))))));
+    RecordFleakData record =
+        (RecordFleakData)
+            FleakData.wrap(
+                Map.of(
+                    "created",
+                    1_781_967_831_000L,
+                    "app",
+                    Map.of("CreationDateTime", 1_781_967_831_000L)));
+
+    List<File> files = new ParquetBlobFileWriter(schema).writeToTempFiles(List.of(record), tempDir);
+
+    Group row = ParquetTestReader.rows(files.getFirst()).read();
+    assertEquals(1_781_967_831_000_000L, row.getLong("created", 0));
+    assertEquals(1_781_967_831_000_000L, row.getGroup("app", 0).getLong("CreationDateTime", 0));
+  }
 }
