@@ -16,8 +16,11 @@ package io.fleak.zephflow.lib.commands.splunkhecsink;
 import static io.fleak.zephflow.lib.serdes.encode.EncodeTestSupport.format;
 import static io.fleak.zephflow.lib.utils.JsonUtils.OBJECT_MAPPER;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.fleak.zephflow.api.execution.RunObserver;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.NumberPrimitiveFleakData;
 import io.fleak.zephflow.api.structure.NumberPrimitiveFleakData.NumberType;
@@ -35,6 +38,23 @@ class SplunkHecSinkMessageProcessorTest {
 
   private RecordFleakData sampleRecord() {
     return new RecordFleakData(Map.of("msg", new StringPrimitiveFleakData("hello")));
+  }
+
+  @Test
+  void theObserverSeesTheSentLineAndItsFailureDoesNotChangeIt() throws Exception {
+    var processor = new SplunkHecSinkMessageProcessor("security_logs", "paloalto:traffic", "fw01");
+    var event = sampleRecord();
+    byte[] expected = processor.preprocess(event, 0L).preEncodedNdjsonLine();
+    var observer = mock(RunObserver.class);
+    when(observer.enabled()).thenReturn(true);
+    doThrow(new IllegalStateException()).when(observer).prepared(any(), any(), any());
+    processor.observeWith(observer, "splunkNode");
+
+    byte[] line = processor.preprocess(event, 0L).preEncodedNdjsonLine();
+
+    assertArrayEquals(expected, line);
+    verify(observer).prepared("splunkNode", event, line);
+    verify(observer).gap();
   }
 
   @Test

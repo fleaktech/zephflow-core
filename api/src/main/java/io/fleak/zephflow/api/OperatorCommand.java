@@ -15,6 +15,7 @@ package io.fleak.zephflow.api;
 
 import com.google.common.base.Preconditions;
 import io.fleak.zephflow.api.execution.ExecutionHooks;
+import io.fleak.zephflow.api.execution.RunObserver;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import java.io.IOException;
 import java.io.Serializable;
@@ -33,6 +34,13 @@ public abstract class OperatorCommand implements Serializable {
   // Explicit initialization approach
   protected transient volatile ExecutionContext executionContext;
   protected transient ExecutionHooks executionHooks;
+  protected transient RunObserver runObserver;
+
+  /** Runtime only, installed before any source or sink starts. */
+  public final void setRunObserver(RunObserver observer) {
+    this.runObserver = observer;
+  }
+
   private final transient Object initLock = new Object();
   // Guards replacing and clearing executionContext, never creating it, so terminate does not wait
   // for a slow initialize.

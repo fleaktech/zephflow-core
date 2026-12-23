@@ -21,6 +21,7 @@ import static io.fleak.zephflow.lib.utils.MiscUtils.basicCommandMetricTags;
 import static io.fleak.zephflow.lib.utils.MiscUtils.getCallingUserTagAndEventTags;
 
 import io.fleak.zephflow.api.*;
+import io.fleak.zephflow.api.execution.RunObserver;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.RecordFleakData;
@@ -72,7 +73,16 @@ public class ParserCommand extends ScalarCommand {
     ParserExecutionContext parserContext = (ParserExecutionContext) context;
     parserContext.getInputMessageCounter().increase(tags);
     try {
-      RecordFleakData parsed = parserContext.getParseRule().parse(event);
+      var rule = parserContext.getParseRule();
+      RecordFleakData parsed =
+          runObserver == null
+              ? rule.parse(event)
+              : rule.parse(
+                  event,
+                  (field, key, branch) ->
+                      RunObserver.observe(
+                          runObserver,
+                          observer -> observer.dispatch(nodeId, event, field, key, branch)));
       return List.of(parsed);
     } catch (Exception e) {
       parserContext.getErrorCounter().increase(tags);

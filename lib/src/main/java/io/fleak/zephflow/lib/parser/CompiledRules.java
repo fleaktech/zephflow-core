@@ -96,6 +96,11 @@ public interface CompiledRules {
     }
   }
 
+  @FunctionalInterface
+  interface DispatchObserver {
+    void selected(String field, String key, String branch);
+  }
+
   record ParseRule(
       @NonNull String targetField,
       boolean removeTargetField,
@@ -121,18 +126,26 @@ public interface CompiledRules {
     }
 
     public RecordFleakData parse(RecordFleakData input) {
-      return parse(input, null, null);
+      return parse(input, null, null, null);
+    }
+
+    /** Observe the actual decision in the same pass, retaining ordinary failure semantics. */
+    public RecordFleakData parse(RecordFleakData input, DispatchObserver observer) {
+      return parse(input, null, null, observer);
     }
 
     public ParseResult parseDetailed(RecordFleakData input) {
       var events = new ArrayList<RuleEvent>();
-      var output = parse(input, events, List.of());
+      var output = parse(input, events, List.of(), null);
       var root = events.getFirst();
       return new ParseResult(output, root.targetOutcome(), root.extractedKeys(), events);
     }
 
     private RecordFleakData parse(
-        RecordFleakData input, List<RuleEvent> events, List<String> rulePath) {
+        RecordFleakData input,
+        List<RuleEvent> events,
+        List<String> rulePath,
+        DispatchObserver observer) {
       var parent = targetParent(input);
       var key = targetKey();
       var targetValue = parent == null ? null : parent.getPayload().get(key);
@@ -182,11 +195,19 @@ public interface CompiledRules {
         }
         if (dispatchRule == null) return mergedRecord;
         var dispatchValue = mergedRecord.getPayload().get(dispatchRule.dispatchField);
-        if (dispatchValue == null) return mergedRecord;
+        if (dispatchValue == null) {
+          if (observer != null) observer.selected(dispatchRule.dispatchField, null, "MISSING");
+          return mergedRecord;
+        }
         var dispatchKey = dispatchValue.getStringValue();
         nextRule = dispatchRule.dispatchRulesMap.get(dispatchKey);
         boolean defaultRule = nextRule == null;
         if (defaultRule) nextRule = dispatchRule.defaultRule;
+        if (observer != null)
+          observer.selected(
+              dispatchRule.dispatchField,
+              dispatchKey,
+              nextRule == null ? "MISSING" : defaultRule ? "DEFAULT" : "MATCHED");
         if (nextRule == null) return mergedRecord;
         if (events != null) {
           nextPath = new ArrayList<>(rulePath);
@@ -201,7 +222,7 @@ public interface CompiledRules {
         if (events == null) throw failure;
         throw new DetailedParseException(failure, rulePath, exactTargetPath(), kind, events);
       }
-      return nextRule.parse(mergedRecord, events, nextPath);
+      return nextRule.parse(mergedRecord, events, nextPath, observer);
     }
 
     private RecordFleakData extract(String text) {

@@ -18,7 +18,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
+import io.fleak.zephflow.api.SourceEventAcceptor;
+import io.fleak.zephflow.api.execution.RunObserver;
+import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.commands.source.BatchCommitStrategy;
+import io.fleak.zephflow.lib.commands.source.MessageDecodingConverter;
 import io.fleak.zephflow.lib.commands.source.SourceLoopHarness;
 import io.fleak.zephflow.lib.commands.source.SourceLoopHarness.ProcessKilled;
 import java.time.Duration;
@@ -34,12 +39,67 @@ import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.consumer.OffsetCommitCallback;
 import org.apache.kafka.common.TopicPartition;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 
 class KafkaSourceCommitTest {
 
   private static final TopicPartition PARTITION = new TopicPartition("topic", 0);
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void observedAndOrdinaryConversionCommitTheSameMessages(boolean observed) {
+    KafkaConsumer<byte[], byte[]> consumer = mock();
+    byte[] array = "[{\"v\":1},{\"v\":1}]".getBytes();
+    var records =
+        List.of(
+            new ConsumerRecord<byte[], byte[]>("topic", 0, 7, null, array),
+            new ConsumerRecord<byte[], byte[]>("topic", 0, 8, null, "bad".getBytes()),
+            new ConsumerRecord<byte[], byte[]>("topic", 0, 9, null, "[]".getBytes()));
+    when(consumer.poll(any())).thenReturn(new ConsumerRecords<>(Map.of(PARTITION, records)));
+    when(consumer.assignment()).thenReturn(Set.of(PARTITION));
+    var fetcher = new KafkaSourceFetcher(consumer, null);
+    var source =
+        SourceLoopHarness.source(
+            fetcher,
+            new MessageDecodingConverter(
+                KafkaSourceCommand.decodingConfig(
+                    KafkaSourceDto.Config.builder()
+                        .decoding(Decodings.autoCompression(Decodings.JSON_ARRAY))
+                        .build()),
+                MessageDecodingConverter.Unit.MESSAGE),
+            null);
+    var observer = mock(RunObserver.class);
+    if (observed) {
+      when(observer.enabled()).thenReturn(true);
+      doThrow(new IllegalArgumentException()).when(observer).processed(anyBoolean());
+      source.setRunObserver(observer);
+    }
+    var received = new java.util.ArrayList<Integer>();
+    source.execute(
+        "user",
+        new SourceEventAcceptor() {
+          @Override
+          public void accept(List<RecordFleakData> events) {
+            received.add(events.size());
+            source.requestStop();
+          }
+
+          @Override
+          public void terminate() {}
+        });
+    assertEquals(List.of(2, 0), received);
+    verify(consumer).commitAsync(eq(Map.of(PARTITION, new OffsetAndMetadata(10))), any());
+    if (observed) {
+      verify(observer)
+          .decoded(eq("topic"), eq(0), eq(7L), argThat(events -> events.size() == 2), eq(false));
+      verify(observer).decoded("topic", 0, 8, null, true);
+      verify(observer).decoded("topic", 0, 9, List.of(), false);
+      verify(observer, times(3)).gap();
+    }
+  }
 
   @Test
   void aProcessKilledMidPollLeavesTheUnprocessedRecordsUncommitted() {
