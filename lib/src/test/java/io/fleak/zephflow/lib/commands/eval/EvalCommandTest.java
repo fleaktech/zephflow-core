@@ -1350,6 +1350,25 @@ dict(
         processResult.getFailureEvents().get(0).errorMessage());
   }
 
+  @Test
+  void namesTheInputEachOutputRecordCameFrom() {
+    EvalCommand evalCommand =
+        (EvalCommand) new EvalCommandFactory().createCommand("my_node_id", JOB_CONTEXT);
+    evalCommand.parseAndValidateArg(
+        Map.of("expression", "array(dict(n=$.n, part=1), dict(n=$.n, part=2))"));
+    evalCommand.initialize(new MetricClientProvider.NoopMetricClientProvider());
+    ScalarCommand.ProcessResult processResult =
+        evalCommand.process(
+            List.of(
+                (RecordFleakData) FleakData.wrap(Map.of("n", 1)),
+                (RecordFleakData) FleakData.wrap(Map.of("n", 2))),
+            "test_user",
+            evalCommand.getExecutionContext());
+
+    assertEquals(4, processResult.getOutput().size());
+    assertArrayEquals(new int[] {2, 2}, processResult.getOutputCountsByInput());
+  }
+
   private void testEval(RecordFleakData inputEvent, String evalExpr, FleakData expected) {
     testEval(inputEvent, evalExpr, List.of((RecordFleakData) expected));
   }

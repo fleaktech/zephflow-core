@@ -131,8 +131,12 @@ public class EvalCommand extends ScalarCommand {
       List<RecordFleakData> events, String callingUser, ExecutionContext context) {
     ProcessResult result = new ProcessResult();
     EvalExecutionContext evalContext = (EvalExecutionContext) context;
+    int[] outputCounts = new int[events.size()];
+    result.setOutputCountsByInput(outputCounts);
 
+    int nextIndex = 0;
     for (RecordFleakData event : events) {
+      int index = nextIndex++;
       Map<String, String> tags = getCallingUserTagAndEventTags(callingUser, event);
       evalContext.getInputMessageCounter().increase(tags);
       try {
@@ -143,11 +147,13 @@ public class EvalCommand extends ScalarCommand {
         if (fleakData instanceof RecordFleakData rd) {
           evalContext.getOutputMessageCounter().increase(tags);
           result.getOutput().add(rd);
+          outputCounts[index]++;
         } else if (fleakData instanceof ArrayFleakData) {
           for (FleakData element : fleakData.getArrayPayload()) {
             if (element instanceof RecordFleakData rd) {
               evalContext.getOutputMessageCounter().increase(tags);
               result.getOutput().add(rd);
+              outputCounts[index]++;
             } else {
               evalContext.getErrorCounter().increase(tags);
               result
