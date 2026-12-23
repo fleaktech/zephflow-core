@@ -134,8 +134,9 @@ public class EvalCommand extends ScalarCommand {
     int[] outputCounts = new int[events.size()];
     result.setOutputCountsByInput(outputCounts);
 
-    for (int index = 0; index < events.size(); index++) {
-      RecordFleakData event = events.get(index);
+    int nextIndex = 0;
+    for (RecordFleakData event : events) {
+      int index = nextIndex++;
       Map<String, String> tags = getCallingUserTagAndEventTags(callingUser, event);
       evalContext.getInputMessageCounter().increase(tags);
       try {

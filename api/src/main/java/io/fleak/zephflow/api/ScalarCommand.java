@@ -57,8 +57,9 @@ public abstract class ScalarCommand extends OperatorCommand {
     int[] outputCounts = this instanceof EndOfInputFlushable ? null : new int[events.size()];
     processResult.outputCountsByInput = outputCounts;
     try {
-      for (int index = 0; index < events.size(); index++) {
-        RecordFleakData event = events.get(index);
+      int nextIndex = 0;
+      for (RecordFleakData event : events) {
+        int index = nextIndex++;
         executionCheckpoint();
         try {
           List<RecordFleakData> oneOutput = processOneEvent(event, callingUser, context);
