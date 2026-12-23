@@ -31,6 +31,7 @@ def processes = objects.newInstance(TestQueueProcesses)
 nativeTest.configure {
   dependsOn { queueEnabled() ? [compileWorker] : [] }
   inputs.files(rootProject.file('scripts/test_queue.py'),
+      rootProject.file('scripts/pull-test-images.sh'),
       rootProject.file('scripts/queue_history.py'),
       rootProject.file('scripts/test-queue.gradle'),
       rootProject.file('scripts/test_queue_report.py'),
@@ -61,11 +62,6 @@ nativeTest.configure {
     def runDirectory = layout.buildDirectory.dir("test-queue/runs/${runId}").get().asFile
     if (timingDirectory) {
       new File(timingDirectory, 'queue-path').setText(runDirectory.absolutePath, 'UTF-8')
-      // Charge cold image downloads to :lib:test before assigning classes to workers.
-      processes.execOperations.exec {
-        workingDir rootProject.projectDir
-        commandLine 'bash', 'scripts/pull-test-images.sh'
-      }
     }
     def coverageArgument = coverage.enabled ? coverage.asJvmArg : null
     def arguments = task.allJvmArgs.toList()
@@ -96,11 +92,15 @@ nativeTest.configure {
     configurationFile.text = JsonOutput.prettyPrint(JsonOutput.toJson(configuration))
     logger.lifecycle('TEST_QUEUE_CONFIG task={} workers={} maxHeap={}',
         task.path, task.maxParallelForks, configuration.max_heap)
+    def command = ['python3', rootProject.file('scripts/test_queue.py').absolutePath,
+                   configurationFile.absolutePath]
+    if (timingDirectory) {
+      command = ['bash', 'scripts/pull-test-images.sh'] + command
+    }
     def execution = processes.execOperations.exec {
       workingDir rootProject.projectDir
       environment task.environment
-      commandLine 'python3', rootProject.file('scripts/test_queue.py').absolutePath,
-          configurationFile.absolutePath
+      commandLine command
       ignoreExitValue = true
     }
     try {
