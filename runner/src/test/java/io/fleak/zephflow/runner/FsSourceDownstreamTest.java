@@ -44,7 +44,6 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -75,10 +74,12 @@ class FsSourceDownstreamTest {
     FsBackendRegistry.unregister("file");
   }
 
-  @Test
-  void aRecordFailingDownstreamWithADlqHoldsItsFileForTheNextRun() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aRecordFailingDownstreamWithADlqHoldsItsFileForTheNextRun(boolean compiled)
+      throws Exception {
     FsSourceCommand source = source();
-    NoSourceDagRunner runner = runner(new Check("check", false), true);
+    NoSourceDagRunner runner = runner(compiled, new Check("check", false), true);
 
     execute(source, runner);
     // Only the held file is left, and it fails again, so the run reads no file and fails.
@@ -87,10 +88,12 @@ class FsSourceDownstreamTest {
     assertEquals(List.of("a", "b", "c", "bad", "c", "bad"), seen);
   }
 
-  @Test
-  void aRecordFailingDownstreamWithoutADlqIsDroppedByTheRunnerAndTheFileIsDone() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aRecordFailingDownstreamWithoutADlqIsDroppedByTheRunnerAndTheFileIsDone(boolean compiled)
+      throws Exception {
     FsSourceCommand source = source();
-    NoSourceDagRunner runner = runner(new Check("check", false), false);
+    NoSourceDagRunner runner = runner(compiled, new Check("check", false), false);
 
     execute(source, runner);
     execute(source, runner);
@@ -100,10 +103,16 @@ class FsSourceDownstreamTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {true, false})
-  void aNodeThatFailsToInitializeHoldsTheFilesAndFailsTheRun(boolean useDlq) throws Exception {
+  @org.junit.jupiter.params.provider.CsvSource({
+    "false,false",
+    "false,true",
+    "true,false",
+    "true,true"
+  })
+  void aNodeThatFailsToInitializeHoldsTheFilesAndFailsTheRun(boolean compiled, boolean useDlq)
+      throws Exception {
     FsSourceCommand source = source();
-    NoSourceDagRunner runner = runner(new Check("check", true), useDlq);
+    NoSourceDagRunner runner = runner(compiled, new Check("check", true), useDlq);
 
     assertThrows(IllegalStateException.class, () -> execute(source, runner));
     assertThrows(IllegalStateException.class, () -> execute(source, runner));
@@ -127,8 +136,9 @@ class FsSourceDownstreamTest {
     return source;
   }
 
-  private NoSourceDagRunner runner(Check check, boolean useDlq) {
-    return new NoSourceDagRunner(
+  private NoSourceDagRunner runner(boolean compiled, Check check, boolean useDlq) {
+    return GeneratedCodeProbe.runner(
+        compiled,
         List.of(Edge.builder().from("source").to("check").build()),
         new Dag<>(
             List.of(Node.<OperatorCommand>builder().id("check").nodeContent(check).build()),

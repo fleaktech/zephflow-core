@@ -125,6 +125,7 @@ notification, never a cut-off record.
 | `Failed` or `Oversized`, terminal | Added to the object's summary for its kind (an `Oversized`'s: its limit); the object ends |
 | A failed download, `SourceReadException`, or any other exception while handling the object (including resolving its region's client) | Added to the object's summary; the object ends |
 | Exception from downstream (`accept`) | A failed-record entry for each record that failed, or for every record of the batch (below); decoding goes on with the next batch |
+| A sink rejects a record after `accept` returned (a Kafka sink's late broker rejection) | A failed-record entry for that record, or for every record of the batch when a node before the sink made the rejected record; written before the message is committed |
 
 So I3 holds for the bad records whose bytes the decoder hands over and that fit in 128 KiB; the
 others are listed in their object's summary by index and position, and recovered from the object.
@@ -231,6 +232,11 @@ fetcher's three entries carry an action too.
   notification as its value instead, flagged, with `; the record's JSON is over 128 KiB, so the
   notification stands for it` appended to that line; the JSON is written into a stream that stops at
   128 KiB, so it is never held whole.
+- A record **rejected after `accept` returned** gets the same value and key. `SimpleSourceCommand`
+  writes it, so its error text is the sink's error alone, with no stack trace, object name or
+  `recordIndex`. If the DLQ writer
+  throws, the source ends without committing the message; a failed S3 upload is only logged and
+  counted, as for every other entry.
 - The **source-data flag** is the metadata `fleak.sourceData=true` (`DlqMetadata.SOURCE_DATA`), on
   every entry that replay must not decode: record entries (the bytes the decoder rejected), object
   summaries, `OBJECT_TOO_LARGE`, the fetcher's three entries, a converter exception's entry and

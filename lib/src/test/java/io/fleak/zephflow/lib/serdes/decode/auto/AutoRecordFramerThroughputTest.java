@@ -24,24 +24,35 @@ import java.nio.charset.StandardCharsets;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 /**
- * Frames per second of the automatic framer on 100,000 lines, the best of a few passes after
- * warm-up. Prints the rates. JSON Lines must stay within a factor of CSV-like lines measured in the
- * same run, a bound far looser than the framer reaches, so that a return of per-byte reads under
- * the JSON probe fails while a slow machine does not.
+ * Frames per second of the automatic framer, the best of a few passes after warm-up. Prints the
+ * rates. JSON Lines must stay within a factor of CSV-like lines measured in the same run, a bound
+ * far looser than the framer reaches, so that a return of per-byte reads under the JSON probe fails
+ * while a slow machine does not.
  */
 class AutoRecordFramerThroughputTest {
-  private static final int LINES = 100_000;
   private static final int WARM_UP_PASSES = 2;
   private static final int MEASURED_PASSES = 3;
   private static final double MAXIMUM_CSV_LIKE_TO_JSON_LINES_RATIO = 20;
 
   @Test
+  void jsonProbeKeepsUpWithCsvLikeLines() throws IOException {
+    assertFrameRates(10_000);
+  }
+
+  @Test
+  @Tag("extendedRegression")
   void framesJsonLinesWithinAFactorOfCsvLikeLines() throws IOException {
+    assertFrameRates(100_000);
+  }
+
+  private static void assertFrameRates(int lines) throws IOException {
     double jsonLines =
         measure(
+            lines,
             "JSON Lines",
             index ->
                 "{\"id\":"
@@ -52,6 +63,7 @@ class AutoRecordFramerThroughputTest {
                     + index % 1000
                     + "}");
     measure(
+        lines,
         "mixed",
         index ->
             switch (index % 5) {
@@ -62,7 +74,8 @@ class AutoRecordFramerThroughputTest {
               default -> "plain words for line " + index;
             });
     double csvLike =
-        measure("CSV-like", index -> index + ",user-" + index + ",login,true," + index % 1000);
+        measure(
+            lines, "CSV-like", index -> index + ",user-" + index + ",login,true," + index % 1000);
     assertTrue(
         jsonLines * MAXIMUM_CSV_LIKE_TO_JSON_LINES_RATIO >= csvLike,
         "JSON Lines framed at "
@@ -71,9 +84,10 @@ class AutoRecordFramerThroughputTest {
             + Math.round(csvLike));
   }
 
-  private static double measure(String name, IntFunction<String> line) throws IOException {
+  private static double measure(int lines, String name, IntFunction<String> line)
+      throws IOException {
     byte[] content =
-        IntStream.range(0, LINES)
+        IntStream.range(0, lines)
             .mapToObj(line)
             .collect(Collectors.joining("\n", "", "\n"))
             .getBytes(StandardCharsets.UTF_8);
@@ -83,7 +97,7 @@ class AutoRecordFramerThroughputTest {
       long start = System.nanoTime();
       int frames = frameAll(content);
       double seconds = (System.nanoTime() - start) / 1e9;
-      assertEquals(LINES, frames);
+      assertEquals(lines, frames);
       rate = Math.max(rate, frames / seconds);
     }
     System.out.printf("auto framer %s: %d frames/s%n", name, Math.round(rate));

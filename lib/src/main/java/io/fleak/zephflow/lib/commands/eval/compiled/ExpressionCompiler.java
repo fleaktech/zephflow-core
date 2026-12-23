@@ -30,6 +30,7 @@ import io.fleak.zephflow.lib.commands.eval.EvaluatorFuncs;
 import io.fleak.zephflow.lib.commands.eval.FeelFunction;
 import io.fleak.zephflow.lib.commands.eval.compiled.nodes.*;
 import io.fleak.zephflow.lib.commands.eval.python.PythonExecutor;
+import io.fleak.zephflow.lib.utils.AntlrUtils;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -97,6 +98,11 @@ public class ExpressionCompiler extends EvalExpressionBaseVisitor<ExpressionNode
     ExpressionCompiler compiler = new ExpressionCompiler(pythonExecutor, lenient);
     ExpressionNode root = compiler.visit(ctx);
     return new CompiledExpression(root);
+  }
+
+  public static CompiledExpression compileSubexpression(
+      ParserRuleContext ctx, PythonExecutor pythonExecutor) {
+    return new CompiledExpression(new ExpressionCompiler(pythonExecutor, false).visit(ctx));
   }
 
   @Override
@@ -332,7 +338,7 @@ public class ExpressionCompiler extends EvalExpressionBaseVisitor<ExpressionNode
         key = normalizeStrLiteral(key);
       }
       ExpressionNode valueNode = visit(kvPairCtx.expression());
-      String originalExprText = kvPairCtx.expression().getText();
+      String originalExprText = AntlrUtils.sourceText(kvPairCtx.expression());
       compiledPairs.add(new DictNode.KvPair(key, valueNode, originalExprText));
     }
 

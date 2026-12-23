@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import org.apache.avro.file.DataFileReader;
 import org.apache.avro.file.SeekableByteArrayInput;
 import org.apache.avro.specific.SpecificDatumReader;
@@ -72,11 +73,11 @@ public class GcsDlqWriterTest {
         .getService();
   }
 
-  private void createAndOpenDlqWriter(int batchSize, long flushIntervalMillis) {
-    createAndOpenDlqWriter(batchSize, flushIntervalMillis, TEST_KEY_PREFIX);
+  private void createDlqWriter(int batchSize, long flushIntervalMillis) {
+    createDlqWriter(batchSize, flushIntervalMillis, TEST_KEY_PREFIX);
   }
 
-  private void createAndOpenDlqWriter(int batchSize, long flushIntervalMillis, String keyPrefix) {
+  private void createDlqWriter(int batchSize, long flushIntervalMillis, String keyPrefix) {
     gcsClient = createGcsClient();
     gcsClient.create(com.google.cloud.storage.BucketInfo.of(BUCKET_NAME));
 
@@ -91,11 +92,9 @@ public class GcsDlqWriterTest {
             "dead-letters",
             "deadletter",
             new NoopFleakCounter());
-    dlqWriter.open();
   }
 
-  private void createAndOpenSampleWriter(
-      int batchSize, long flushIntervalMillis, String keyPrefix) {
+  private void createSampleWriter(int batchSize, long flushIntervalMillis, String keyPrefix) {
     gcsClient = createGcsClient();
     gcsClient.create(com.google.cloud.storage.BucketInfo.of(BUCKET_NAME));
 
@@ -110,7 +109,6 @@ public class GcsDlqWriterTest {
             "raw-data-samples",
             "sample",
             new NoopFleakCounter());
-    dlqWriter.open();
   }
 
   @AfterEach
@@ -134,13 +132,12 @@ public class GcsDlqWriterTest {
   }
 
   @Test
-  void testDeadLettersFlushedOnBatchSize() throws InterruptedException {
+  void testDeadLettersFlushedOnBatchSize() {
     int batchSize = 5;
     long flushIntervalMillis = 10000;
-    createAndOpenDlqWriter(batchSize, flushIntervalMillis);
+    createDlqWriter(batchSize, flushIntervalMillis);
 
     writeDeadLetters(5);
-    Thread.sleep(2000);
 
     List<String> objectNames = listGcsObjects();
     assertEquals(1, objectNames.size(), "Expected one object in GCS after batch size reached.");
@@ -149,7 +146,8 @@ public class GcsDlqWriterTest {
 
   @Test
   void flushUploadsBufferedDeadLettersBeforeItReturns() {
-    createAndOpenDlqWriter(100, 600_000);
+    createDlqWriter(100, 600_000);
+    dlqWriter.open();
     writeDeadLetters(2);
 
     dlqWriter.flush();
@@ -163,10 +161,15 @@ public class GcsDlqWriterTest {
   void testDeadLettersFlushedOnFlushInterval() throws InterruptedException {
     int batchSize = 5;
     long flushIntervalMillis = 1000;
-    createAndOpenDlqWriter(batchSize, flushIntervalMillis);
+    createDlqWriter(batchSize, flushIntervalMillis);
+    dlqWriter.open();
 
     writeDeadLetters(2);
-    Thread.sleep(3000);
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+    while (listGcsObjects().isEmpty()) {
+      assertTrue(System.nanoTime() < deadline, "Timer did not upload the partial batch");
+      Thread.sleep(20);
+    }
 
     List<String> objectNames = listGcsObjects();
     assertEquals(1, objectNames.size(), "Expected one object in GCS after flush interval.");
@@ -174,12 +177,11 @@ public class GcsDlqWriterTest {
   }
 
   @Test
-  void testGcsObjectKeyFormat() throws InterruptedException {
+  void testGcsObjectKeyFormat() {
     int batchSize = 1;
     long flushIntervalMillis = 10000;
-    createAndOpenDlqWriter(batchSize, flushIntervalMillis);
+    createDlqWriter(batchSize, flushIntervalMillis);
     writeDeadLetters(batchSize);
-    Thread.sleep(2000);
 
     List<String> objectNames = listGcsObjects();
     assertEquals(1, objectNames.size(), "Expected one object in GCS.");
@@ -193,12 +195,11 @@ public class GcsDlqWriterTest {
   }
 
   @Test
-  void testGcsObjectKeyFormatWithNullPrefix() throws InterruptedException {
+  void testGcsObjectKeyFormatWithNullPrefix() {
     int batchSize = 1;
     long flushIntervalMillis = 10000;
-    createAndOpenDlqWriter(batchSize, flushIntervalMillis, null);
+    createDlqWriter(batchSize, flushIntervalMillis, null);
     writeDeadLetters(batchSize);
-    Thread.sleep(2000);
 
     List<String> objectNames = listGcsObjects();
     assertEquals(1, objectNames.size());
@@ -211,12 +212,11 @@ public class GcsDlqWriterTest {
   }
 
   @Test
-  void testSampleWriterGcsObjectKeyFormat() throws InterruptedException {
+  void testSampleWriterGcsObjectKeyFormat() {
     int batchSize = 1;
     long flushIntervalMillis = 10000;
-    createAndOpenSampleWriter(batchSize, flushIntervalMillis, TEST_KEY_PREFIX);
+    createSampleWriter(batchSize, flushIntervalMillis, TEST_KEY_PREFIX);
     writeDeadLetters(batchSize);
-    Thread.sleep(2000);
 
     List<String> objectNames = listGcsObjects();
     assertEquals(1, objectNames.size(), "Expected one object in GCS.");
@@ -230,12 +230,11 @@ public class GcsDlqWriterTest {
   }
 
   @Test
-  void testSampleWriterGcsObjectKeyFormatWithNullPrefix() throws InterruptedException {
+  void testSampleWriterGcsObjectKeyFormatWithNullPrefix() {
     int batchSize = 1;
     long flushIntervalMillis = 10000;
-    createAndOpenSampleWriter(batchSize, flushIntervalMillis, null);
+    createSampleWriter(batchSize, flushIntervalMillis, null);
     writeDeadLetters(batchSize);
-    Thread.sleep(2000);
 
     List<String> objectNames = listGcsObjects();
     assertEquals(1, objectNames.size());
@@ -248,14 +247,12 @@ public class GcsDlqWriterTest {
   }
 
   @Test
-  void testUploadedDeadLettersContent() throws IOException, InterruptedException {
+  void testUploadedDeadLettersContent() throws IOException {
     int batchSize = 3;
     long flushIntervalMillis = 10000;
-    createAndOpenDlqWriter(batchSize, flushIntervalMillis);
+    createDlqWriter(batchSize, flushIntervalMillis);
     List<SerializedEvent> writtenDeadLetters = new ArrayList<>();
     writeDeadLetters(batchSize, writtenDeadLetters);
-
-    Thread.sleep(2000);
 
     List<String> objectNames = listGcsObjects();
     assertEquals(1, objectNames.size(), "Expected one object in GCS after batch size reached.");
@@ -276,13 +273,11 @@ public class GcsDlqWriterTest {
   }
 
   @Test
-  void testUploadedDeadLettersContainNodeId() throws IOException, InterruptedException {
+  void testUploadedDeadLettersContainNodeId() throws IOException {
     int batchSize = 2;
     long flushIntervalMillis = 10000;
-    createAndOpenDlqWriter(batchSize, flushIntervalMillis);
+    createDlqWriter(batchSize, flushIntervalMillis);
     writeDeadLetters(batchSize);
-
-    Thread.sleep(2000);
 
     List<String> objectNames = listGcsObjects();
     assertEquals(1, objectNames.size());
@@ -295,7 +290,8 @@ public class GcsDlqWriterTest {
 
   @Test
   void testWriteNowUploadsOneObjectBeforeReturning() throws IOException {
-    createAndOpenDlqWriter(100, 60000);
+    createDlqWriter(100, 60000);
+    dlqWriter.open();
 
     dlqWriter.writeNow(
         List.of(

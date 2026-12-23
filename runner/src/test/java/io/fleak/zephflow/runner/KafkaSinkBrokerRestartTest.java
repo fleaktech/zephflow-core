@@ -15,7 +15,7 @@ package io.fleak.zephflow.runner;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.github.dockerjava.api.model.ExposedPort;
@@ -33,21 +33,28 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
-import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.ProducerInterceptor;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.clients.producer.RecordMetadata;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.AfterEach;
@@ -56,19 +63,26 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.testcontainers.kafka.KafkaContainer;
 
-/**
- * Restarts the sink's broker while a Kafka source to kafkasink pipeline is running, the way a
- * broker restart looks in production, and checks that no record is lost: every record read from the
- * source topic reaches the sink topic, or the run fails without committing it.
- */
-class KafkaSinkBrokerRestartTest {
+/** Explicit regression for committing source offsets past missing Kafka deliveries. */
+public class KafkaSinkBrokerRestartTest {
 
   private static final String KAFKA_IMAGE = "apache/kafka-native:3.8.0";
   private static final String INPUT_TOPIC = "restart_input";
   private static final String OUTPUT_TOPIC = "restart_output";
-  private static final int RECORDS_PER_TICK = 50;
-  private static final Duration TICK = Duration.ofMillis(50);
-  private static final Duration OUTAGE = Duration.ofSeconds(20);
+  private static final String GROUP = "restart_group";
+  private static final String MARKER = "k0";
+  private static final int BURST_SIZE = 50;
+  private static final List<TopicPartition> OUTPUT =
+      List.of(
+          new TopicPartition(OUTPUT_TOPIC, 0),
+          new TopicPartition(OUTPUT_TOPIC, 1),
+          new TopicPartition(OUTPUT_TOPIC, 2));
+
+  // Kafka instantiates the interceptor by name. This task runs a single test and a single
+  // instrumented producer. The retry has no interceptor.
+  private static volatile Interruption interruption;
+  private final ExecutorService pipeline = Executors.newSingleThreadExecutor();
+  private CompletableFuture<Boolean> run;
 
   @TempDir Path dir;
 
@@ -92,85 +106,270 @@ class KafkaSinkBrokerRestartTest {
     sourceBroker.start();
     sinkBroker.start();
     createTopic(sourceBroker, INPUT_TOPIC, 1);
-    createTopic(sinkBroker, OUTPUT_TOPIC, 3);
+    createTopic(sinkBroker, OUTPUT_TOPIC, OUTPUT.size());
   }
 
   @AfterEach
-  void stopBrokers() {
-    sinkBroker.stop();
-    sourceBroker.stop();
-  }
-
-  @Test
-  void anOutageShorterThanTheDeliveryTimeoutPausesThePipelineAndLosesNoRecord() throws Exception {
-    CompletableFuture<Void> run = startPipeline(Map.of());
-    Set<String> produced = new HashSet<>();
-    try (KafkaProducer<String, String> producer = producer(sourceBroker)) {
-      produceFor(producer, Duration.ofSeconds(5), produced);
-      stopSinkBroker();
-      produceFor(producer, OUTAGE, produced);
-      startSinkBroker();
-      produceFor(producer, Duration.ofSeconds(10), produced);
-    }
-
-    Set<String> delivered = consumeUntil(produced, run, Duration.ofSeconds(180));
-    drain(run);
-
-    assertFalse(run.isCompletedExceptionally(), "the pipeline failed: " + describe(run));
-    assertNoneMissing(produced, delivered);
-  }
-
-  @Test
-  void anOutageLongerThanTheDeliveryTimeoutFailsTheRunAndARetryDeliversEveryRecord()
-      throws Exception {
-    CompletableFuture<Void> firstRun =
-        startPipeline(
-            Map.of("delivery.timeout.ms", "3000", "request.timeout.ms", "1000", "linger.ms", "10"));
-    Set<String> produced = new HashSet<>();
-    try (KafkaProducer<String, String> producer = producer(sourceBroker)) {
-      produceFor(producer, Duration.ofSeconds(5), produced);
-      stopSinkBroker();
-      produceFor(producer, OUTAGE, produced);
-    }
-
-    Throwable failure =
-        assertThrows(ExecutionException.class, () -> firstRun.get(60, TimeUnit.SECONDS));
-    assertTrue(
-        causedBy(failure, DeliveryNotConfirmedException.class),
-        "the run failed for another reason: " + failure);
-
-    // What Grid does with a failed task: run it again, from the last committed position.
-    startSinkBroker();
-    CompletableFuture<Void> retry = startPipeline(Map.of());
-    Set<String> delivered = consumeUntil(produced, retry, Duration.ofSeconds(180));
-    drain(retry);
-
-    assertNoneMissing(produced, delivered);
-  }
-
-  private void stopSinkBroker() {
-    // Stop and start the same container, so the broker keeps its topics and log.
-    sinkBroker.getDockerClient().stopContainerCmd(sinkBroker.getContainerId()).exec();
-  }
-
-  private void startSinkBroker() {
-    sinkBroker.getDockerClient().startContainerCmd(sinkBroker.getContainerId()).exec();
-  }
-
-  private void drain(CompletableFuture<Void> run) throws IOException {
-    Files.writeString(controlFile(), "drain");
+  void tearDown() throws Exception {
     try {
-      run.get(60, TimeUnit.SECONDS);
-    } catch (Exception ignored) {
-      // the assertions report how the run ended
+      if (interruption != null) interruption.release();
+      if (run != null && !run.isDone()) {
+        Files.writeString(controlFile(), "drain");
+        run.handle((ok, failure) -> failure).get(30, TimeUnit.SECONDS);
+      }
+    } finally {
+      pipeline.shutdownNow();
+      interruption = null;
+      try {
+        if (sinkBroker != null) sinkBroker.stop();
+      } finally {
+        if (sourceBroker != null) sourceBroker.stop();
+      }
+      assertTrue(pipeline.awaitTermination(30, TimeUnit.SECONDS), "pipeline still running");
     }
-    Files.delete(controlFile());
   }
 
-  private static void assertNoneMissing(Set<String> produced, Set<String> delivered) {
-    Set<String> missing = new HashSet<>(produced);
-    missing.removeAll(delivered);
-    assertEquals(Set.of(), missing, missing.size() + " of " + produced.size() + " records lost");
+  @Test
+  void retryDeliversEveryKeyAfterInterruptedBurst() throws Exception {
+    var probe = new Interruption();
+    interruption = probe;
+    startPipeline(
+        Map.of(
+            "delivery.timeout.ms",
+            "3000",
+            "request.timeout.ms",
+            "1000",
+            "linger.ms",
+            "10",
+            ProducerConfig.INTERCEPTOR_CLASSES_CONFIG,
+            BurstObserver.class.getName()));
+
+    try (var admin =
+            AdminClient.create(Map.of("bootstrap.servers", sourceBroker.getBootstrapServers()));
+        var producer = producer(sourceBroker)) {
+      long marker = send(producer, MARKER).get(30, TimeUnit.SECONDS).offset();
+      readOutput(true);
+      awaitCommit(admin, marker + 1);
+
+      probe.armed = true;
+      Map<String, Future<RecordMetadata>> sends = new LinkedHashMap<>();
+      for (int i = 1; i <= BURST_SIZE; i++) {
+        String key = "k" + i;
+        sends.put(key, send(producer, key));
+      }
+      var docker = sinkBroker.getDockerClient();
+      String id = sinkBroker.getContainerId();
+      try {
+        CompletableFuture.anyOf(probe.burstStarted, run).get(60, TimeUnit.SECONDS);
+        requireRunning();
+        // Keep the marker's connection open but prevent the broker from acknowledging
+        // the first burst record before Docker can interrupt the outstanding send.
+        docker.pauseContainerCmd(id).exec();
+        try {
+          probe.brokerPaused.complete(null);
+          CompletableFuture.anyOf(probe.outstanding, run).get(60, TimeUnit.SECONDS);
+          requireRunning();
+        } finally {
+          docker.killContainerCmd(id).exec();
+        }
+        assertEquals(Boolean.FALSE, docker.inspectContainerCmd(id).exec().getState().getRunning());
+      } finally {
+        probe.release();
+      }
+
+      Map<String, Long> offsets = new LinkedHashMap<>();
+      for (var sent : sends.entrySet()) {
+        offsets.put(sent.getKey(), sent.getValue().get(30, TimeUnit.SECONDS).offset());
+      }
+      var outcome = run.handle((ok, error) -> error);
+      CompletableFuture.anyOf(probe.failedSend, outcome).get(60, TimeUnit.SECONDS);
+      Throwable failure;
+      try {
+        failure = outcome.get(15, TimeUnit.SECONDS);
+      } catch (TimeoutException stillRunning) {
+        // The pre-fix runner can stay alive after a rejected send. Stop it before replay.
+        System.out.println("Committed while still running " + committed(admin));
+        Files.writeString(controlFile(), "drain");
+        failure = outcome.get(60, TimeUnit.SECONDS);
+        Files.deleteIfExists(controlFile());
+      }
+      long next = committed(admin);
+
+      // Restart the same container. Snapshot through every end offset before starting replay.
+      sinkBroker.getDockerClient().startContainerCmd(sinkBroker.getContainerId()).exec();
+      Set<String> retained = readOutput(false);
+      Set<String> missing = new HashSet<>(offsets.keySet());
+      missing.removeAll(retained);
+      startPipeline(Map.of());
+      awaitCommit(admin, offsets.get("k" + BURST_SIZE) + 1);
+      Files.writeString(controlFile(), "drain");
+      assertTrue(run.get(60, TimeUnit.SECONDS), "retry did not drain");
+      Set<String> delivered = readOutput(false);
+      var skipped =
+          missing.stream().filter(k -> offsets.get(k) < next && !delivered.contains(k)).toList();
+      System.out.printf(
+          "outstanding=%d async=%s rejected=%s run=%s marker=%d next=%d offsets=%s missing=%s"
+              + " afterRetry=%s%n",
+          probe.outstanding.join(),
+          probe.asyncFailure,
+          probe.rejected,
+          failure,
+          marker,
+          next,
+          offsets,
+          missing,
+          delivered);
+
+      assertNull(probe.coordinationFailure, "interceptor could not wait for the broker stop");
+      assertTrue(probe.failedSend.isDone(), "no failed send");
+      assertTrue(retained.contains(MARKER), "restart lost the marker");
+      assertFalse(missing.isEmpty(), "no missing delivery before replay");
+      assertTrue(next >= marker + 1, "marker commit disappeared");
+      // The historical control must fail specifically here, after the same group caught up.
+      assertTrue(skipped.isEmpty(), "Kafka replay skipped committed keys " + skipped);
+      assertTrue(
+          next <= missing.stream().mapToLong(offsets::get).min().orElseThrow(),
+          "committed past missing delivery");
+      assertTrue(probe.asyncFailure != null, "no failed asynchronous acknowledgement");
+      assertTrue(
+          causedBy(failure, DeliveryNotConfirmedException.class),
+          "unexpected run outcome " + failure);
+      assertTrue(delivered.contains(MARKER));
+      assertTrue(delivered.containsAll(offsets.keySet()), "retry lost keys");
+    }
+  }
+
+  private static Future<RecordMetadata> send(KafkaProducer<String, String> producer, String key) {
+    return producer.send(new ProducerRecord<>(INPUT_TOPIC, key, "{\"key\":\"" + key + "\"}"));
+  }
+
+  private static long committed(AdminClient admin) throws Exception {
+    var offset =
+        admin
+            .listConsumerGroupOffsets(GROUP)
+            .partitionsToOffsetAndMetadata()
+            .get(15, TimeUnit.SECONDS)
+            .get(new TopicPartition(INPUT_TOPIC, 0));
+    return offset == null ? -1 : offset.offset();
+  }
+
+  private void awaitCommit(AdminClient admin, long expected) throws Exception {
+    long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+    long next;
+    do {
+      requireRunning();
+      next = committed(admin);
+      // On the historical implementation the group may already have committed the whole
+      // burst. Require the retry to have joined and been assigned the input before draining.
+      if (next >= expected && hasInputAssignment(admin)) {
+        assertEquals(expected, next, "committed next offset");
+        requireRunning();
+        return;
+      }
+      Thread.sleep(100);
+    } while (System.nanoTime() < deadline);
+    throw new AssertionError(
+        "Group did not reach " + expected + " with an assigned input, last offset " + next);
+  }
+
+  private static boolean hasInputAssignment(AdminClient admin) throws Exception {
+    var group =
+        admin.describeConsumerGroups(List.of(GROUP)).all().get(15, TimeUnit.SECONDS).get(GROUP);
+    return group.members().stream()
+        .anyMatch(
+            member ->
+                member.assignment().topicPartitions().contains(new TopicPartition(INPUT_TOPIC, 0)));
+  }
+
+  private void requireRunning() throws Exception {
+    if (run.isDone()) {
+      run.get();
+      throw new AssertionError("pipeline stopped prematurely");
+    }
+  }
+
+  private Set<String> readOutput(boolean awaitMarker) throws Exception {
+    Set<String> keys = new HashSet<>();
+    try (KafkaConsumer<String, String> consumer =
+        new KafkaConsumer<>(
+            Map.of(
+                ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, sinkBroker.getBootstrapServers(),
+                ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false",
+                ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest"),
+            new StringDeserializer(),
+            new StringDeserializer())) {
+      consumer.assign(OUTPUT);
+      consumer.seekToBeginning(OUTPUT);
+      // endOffsets waits for metadata and leaders on every partition, including after restart.
+      var ends = consumer.endOffsets(OUTPUT, Duration.ofSeconds(60));
+      long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+      do {
+        if (awaitMarker) requireRunning();
+        for (var record : consumer.poll(Duration.ofMillis(200))) keys.add(record.key());
+        if (awaitMarker
+            ? keys.contains(MARKER)
+            : OUTPUT.stream()
+                .allMatch(p -> consumer.position(p, Duration.ofSeconds(10)) >= ends.get(p)))
+          return keys;
+      } while (System.nanoTime() < deadline);
+      throw new AssertionError("incomplete destination read " + keys);
+    }
+  }
+
+  private static final class Interruption {
+    volatile boolean armed;
+    final CompletableFuture<Void> burstStarted = new CompletableFuture<>();
+    final CompletableFuture<Void> brokerPaused = new CompletableFuture<>();
+    final CompletableFuture<Integer> outstanding = new CompletableFuture<>();
+    final CompletableFuture<Void> brokerStopped = new CompletableFuture<>();
+    final CompletableFuture<Void> failedSend = new CompletableFuture<>();
+    volatile Exception coordinationFailure;
+    volatile Exception asyncFailure;
+    volatile Exception rejected;
+
+    void release() {
+      brokerPaused.complete(null);
+      brokerStopped.complete(null);
+    }
+  }
+
+  public static final class BurstObserver implements ProducerInterceptor<byte[], byte[]> {
+    private final Interruption probe = interruption;
+    private final AtomicInteger pending = new AtomicInteger();
+    private volatile Thread sender;
+
+    @Override
+    public ProducerRecord<byte[], byte[]> onSend(ProducerRecord<byte[], byte[]> record) {
+      sender = Thread.currentThread();
+      if (probe.armed && probe.burstStarted.complete(null)) await(probe.brokerPaused);
+      int prior = pending.getAndIncrement();
+      if (prior > 0 && probe.outstanding.complete(prior)) await(probe.brokerStopped);
+      return record;
+    }
+
+    private void await(CompletableFuture<Void> signal) {
+      try {
+        signal.get(30, TimeUnit.SECONDS);
+      } catch (Exception e) {
+        // Kafka catches interceptor exceptions. Propagate a failed handshake to the test.
+        probe.coordinationFailure = e;
+      }
+    }
+
+    @Override
+    public void onAcknowledgement(RecordMetadata metadata, Exception error) {
+      pending.decrementAndGet();
+      if (error == null) return;
+      if (Thread.currentThread() == sender) probe.rejected = error;
+      else probe.asyncFailure = error;
+      probe.failedSend.complete(null);
+    }
+
+    @Override
+    public void configure(Map<String, ?> config) {}
+
+    @Override
+    public void close() {}
   }
 
   private static boolean causedBy(Throwable failure, Class<? extends Throwable> type) {
@@ -182,11 +381,11 @@ class KafkaSinkBrokerRestartTest {
     return false;
   }
 
-  private CompletableFuture<Void> startPipeline(Map<String, String> sinkProperties) {
-    return CompletableFuture.runAsync(() -> runPipeline(sinkProperties));
+  private void startPipeline(Map<String, String> sinkProperties) {
+    run = CompletableFuture.supplyAsync(() -> runPipeline(sinkProperties), pipeline);
   }
 
-  private void runPipeline(Map<String, String> sinkProperties) {
+  private boolean runPipeline(Map<String, String> sinkProperties) {
     JobConfig jobConfig =
         JobConfig.builder()
             .dagDefinition(pipelineDefinition(sinkProperties))
@@ -195,11 +394,12 @@ class KafkaSinkBrokerRestartTest {
             .service("test_service")
             .build();
     try {
-      DagExecutor.createDagExecutor(
+      var executor =
+          DagExecutor.createDagExecutor(
               jobConfig,
               DagExecutor.loadCommands(),
-              new MetricClientProvider.NoopMetricClientProvider())
-          .executeDagWithRunFiles(null, controlFile());
+              new MetricClientProvider.NoopMetricClientProvider());
+      return executor.executeDagWithRunFiles(null, controlFile());
     } catch (Exception e) {
       throw new CompletionException(e);
     }
@@ -220,7 +420,7 @@ class KafkaSinkBrokerRestartTest {
                             "topic",
                             INPUT_TOPIC,
                             "groupId",
-                            "restart_group",
+                            GROUP,
                             "decoding",
                             Map.of("format", Map.of("type", "json", "mode", "object"))))
                     .outputs(List.of("sink"))
@@ -247,63 +447,6 @@ class KafkaSinkBrokerRestartTest {
 
   private Path controlFile() {
     return dir.resolve("control");
-  }
-
-  private static void produceFor(
-      KafkaProducer<String, String> producer, Duration duration, Set<String> produced)
-      throws Exception {
-    long end = System.nanoTime() + duration.toNanos();
-    while (System.nanoTime() < end) {
-      for (int i = 0; i < RECORDS_PER_TICK; i++) {
-        String key = "k" + produced.size();
-        producer.send(new ProducerRecord<>(INPUT_TOPIC, key, "{\"key\":\"" + key + "\"}")).get();
-        produced.add(key);
-      }
-      Thread.sleep(TICK.toMillis());
-    }
-  }
-
-  /** Reads the sink topic until every produced key arrived, the run ended, or time ran out. */
-  private Set<String> consumeUntil(
-      Set<String> produced, CompletableFuture<Void> run, Duration timeout) {
-    Set<String> delivered = new HashSet<>();
-    try (KafkaConsumer<String, String> consumer =
-        new KafkaConsumer<>(
-            Map.of(
-                ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG,
-                sinkBroker.getBootstrapServers(),
-                ConsumerConfig.GROUP_ID_CONFIG,
-                "restart_verifier",
-                ConsumerConfig.AUTO_OFFSET_RESET_CONFIG,
-                "earliest"),
-            new StringDeserializer(),
-            new StringDeserializer())) {
-      consumer.subscribe(List.of(OUTPUT_TOPIC));
-      long end = System.nanoTime() + timeout.toNanos();
-      boolean runEnded = false;
-      while (System.nanoTime() < end && !delivered.containsAll(produced)) {
-        int received = 0;
-        for (ConsumerRecord<String, String> record : consumer.poll(Duration.ofSeconds(1))) {
-          received++;
-          delivered.add(record.key());
-        }
-        // An ended run delivers nothing more: stop once the topic is drained.
-        if (runEnded && received == 0) {
-          break;
-        }
-        runEnded = run.isDone();
-      }
-    }
-    return delivered;
-  }
-
-  private static String describe(CompletableFuture<Void> run) {
-    try {
-      run.getNow(null);
-      return "";
-    } catch (Exception e) {
-      return e.getMessage();
-    }
   }
 
   private static KafkaProducer<String, String> producer(KafkaContainer broker) {

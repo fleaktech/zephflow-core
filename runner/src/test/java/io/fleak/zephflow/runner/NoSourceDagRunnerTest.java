@@ -44,6 +44,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.MDC;
 
@@ -833,9 +835,10 @@ class NoSourceDagRunnerTest {
       return sink;
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @DisplayName("should isolate a failing branch so sibling branches still process (useDlq=false)")
-    void run_shouldIsolateFailingBranch_whenDlqFalse() {
+    void run_shouldIsolateFailingBranch_whenDlqFalse(boolean compiled) {
       String sinkAId = "sinkA";
       String sinkBId = "sinkB";
       ScalarSinkCommand failingSink =
@@ -852,8 +855,8 @@ class NoSourceDagRunnerTest {
       Dag<OperatorCommand> compiledDag = new Dag<>(nodes, List.of());
 
       noSourceDagRunner =
-          new NoSourceDagRunner(
-              edgesFromSource, compiledDag, mockMetricProvider, mockCounters, false);
+          GeneratedCodeProbe.runner(
+              compiled, edgesFromSource, compiledDag, mockMetricProvider, mockCounters, false);
 
       DagResult result = noSourceDagRunner.run(inputEvents, CALLING_USER, runConfigIncludeAll);
 
@@ -865,9 +868,10 @@ class NoSourceDagRunnerTest {
       verify(mockCounters, never()).recordProcessingErrorSample(any());
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @DisplayName("should isolate a deep branch failure without affecting sibling downstream")
-    void run_shouldIsolateDeepBranchFailure() {
+    void run_shouldIsolateDeepBranchFailure(boolean compiled) {
       String sinkFailId = "sinkFail";
       String sinkGoodId = "sinkGood";
       ScalarSinkCommand failingSink =
@@ -887,8 +891,8 @@ class NoSourceDagRunnerTest {
       Dag<OperatorCommand> compiledDag = new Dag<>(nodes, edges);
 
       noSourceDagRunner =
-          new NoSourceDagRunner(
-              edgesFromSource, compiledDag, mockMetricProvider, mockCounters, false);
+          GeneratedCodeProbe.runner(
+              compiled, edgesFromSource, compiledDag, mockMetricProvider, mockCounters, false);
 
       DagResult result = noSourceDagRunner.run(inputEvents, CALLING_USER, runConfigIncludeAll);
 
@@ -898,9 +902,10 @@ class NoSourceDagRunnerTest {
           result.outputEvents.containsKey(sinkFailId), "failing sink should produce no output");
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @DisplayName("should share event objects across fan-out branches without copying")
-    void run_shouldShareEventsAcrossBranches_noCopy() {
+    void run_shouldShareEventsAcrossBranches_noCopy(boolean compiled) {
       // Data isolation across branches is guaranteed by the command contract (no in-place
       // mutation),
       // not by copying. This locks the zero-copy fan-out so a copy is never silently reintroduced.
@@ -915,8 +920,8 @@ class NoSourceDagRunnerTest {
       Dag<OperatorCommand> compiledDag = new Dag<>(nodes, List.of());
 
       noSourceDagRunner =
-          new NoSourceDagRunner(
-              edgesFromSource, compiledDag, mockMetricProvider, mockCounters, false);
+          GeneratedCodeProbe.runner(
+              compiled, edgesFromSource, compiledDag, mockMetricProvider, mockCounters, false);
 
       noSourceDagRunner.run(inputEvents, CALLING_USER, runConfigIncludeAll);
 
@@ -935,9 +940,10 @@ class NoSourceDagRunnerTest {
           "both branches must share the same record instance");
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @DisplayName("should run all branches then throw for DLQ when one branch fails (useDlq=true)")
-    void run_shouldRunAllBranchesThenThrow_whenDlqTrue() {
+    void run_shouldRunAllBranchesThenThrow_whenDlqTrue(boolean compiled) {
       String sinkFailId = "sinkFail";
       String sinkGoodId = "sinkGood";
       ScalarSinkCommand failingSink =
@@ -954,8 +960,13 @@ class NoSourceDagRunnerTest {
       Dag<OperatorCommand> compiledDag = new Dag<>(nodes, List.of());
 
       noSourceDagRunner =
-          new NoSourceDagRunner(
-              edgesFromSource, compiledDag, mockMetricProvider, mockCounters, true); // useDlq=true
+          GeneratedCodeProbe.runner(
+              compiled,
+              edgesFromSource,
+              compiledDag,
+              mockMetricProvider,
+              mockCounters,
+              true); // useDlq=true
 
       NodeExecutionException exception =
           assertThrows(
@@ -1058,9 +1069,10 @@ class NoSourceDagRunnerTest {
       verify(mockCounters).recordProcessingErrorSample("node1 blew up");
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @DisplayName("should route only successful records downstream on a partial node failure")
-    void run_shouldRouteSuccessfulRecordsDownstreamOnPartialFailure() {
+    void run_shouldRouteSuccessfulRecordsDownstreamOnPartialFailure(boolean compiled) {
       RecordFleakData good = createEvent("good");
       RecordFleakData bad = createEvent("bad");
       List<RecordFleakData> in = List.of(good, bad);
@@ -1079,8 +1091,8 @@ class NoSourceDagRunnerTest {
               List.of(Edge.builder().from(NODE_ID_1).to(SINK_ID).build()));
 
       noSourceDagRunner =
-          new NoSourceDagRunner(
-              edgesFromSource, compiledDag, mockMetricProvider, mockCounters, false);
+          GeneratedCodeProbe.runner(
+              compiled, edgesFromSource, compiledDag, mockMetricProvider, mockCounters, false);
 
       noSourceDagRunner.run(in, CALLING_USER, runConfigIncludeAll);
 
@@ -1114,9 +1126,10 @@ class NoSourceDagRunnerTest {
       verify(mockCounters, never()).increaseErrorEventCounter(anyLong(), anyMap());
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @DisplayName("should attempt every failing branch and report the first failure (useDlq=true)")
-    void run_shouldReportFirstFailure_whenMultipleBranchesFail_whenDlqTrue() {
+    void run_shouldReportFirstFailure_whenMultipleBranchesFail_whenDlqTrue(boolean compiled) {
       String sinkAId = "sinkA";
       String sinkBId = "sinkB";
       ScalarSinkCommand failA = throwingSink("failA", new RuntimeException("A blew up"));
@@ -1133,8 +1146,13 @@ class NoSourceDagRunnerTest {
       Dag<OperatorCommand> compiledDag = new Dag<>(nodes, List.of());
 
       noSourceDagRunner =
-          new NoSourceDagRunner(
-              edgesFromSource, compiledDag, mockMetricProvider, mockCounters, true); // useDlq=true
+          GeneratedCodeProbe.runner(
+              compiled,
+              edgesFromSource,
+              compiledDag,
+              mockMetricProvider,
+              mockCounters,
+              true); // useDlq=true
 
       NodeExecutionException exception =
           assertThrows(
@@ -1147,9 +1165,10 @@ class NoSourceDagRunnerTest {
       verify(failB).writeToSink(anyList(), eq(CALLING_USER), any(ExecutionContext.class));
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @DisplayName("downstream in-place mutation must not corrupt an upstream node's recorded output")
-    void run_shouldSnapshotStepOutputBeforeDownstreamMutation() {
+    void run_shouldSnapshotStepOutputBeforeDownstreamMutation(boolean compiled) {
       // A passes its records straight through; B mutates them in place. On a single-branch chain
       // the
       // runner does not copy between A and B, so the per-step output recording is what protects A's
@@ -1171,8 +1190,8 @@ class NoSourceDagRunnerTest {
               List.of(nodeA, nodeB), List.of(Edge.builder().from(NODE_ID_1).to(NODE_ID_2).build()));
 
       noSourceDagRunner =
-          new NoSourceDagRunner(
-              edgesFromSource, compiledDag, mockMetricProvider, mockCounters, false);
+          GeneratedCodeProbe.runner(
+              compiled, edgesFromSource, compiledDag, mockMetricProvider, mockCounters, false);
 
       DagResult result = noSourceDagRunner.run(inputEvents, CALLING_USER, runConfigIncludeAll);
 
@@ -1600,8 +1619,80 @@ class NoSourceDagRunnerTest {
     verify((CommitBarrierSink) idleBarrierSink, never()).markDelivery();
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void rejectedWrites_areTracedToTheRunInputAndTheSinkNodeWhenADlqIsConfigured(boolean useDlq) {
+    ScalarSinkCommand barrierSink =
+        mock(ScalarSinkCommand.class, withSettings().extraInterfaces(CommitBarrierSink.class));
+    when(barrierSink.isInitialized()).thenReturn(true);
+    when(barrierSink.commandName()).thenReturn(SINK_CMD_NAME);
+    when(barrierSink.writeToSink(any(), any(), any()))
+        .thenReturn(new ScalarSinkCommand.SinkResult(1, 1, List.of()));
+    List<RecordFleakData> input = List.of((RecordFleakData) FleakData.wrap(Map.of("num", 1)));
+    List<List<RecordFleakData>> attributed = new ArrayList<>();
+    doAnswer(invocation -> attributed.add(invocation.getArgument(0)))
+        .when((CommitBarrierSink) barrierSink)
+        .attributeWritesTo(any());
+    when(((CommitBarrierSink) barrierSink).takeRejectedWrites())
+        .thenAnswer(
+            invocation ->
+                attributed.stream()
+                    .map(
+                        traced ->
+                            new CommitBarrierSink.RejectedWrite(
+                                traced, traced.getFirst(), "too large"))
+                    .toList());
+    Dag<OperatorCommand> dag =
+        new Dag<>(
+            List.of(Node.<OperatorCommand>builder().id(SINK_ID).nodeContent(barrierSink).build()),
+            List.of());
+    noSourceDagRunner =
+        new NoSourceDagRunner(
+            List.of(Edge.builder().from(SOURCE_NODE_ID).to(SINK_ID).build()),
+            dag,
+            mockMetricProvider,
+            mockCounters,
+            useDlq);
+
+    noSourceDagRunner.run(input, "test_user", new NoSourceDagRunner.DagRunConfig(false, false));
+
+    List<SourceEventAcceptor.RejectedInput> rejected = noSourceDagRunner.takeRejectedInputs();
+    assertEquals(useDlq ? 1 : 0, rejected.size());
+    if (useDlq) {
+      assertSame(input, rejected.getFirst().input());
+      assertSame(input.getFirst(), rejected.getFirst().written());
+      assertEquals(
+          List.of(SINK_ID, "too large"),
+          List.of(rejected.getFirst().nodeId(), rejected.getFirst().errorMessage()));
+    }
+  }
+
   @Test
-  void deliveryConfirmation_failureNamesTheSinkNode() throws Exception {
+  void rejectedWrites_cannotBeTakenOnceTheSinksAreClosed() {
+    ScalarSinkCommand barrierSink =
+        mock(ScalarSinkCommand.class, withSettings().extraInterfaces(CommitBarrierSink.class));
+    when(barrierSink.isInitialized()).thenReturn(true);
+    when(barrierSink.commandName()).thenReturn(SINK_CMD_NAME);
+    Dag<OperatorCommand> dag =
+        new Dag<>(
+            List.of(Node.<OperatorCommand>builder().id(SINK_ID).nodeContent(barrierSink).build()),
+            List.of());
+    noSourceDagRunner =
+        new NoSourceDagRunner(
+            List.of(Edge.builder().from(SOURCE_NODE_ID).to(SINK_ID).build()),
+            dag,
+            mockMetricProvider,
+            mockCounters,
+            true);
+
+    noSourceDagRunner.terminate();
+
+    assertThrows(DeliveryNotConfirmedException.class, noSourceDagRunner::takeRejectedInputs);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void deliveryConfirmation_failureNamesTheSinkNode(boolean compiled) throws Exception {
     ScalarSinkCommand barrierSink =
         mock(ScalarSinkCommand.class, withSettings().extraInterfaces(CommitBarrierSink.class));
     when(barrierSink.isInitialized()).thenReturn(true);
@@ -1613,7 +1704,8 @@ class NoSourceDagRunnerTest {
             List.of(Node.<OperatorCommand>builder().id(SINK_ID).nodeContent(barrierSink).build()),
             List.of());
     noSourceDagRunner =
-        new NoSourceDagRunner(
+        GeneratedCodeProbe.runner(
+            compiled,
             List.of(Edge.builder().from(SOURCE_NODE_ID).to(SINK_ID).build()),
             dag,
             mockMetricProvider,
@@ -1689,13 +1781,14 @@ class NoSourceDagRunnerTest {
   }
 
   private NodeExecutionException runToFailure(
+      boolean compiled,
       List<Edge> fromSource,
       List<Node<OperatorCommand>> nodes,
       List<Edge> edges,
       List<RecordFleakData> input) {
     NoSourceDagRunner runner =
-        new NoSourceDagRunner(
-            fromSource, new Dag<>(nodes, edges), mockMetricProvider, mockCounters, true);
+        GeneratedCodeProbe.runner(
+            compiled, fromSource, new Dag<>(nodes, edges), mockMetricProvider, mockCounters, true);
     return assertThrows(
         NodeExecutionException.class, () -> runner.run(input, CALLING_USER, runConfigIncludeAll));
   }
@@ -1708,8 +1801,9 @@ class NoSourceDagRunnerTest {
     }
   }
 
-  @Test
-  void failuresFromCallsFedBySourceCarryEachRecordsFailure() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void failuresFromCallsFedBySourceCarryEachRecordsFailure(boolean compiled) {
     RecordFleakData r0 = createEvent("r0");
     RecordFleakData r1 = createEvent("r1");
     RecordFleakData r2 = createEvent("r2");
@@ -1717,6 +1811,7 @@ class NoSourceDagRunnerTest {
 
     NodeExecutionException oneNode =
         runToFailure(
+            compiled,
             List.of(edge(SOURCE_NODE_ID, NODE_ID_1)),
             List.of(
                 node(
@@ -1734,6 +1829,7 @@ class NoSourceDagRunnerTest {
 
     NodeExecutionException twoNodes =
         runToFailure(
+            compiled,
             List.of(edge(SOURCE_NODE_ID, NODE_ID_1), edge(SOURCE_NODE_ID, NODE_ID_2)),
             List.of(
                 node(
@@ -1755,6 +1851,7 @@ class NoSourceDagRunnerTest {
 
     NodeExecutionException claimed =
         runToFailure(
+            compiled,
             List.of(edge(SOURCE_NODE_ID, NODE_ID_1), edge(SOURCE_NODE_ID, SINK_ID)),
             List.of(
                 node(NODE_ID_1, scalarFailing(CMD_NAME_1)),
@@ -1769,14 +1866,16 @@ class NoSourceDagRunnerTest {
         claimed);
   }
 
-  @Test
-  void failureFurtherDownCarriesNoRecords() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void failureFurtherDownCarriesNoRecords(boolean compiled) {
     RecordFleakData r0 = createEvent("r0");
     RecordFleakData r1 = createEvent("r1");
     List<RecordFleakData> input = List.of(r0, r1);
 
     NodeExecutionException alone =
         runToFailure(
+            compiled,
             List.of(edge(SOURCE_NODE_ID, NODE_ID_1)),
             List.of(
                 node(NODE_ID_1, scalarFailing(CMD_NAME_1)),
@@ -1788,6 +1887,7 @@ class NoSourceDagRunnerTest {
 
     NodeExecutionException withFirstHopFailure =
         runToFailure(
+            compiled,
             List.of(edge(SOURCE_NODE_ID, NODE_ID_1)),
             List.of(
                 node(NODE_ID_1, scalarFailing(CMD_NAME_1, createError(r0, "first hop"))),
@@ -1799,6 +1899,7 @@ class NoSourceDagRunnerTest {
 
     NodeExecutionException diamond =
         runToFailure(
+            compiled,
             List.of(edge(SOURCE_NODE_ID, NODE_ID_1), edge(SOURCE_NODE_ID, SINK_ID)),
             List.of(
                 node(NODE_ID_1, scalarFailing(CMD_NAME_1)),
@@ -1809,14 +1910,16 @@ class NoSourceDagRunnerTest {
     assertNull(diamond.getFailedRecords());
   }
 
-  @Test
-  void invocationFailureCarriesNoRecords() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void invocationFailureCarriesNoRecords(boolean compiled) {
     RecordFleakData r0 = createEvent("r0");
     RecordFleakData r1 = createEvent("r1");
     List<RecordFleakData> input = List.of(r0, r1);
 
     NodeExecutionException thrown =
         runToFailure(
+            compiled,
             List.of(edge(SOURCE_NODE_ID, NODE_ID_1)),
             List.of(node(NODE_ID_1, scalarThrowing(CMD_NAME_1))),
             List.of(),
@@ -1831,6 +1934,7 @@ class NoSourceDagRunnerTest {
         .thenThrow(new RuntimeException("sink blew up"));
     NodeExecutionException nested =
         runToFailure(
+            compiled,
             List.of(edge(SOURCE_NODE_ID, NODE_ID_1)),
             List.of(
                 node(NODE_ID_1, scalarFailing(CMD_NAME_1, createError(r1, "eval failed"))),

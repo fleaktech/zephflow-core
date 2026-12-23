@@ -19,6 +19,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import io.fleak.zephflow.api.CommitBarrierSink;
 import io.fleak.zephflow.api.ScalarSinkCommand;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
@@ -467,6 +468,60 @@ class KafkaSinkDeliveryModeTest {
 
     assertEquals("1", capturedProducerProperties.get(ProducerConfig.ACKS_CONFIG));
     verify(mockProducer, never()).flush();
+  }
+
+  @Test
+  void deferredConfirmation_recordsRejectedAfterSendAreReportedOnceWithTheirInput()
+      throws Exception {
+    List<Callback> callbacks = captureCallbacksWithoutCompleting();
+    KafkaSinkCommand command = buildDeferredCommand(baseConfig().build());
+    command.attributeWritesTo(EVENTS);
+    command.writeToSink(EVENTS, "test_user", command.getExecutionContext());
+
+    callbacks.getFirst().onCompletion(null, new RecordTooLargeException("too large"));
+    callbacks
+        .get(1)
+        .onCompletion(
+            null,
+            new KafkaException(
+                "Failed to append record because it was part of a batch which had one more more"
+                    + " invalid records"));
+    callbacks.get(2).onCompletion(mock(RecordMetadata.class), null);
+    command.awaitDeliveryConfirmation();
+
+    List<CommitBarrierSink.RejectedWrite> rejected = command.takeRejectedWrites();
+    assertEquals(
+        List.of(
+            "Kafka send failed (MESSAGE_TOO_LARGE)",
+            "Kafka send failed: the record was batched with an invalid record"),
+        rejected.stream().map(CommitBarrierSink.RejectedWrite::errorMessage).toList());
+    rejected.forEach(write -> assertSame(EVENTS, write.input()));
+    assertEquals(List.of(), command.takeRejectedWrites());
+  }
+
+  @Test
+  void deferredConfirmation_rejectedRecordOfAWriteWithoutAnInputIsNotReported() throws Exception {
+    List<Callback> callbacks = captureCallbacksWithoutCompleting();
+    KafkaSinkCommand command = buildDeferredCommand(baseConfig().build());
+    command.writeToSink(EVENTS, "test_user", command.getExecutionContext());
+
+    callbacks.getFirst().onCompletion(null, new RecordTooLargeException("too large"));
+    command.awaitDeliveryConfirmation();
+
+    assertEquals(List.of(), command.takeRejectedWrites());
+  }
+
+  @Test
+  void deferredConfirmation_failureThatHoldsTheCommitIsNotReportedAsRejected() {
+    List<Callback> callbacks = captureCallbacksWithoutCompleting();
+    KafkaSinkCommand command = buildDeferredCommand(baseConfig().build());
+    command.attributeWritesTo(EVENTS);
+    command.writeToSink(EVENTS, "test_user", command.getExecutionContext());
+
+    callbacks.getFirst().onCompletion(null, new TimeoutException("delivery timed out"));
+
+    assertThrows(Exception.class, command::awaitDeliveryConfirmation);
+    assertEquals(List.of(), command.takeRejectedWrites());
   }
 
   private List<Callback> captureCallbacksWithoutCompleting() {

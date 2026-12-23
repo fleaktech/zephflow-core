@@ -144,7 +144,7 @@ class EncodingCompilerTest {
             "avro",
             KAFKA,
             format("{\"type\":\"avro\",\"container\":\"ocf\"}"),
-            "kafkasink: format avro cannot be written"),
+            "kafkasink cannot write avro"),
         refusal(
             "protobuf",
             KAFKA,

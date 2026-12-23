@@ -32,7 +32,8 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Window output is not a source record, so output a window timer flush cannot deliver is lost: it
@@ -47,9 +48,10 @@ class WindowFlushLossTest {
   record Outcome(
       List<Long> errorCounts, List<String> errorLogs, List<RecordFleakData> deliveredElsewhere) {}
 
-  @Test
-  void outputAWindowTimerFlushCannotDeliverIsCountedAndLoggedAndOtherWindowsStillFlush()
-      throws InterruptedException {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void outputAWindowTimerFlushCannotDeliverIsCountedAndLoggedAndOtherWindowsStillFlush(
+      boolean compiled) throws InterruptedException {
     List<Long> errorCounts = new CopyOnWriteArrayList<>();
     DagRunCounters counters = mock(DagRunCounters.class);
     doAnswer(
@@ -62,7 +64,8 @@ class WindowFlushLossTest {
     CountDownLatch delivered = new CountDownLatch(1);
     CapturingSinkCommand deliveredSink = new CapturingSinkCommand("delivered", delivered);
     NoSourceDagRunner runner =
-        new NoSourceDagRunner(
+        GeneratedCodeProbe.runner(
+            compiled,
             List.of(
                 Edge.builder().from("source").to("lostWindow").build(),
                 Edge.builder().from("source").to("deliveredWindow").build()),

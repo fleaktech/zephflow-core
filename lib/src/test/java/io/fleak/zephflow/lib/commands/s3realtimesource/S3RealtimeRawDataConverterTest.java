@@ -75,6 +75,7 @@ import org.apache.parquet.io.PositionOutputStream;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -1043,19 +1044,62 @@ class S3RealtimeRawDataConverterTest {
   }
 
   @Test
+  void halfAMillionSeparatedFailuresAreSummarizedByTheConverter() {
+    stub("x.yaml", utf8("--- 1\n"));
+    RecordFleakData valid = json("{\"a\":1}");
+    // Exercise the real summary and counters at scale without parsing or keeping a million
+    // documents.
+    IllegalArgumentException error = new IllegalArgumentException("Expected a mapping");
+    error.setStackTrace(new StackTraceElement[0]);
+    byte[] noBytes = new byte[0];
+    RecordDecoder alternating =
+        (input, limits) ->
+            new RecordCursor() {
+              private int index;
+
+              @Override
+              public DecodeOutcome next() {
+                if (index == 1_000_000) return null;
+                index++;
+                return index % 2 == 1
+                    ? new DecodeOutcome.Failed(
+                        ErrorKind.MALFORMED, noBytes, index, null, error, false)
+                    : new DecodeOutcome.Decoded(valid, index, null);
+              }
+
+              @Override
+              public void close() {}
+            };
+    assertFailureSummary(stubbed("yaml", alternating), 500_000, 499_900);
+  }
+
+  @Test
+  void yamlFailuresCrossTheBatchAndRangeLimits() {
+    assertEquals(List.of(1000, 1), assertFailureSummary(yamlPairs(1001), 1001, 901));
+  }
+
+  @Test
+  @Tag("extendedRegression")
   void halfAMillionNonAdjacentBytesLessFailuresGiveOneSummary() {
-    StringBuilder yaml = new StringBuilder();
-    for (int i = 0; i < 500_000; i++) {
-      yaml.append("--- 1\n--- {a: 1}\n");
-    }
-    stub("x.yaml", utf8(yaml.toString()));
-    // Counted, not recorded: a mock or a kept batch would hold half a million calls or records.
+    assertFailureSummary(yamlPairs(500_000), 500_000, 499_900);
+  }
+
+  private S3RealtimeRawDataConverter yamlPairs(int pairs) {
+    stub("x.yaml", utf8("--- 1\n--- {a: 1}\n".repeat(pairs)));
+    return converter(
+        decoding("{\"format\":{\"type\":\"yaml\",\"mode\":\"multi_document\"}}"), HEAP, 4 * MIB);
+  }
+
+  private List<Integer> assertFailureSummary(
+      S3RealtimeRawDataConverter converter, long pairs, long overflow) {
+    List<Integer> batchSizes = new ArrayList<>();
     AtomicLong records = new AtomicLong();
     AtomicLong failures = new AtomicLong();
     BatchEmittingConverter.Emitter emitter =
         new BatchEmittingConverter.Emitter() {
           @Override
           public void accept(List<RecordFleakData> batch) {
+            batchSizes.add(batch.size());
             records.addAndGet(batch.size());
           }
 
@@ -1068,17 +1112,20 @@ class S3RealtimeRawDataConverterTest {
         new SourceExecutionContext<>(
             null, null, null, counter(null), counter(null), counter(failures), null);
 
-    converter(
-            decoding("{\"format\":{\"type\":\"yaml\",\"mode\":\"multi_document\"}}"), HEAP, 4 * MIB)
-        .emit(message("x.yaml"), counting, emitter);
+    converter.emit(message("x.yaml"), counting, emitter);
 
-    assertEquals(List.of(500_000L, 500_000L), List.of(records.get(), failures.get()));
+    assertEquals(List.of(pairs, pairs), List.of(records.get(), failures.get()));
     assertEquals(
         List.of(
-            "object s3://b/x.yaml version v1; 500000 outcomes; recordIndex "
+            "object s3://b/x.yaml version v1; "
+                + pairs
+                + " outcomes; recordIndex "
                 + indexes(1, 199, 2)
-                + ", and 499900 more ranges"),
+                + ", and "
+                + overflow
+                + " more ranges"),
         dlq.stream().map(Entry::lastLine).toList());
+    return batchSizes;
   }
 
   @Test
@@ -1459,6 +1506,10 @@ class S3RealtimeRawDataConverterTest {
               @Override
               public void close() {}
             };
+    return stubbed(format, stub);
+  }
+
+  private S3RealtimeRawDataConverter stubbed(String format, RecordDecoder stub) {
     return new S3RealtimeRawDataConverter(
         new S3RegionalClientProvider(region -> s3Client),
         new S3ObjectDecoder(stub, DecodeLimits.UNLIMITED, false),

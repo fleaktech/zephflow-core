@@ -33,12 +33,16 @@ import io.fleak.zephflow.api.SourceEventAcceptor;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.TestUtils;
+import io.fleak.zephflow.lib.commands.JsonConfigParser;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.commands.kafkasink.KafkaSinkCommand;
 import io.fleak.zephflow.lib.commands.kafkasink.KafkaSinkCommandFactory;
 import io.fleak.zephflow.lib.commands.kafkasink.KafkaSinkDto;
+import io.fleak.zephflow.lib.commands.source.SourceTestWorker;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
+import io.fleak.zephflow.lib.kafka.KafkaHealthMonitor;
+import io.fleak.zephflow.lib.kafka.ScheduledKafkaHealthMonitor;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import io.fleak.zephflow.lib.serdes.decode.config.DecodingConfig;
 import io.fleak.zephflow.lib.serdes.decode.config.JsonFormatConfig;
@@ -50,18 +54,20 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import lombok.Getter;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.junit.jupiter.api.AfterAll;
@@ -195,22 +201,27 @@ public class KafkaSourceCommandTest {
     }
   }
 
-  // - send a batch of events to kafka before consumer starts
-  // - start the consumer with latest offset and wait for it to be connected
-  // - send another batch of events
-  // - confirm that the consumer only receives the second batch
   @Test
   public void testReadFromRealKafka() throws Exception {
-    // Create a test source event acceptor that collects received events
     TestSourceEventAcceptor eventConsumer = new TestSourceEventAcceptor();
-
-    // Produce some test messages
     sendTestMessages(1);
-
-    // Create and configure the KafkaSourceCommand
-    KafkaSourceCommandFactory commandFactory = new KafkaSourceCommandFactory();
-    KafkaSourceCommand kafkaSourceCommand =
-        commandFactory.createCommand("my_node", TestUtils.JOB_CONTEXT);
+    TopicPartition partition = new TopicPartition(TOPIC_NAME, 0);
+    long end =
+        adminClient
+            .listOffsets(Map.of(partition, OffsetSpec.latest()))
+            .all()
+            .get(10, TimeUnit.SECONDS)
+            .get(partition)
+            .offset();
+    assertEquals(3L, end);
+    var clients = new LatestOffsetClients(partition, end);
+    var kafkaSourceCommand =
+        new KafkaSourceCommand(
+            "my_node",
+            TestUtils.JOB_CONTEXT,
+            new JsonConfigParser<>(KafkaSourceDto.Config.class),
+            new KafkaSourceConfigValidator(),
+            clients);
 
     KafkaSourceDto.Config config =
         KafkaSourceDto.Config.builder()
@@ -224,41 +235,87 @@ public class KafkaSourceCommandTest {
     kafkaSourceCommand.parseAndValidateArg(
         OBJECT_MAPPER.convertValue(config, new TypeReference<>() {}));
 
-    // Execute the command in a separate thread with timeout
-    // since Kafka source will keep polling indefinitely
-    ExecutorService executor = Executors.newSingleThreadExecutor();
-    try {
-      Future<?> future =
-          executor.submit(
-              () -> {
-                kafkaSourceCommand.initialize(new MetricClientProvider.NoopMetricClientProvider());
-                kafkaSourceCommand.execute("test_user", eventConsumer);
-                return null;
-              });
+    try (var worker = new SourceTestWorker(kafkaSourceCommand, eventConsumer, clients)) {
+      worker.await(ignored -> clients.ready, Duration.ofSeconds(30), "latest offset after batch 1");
+      sendTestMessages(2);
+      worker.await(
+          ignored -> eventConsumer.getReceivedEvents().size() >= 3,
+          Duration.ofSeconds(30),
+          "batch 2");
+    }
+    var received = eventConsumer.getReceivedEvents();
+    assertEquals(3, received.size());
+    assertEquals(
+        List.of(2L, 2L, 2L), received.stream().map(event -> event.unwrap().get("batch")).toList());
+    assertEquals(
+        List.of(1L, 2L, 3L), received.stream().map(event -> event.unwrap().get("id")).toList());
+  }
 
-      // Wait for messages to be consumed (adjust timeout as needed)
+  private static final class LatestOffsetClients extends KafkaConsumerClientFactory
+      implements AutoCloseable {
+    private final TopicPartition partition;
+    private final long end;
+    private volatile boolean ready;
+    private KafkaConsumer<byte[], byte[]> consumer;
+    private AdminClient monitorAdmin;
+    private ScheduledKafkaHealthMonitor monitor;
+
+    LatestOffsetClients(TopicPartition partition, long end) {
+      this.partition = partition;
+      this.end = end;
+    }
+
+    @Override
+    public KafkaConsumer<byte[], byte[]> createKafkaConsumer(Properties props) {
+      consumer =
+          new KafkaConsumer<byte[], byte[]>(props) {
+            @Override
+            public ConsumerRecords<byte[], byte[]> poll(Duration timeout) {
+              var records = super.poll(timeout);
+              if (!ready) {
+                assertTrue(
+                    records.isEmpty(), "received batch 1 before resolving the latest offset");
+                if (assignment().equals(Set.of(partition))) {
+                  try {
+                    assertEquals(
+                        end, position(partition, Duration.ofSeconds(1)), "wrong starting offset");
+                    ready = true;
+                  } catch (org.apache.kafka.common.errors.TimeoutException pending) {
+                    // A partition assignment can precede offset resolution. Retry on the next poll.
+                  }
+                }
+              }
+              return records;
+            }
+
+            @Override
+            public void close() {
+              super.close();
+              LatestOffsetClients.this.consumer = null;
+            }
+          };
+      return consumer;
+    }
+
+    @Override
+    public KafkaHealthMonitor createAndStartHealthMonitor(
+        Properties props, long interval, ScheduledKafkaHealthMonitor.HealthListener listener) {
+      monitorAdmin = AdminClient.create(props);
+      monitor = new ScheduledKafkaHealthMonitor(monitorAdmin, interval, listener);
+      monitor.start();
+      return monitor;
+    }
+
+    @Override
+    public void close() {
       try {
-        Thread.sleep(5000); // Give the consumer time to start and connect
-        sendTestMessages(2);
-        future.get(5, TimeUnit.SECONDS);
-      } catch (TimeoutException e) {
-        // Expected - the execute method runs until explicitly stopped
+        // If initialization failed before publishing a context, the command cannot close it.
+        if (consumer != null) consumer.close(Duration.ofSeconds(5));
       } finally {
-        future.cancel(true);
+        if (monitor != null) monitor.stop();
+        // Stopping between checks skips the monitor's run() finally block.
+        if (monitorAdmin != null) monitorAdmin.close(Duration.ofSeconds(5));
       }
-
-      // Verify that messages were consumed
-      assertEquals(3, eventConsumer.getReceivedEvents().size());
-      assertEquals(2L, eventConsumer.getReceivedEvents().get(0).unwrap().get("batch"));
-      assertEquals(
-          List.of(1L, 2L, 3L),
-          eventConsumer.getReceivedEvents().stream()
-              .map(event -> event.unwrap().get("id"))
-              .toList());
-    } finally {
-      executor.shutdownNow();
-      //noinspection ResultOfMethodCallIgnored
-      executor.awaitTermination(5, TimeUnit.SECONDS);
     }
   }
 

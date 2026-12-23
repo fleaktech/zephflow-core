@@ -55,7 +55,17 @@ nativeTest.configure {
       root == null ? null : root.relativize(candidate.toPath()).toString()
           .replace(File.separator, '.').replaceAll(/\.class$/, '')
     }.findAll { it != null }.sort()
-    def runDirectory = layout.buildDirectory.dir("test-queue/runs/${UUID.randomUUID()}").get().asFile
+    def timingDirectory = System.getenv('CI_TEST_TIMING_DIR')
+    def runId = timingDirectory ? new File(timingDirectory).name : UUID.randomUUID().toString()
+    def runDirectory = layout.buildDirectory.dir("test-queue/runs/${runId}").get().asFile
+    if (timingDirectory) {
+      new File(timingDirectory, 'queue-path').setText(runDirectory.absolutePath, 'UTF-8')
+      // Charge cold image downloads to :lib:test before assigning classes to workers.
+      processes.execOperations.exec {
+        workingDir rootProject.projectDir
+        commandLine 'bash', 'scripts/pull-test-images.sh'
+      }
+    }
     def coverageArgument = coverage.enabled ? coverage.asJvmArg : null
     def arguments = task.allJvmArgs.toList()
     task.jvmArgumentProviders.each { provider ->

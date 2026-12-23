@@ -48,6 +48,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class EndOfInputFlushTest {
 
@@ -106,7 +108,16 @@ class EndOfInputFlushTest {
 
   private static NoSourceDagRunner runner(
       List<Node<OperatorCommand>> nodes, List<Edge> edges, List<String> entryNodeIds) {
-    return new NoSourceDagRunner(
+    return runner(false, nodes, edges, entryNodeIds);
+  }
+
+  private static NoSourceDagRunner runner(
+      boolean compiled,
+      List<Node<OperatorCommand>> nodes,
+      List<Edge> edges,
+      List<String> entryNodeIds) {
+    return GeneratedCodeProbe.runner(
+        compiled,
         entryNodeIds.stream().map(id -> edge(SOURCE, id)).toList(),
         new Dag<>(nodes, edges),
         new MetricClientProvider.NoopMetricClientProvider(),
@@ -116,7 +127,13 @@ class EndOfInputFlushTest {
   }
 
   private static NoSourceDagRunner sampleToSink(int rate, CapturingSinkCommand sink) {
+    return sampleToSink(false, rate, sink);
+  }
+
+  private static NoSourceDagRunner sampleToSink(
+      boolean compiled, int rate, CapturingSinkCommand sink) {
     return runner(
+        compiled,
         List.of(node("s", sample("s", rate)), node(SINK, sink)),
         List.of(edge("s", SINK)),
         List.of("s"));
@@ -136,10 +153,11 @@ class EndOfInputFlushTest {
     return result.getOutputByStep().get(nodeId).values().stream().flatMap(List::stream).toList();
   }
 
-  @Test
-  void sample_endOfInput_emitsIncompleteGroupAfterRegularOutput() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void sample_endOfInput_emitsIncompleteGroupAfterRegularOutput(boolean compiled) {
     CapturingSinkCommand sink = new CapturingSinkCommand(SINK, null);
-    NoSourceDagRunner runner = sampleToSink(2, sink);
+    NoSourceDagRunner runner = sampleToSink(compiled, 2, sink);
 
     DagResult result = runner.run(events("a", 5), USER, DEBUG_CONFIG, true);
 
@@ -150,10 +168,11 @@ class EndOfInputFlushTest {
     runner.terminate();
   }
 
-  @Test
-  void sample_withoutEndOfInput_holdsIncompleteGroup() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void sample_withoutEndOfInput_holdsIncompleteGroup(boolean compiled) {
     CapturingSinkCommand sink = new CapturingSinkCommand(SINK, null);
-    NoSourceDagRunner runner = sampleToSink(2, sink);
+    NoSourceDagRunner runner = sampleToSink(compiled, 2, sink);
 
     DagResult result = runner.run(events("a", 5), USER, DEBUG_CONFIG);
 
@@ -161,10 +180,11 @@ class EndOfInputFlushTest {
     assertEquals(List.of(sampled("a", 2), sampled("a", 2)), sink.captured);
   }
 
-  @Test
-  void sample_terminate_emitsIncompleteGroupToOpenSink() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void sample_terminate_emitsIncompleteGroupToOpenSink(boolean compiled) {
     CapturingSinkCommand sink = new CapturingSinkCommand(SINK, null);
-    NoSourceDagRunner runner = sampleToSink(10, sink);
+    NoSourceDagRunner runner = sampleToSink(compiled, 10, sink);
 
     runner.run(events("a", 3), USER, DEBUG_CONFIG);
     assertTrue(sink.captured.isEmpty());
@@ -173,10 +193,11 @@ class EndOfInputFlushTest {
     assertEquals(List.of(sampled("a", 3)), sink.captured);
   }
 
-  @Test
-  void sample_endOfInputThenTerminate_emitsOnce() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void sample_endOfInputThenTerminate_emitsOnce(boolean compiled) {
     CapturingSinkCommand sink = new CapturingSinkCommand(SINK, null);
-    NoSourceDagRunner runner = sampleToSink(10, sink);
+    NoSourceDagRunner runner = sampleToSink(compiled, 10, sink);
 
     runner.run(events("a", 3), USER, DEBUG_CONFIG, true);
     runner.terminate();
