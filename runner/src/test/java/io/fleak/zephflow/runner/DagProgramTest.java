@@ -21,6 +21,7 @@ import static org.mockito.Mockito.*;
 import io.fleak.zephflow.api.CommandType;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.JobContext;
+import io.fleak.zephflow.api.execution.RunObserver;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
@@ -108,6 +109,45 @@ class DagProgramTest {
     } else {
       assertTrue(compiled.result.getOutputByStep().isEmpty());
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void observersFollowFanOutCopiesEmptyPathsAndErrorsWithoutChangingExecution(boolean compiled)
+      throws Exception {
+    var nodes =
+        List.of(
+            node("copy", "eval", "dict(v=$.v)", "kept", "removed", "failed"),
+            node("kept", "noop", null),
+            node("removed", "filter", "false"),
+            node("failed", "assertion", "$.v == 1"));
+    var roots = List.of("copy");
+    var expected = run(nodes, roots, compiled, true);
+    var calls = new ArrayList<Call>();
+    var metrics = recordingMetrics(calls);
+    var prepared = prepare(nodes, roots, compiled, metrics);
+    var observer = mock(RunObserver.class);
+    when(observer.enabled()).thenReturn(true);
+    doThrow(new IllegalStateException())
+        .when(observer)
+        .scalarResult(eq("failed"), any(), any(), anyBoolean());
+    prepared.runner.observeWith(observer);
+    var inputs = List.of(event(1), event(2));
+    try {
+      var result =
+          prepared.runner.run(inputs, "user", new NoSourceDagRunner.DagRunConfig(true, true));
+      compare(expected, new Outcome(result, prepared.program, inputs, metrics.summarize(), calls));
+      var copy = result.getOutputEvents().get("kept").getLast();
+      verify(observer)
+          .scalarResult(eq("copy"), same(inputs.getLast()), eq(List.of(copy)), eq(false));
+      verify(observer).scalarResult(eq("removed"), same(copy), eq(List.of()), eq(false));
+      verify(observer).scalarResult(eq("failed"), same(copy), eq(List.of()), eq(true));
+      verify(observer, times(2)).gap();
+    } finally {
+      prepared.runner.terminate();
+      prepared.runner.terminate();
+    }
+    verify(observer).finish();
   }
 
   @Test

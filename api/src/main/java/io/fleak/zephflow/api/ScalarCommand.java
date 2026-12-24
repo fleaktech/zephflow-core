@@ -15,16 +15,26 @@ package io.fleak.zephflow.api;
 
 import io.fleak.zephflow.api.execution.ExecutionProgressStoppedException;
 import io.fleak.zephflow.api.execution.ExecutionStoppedException;
+import io.fleak.zephflow.api.execution.RunObserver;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import java.util.ArrayList;
 import java.util.List;
-import lombok.AllArgsConstructor;
 import lombok.Data;
+import lombok.EqualsAndHashCode;
 import lombok.NoArgsConstructor;
+import lombok.ToString;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
 public abstract class ScalarCommand extends OperatorCommand {
+
+  protected final void observeResult(
+      RecordFleakData input, List<RecordFleakData> outputs, boolean failed) {
+    if (runObserver != null) {
+      RunObserver.observe(
+          runObserver, observer -> observer.scalarResult(nodeId, input, outputs, failed));
+    }
+  }
 
   protected ScalarCommand(
       String nodeId,
@@ -51,12 +61,22 @@ public abstract class ScalarCommand extends OperatorCommand {
   public ProcessResult process(
       List<RecordFleakData> events, String callingUser, ExecutionContext context) {
     ProcessResult processResult = new ProcessResult();
+    // A command that holds records until a flush may release them with a later input, so its
+    // output records need not come from the input they were returned with.
+    int[] outputCounts = this instanceof EndOfInputFlushable ? null : new int[events.size()];
+    processResult.outputCountsByInput = outputCounts;
     try {
+      int nextIndex = 0;
       for (RecordFleakData event : events) {
+        int index = nextIndex++;
         executionCheckpoint();
+        List<RecordFleakData> oneOutput;
         try {
-          List<RecordFleakData> oneOutput = processOneEvent(event, callingUser, context);
+          oneOutput = processOneEvent(event, callingUser, context);
           processResult.output.addAll(oneOutput);
+          if (outputCounts != null) {
+            outputCounts[index] = oneOutput.size();
+          }
         } catch (ExecutionStoppedException e) {
           throw e;
         } catch (Exception e) {
@@ -68,7 +88,9 @@ public abstract class ScalarCommand extends OperatorCommand {
                 nodeId,
                 e.getClass().getSimpleName());
           processResult.failureEvents.add(errorOutput);
+          oneOutput = null;
         }
+        observeResult(event, oneOutput == null ? List.of() : oneOutput, oneOutput == null);
         executionCheckpoint();
       }
     } catch (ExecutionStoppedException stopped) {
@@ -97,11 +119,27 @@ public abstract class ScalarCommand extends OperatorCommand {
 
   @Data
   @NoArgsConstructor
-  @AllArgsConstructor
   public static class ProcessResult {
     List<RecordFleakData> output = new ArrayList<>();
     List<ErrorOutput> failureEvents = new ArrayList<>();
     Throwable invocationFailure;
+
+    /**
+     * For each processed input, in order, how many records of {@link #output} came from it: the
+     * output holds each input's records together, in input order. Null when the command does not
+     * say, as one that holds records until a flush or one that overrides {@link #process} without
+     * filling it in. Left out of equality, so results compare as they did before it existed.
+     */
+    @EqualsAndHashCode.Exclude @ToString.Exclude int[] outputCountsByInput;
+
+    public ProcessResult(
+        List<RecordFleakData> output,
+        List<ErrorOutput> failureEvents,
+        Throwable invocationFailure) {
+      this.output = output;
+      this.failureEvents = failureEvents;
+      this.invocationFailure = invocationFailure;
+    }
 
     public ProcessResult(List<RecordFleakData> output, List<ErrorOutput> failureEvents) {
       this(output, failureEvents, null);

@@ -17,6 +17,7 @@ import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_COMMAND_NAME;
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_NODE_ID;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.ScalarSinkCommand;
 import io.fleak.zephflow.api.structure.FleakData;
@@ -40,6 +41,18 @@ public class DagResult {
   Map<String, List<RecordFleakData>> outputEvents = new HashMap<>(); // exit_node -> output_events
   Map<String, Map<String, List<RecordFleakData>>> outputByStep = new HashMap<>();
   Map<String, Map<String, List<ErrorOutput>>> errorByStep = new HashMap<>();
+
+  /**
+   * With step output only: per node, for each record of its {@code outputByStep} flattened in
+   * upstream order, the position of the input record it came from, in the node's input: each
+   * upstream's flattened {@code outputByStep} records (the run's input events for the source)
+   * joined in the node's upstream order. Null where a record has no single input. A node is left
+   * out when it can't say, as one that works on its records as a group. See {@link
+   * OutputSourceTracker}. Left out of the JSON when null, so a run without step output serializes
+   * as it did before.
+   */
+  @JsonInclude(JsonInclude.Include.NON_NULL)
+  Map<String, List<Integer>> outputSources;
 
   @JsonIgnore Map<String, ScalarSinkCommand.SinkResult> sinkResultMap = new HashMap<>();
 

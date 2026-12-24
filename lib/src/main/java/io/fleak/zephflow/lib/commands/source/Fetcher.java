@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.source;
 
+import io.fleak.zephflow.api.execution.RunObserver;
 import java.io.Closeable;
 import java.util.List;
 
@@ -33,6 +34,9 @@ public interface Fetcher<T> extends Closeable {
   default boolean isExhausted() {
     return false;
   }
+
+  /** Reports the position paired with this conversion in the current fetch. */
+  default void observe(int index, ConvertedResult<?> result, RunObserver observer) {}
 
   /** Safe to call from any thread; sources that cannot read their backlog report unknown. */
   default SourceBacklog backlog() {

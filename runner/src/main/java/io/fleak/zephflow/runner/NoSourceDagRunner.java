@@ -117,6 +117,14 @@ public class NoSourceDagRunner {
   private final DagProgram program;
   private final BoundedDefinition boundedDefinition;
   private BoundedExecution boundedExecution;
+  private RunObserver runObserver;
+
+  void observeWith(RunObserver observer) {
+    runObserver = observer;
+    for (var node : compiledDagWithoutSource.getNodes()) {
+      node.getNodeContent().setRunObserver(observer);
+    }
+  }
 
   private final List<Node<OperatorCommand>> windowedNodes;
   private final boolean hasWindowedNodes;
@@ -549,6 +557,10 @@ public class NoSourceDagRunner {
 
     DagResult dagResult = new DagResult();
     dagResult.setSourceNodeId(sourceNodeId);
+    OutputSourceTracker sourceTracker =
+        runConfig != null && runConfig.includeOutputByStep()
+            ? new OutputSourceTracker(sourceNodeId, routeInput ? events : List.of())
+            : null;
     RunContext runContext =
         RunContext.builder()
             .callingUser(callingUser)
@@ -556,6 +568,7 @@ public class NoSourceDagRunner {
             .dagResult(dagResult)
             .metricClientProvider(metricClientProvider)
             .runConfig(runConfig)
+            .sourceTracker(sourceTracker)
             .input(routeInput ? events : null)
             .build();
     try {
@@ -570,6 +583,9 @@ public class NoSourceDagRunner {
       MDC.clear();
     }
     dagResult.consolidateSinkResult(); // merge all sinkResults and put them into outputEvents
+    if (sourceTracker != null) {
+      dagResult.setOutputSources(sourceTracker.outputSources(dagResult.getOutputByStep()));
+    }
     if (log.isDebugEnabled() && MapUtils.isNotEmpty(dagResult.getErrorByStep())) {
       log.debug("failed to process events: {}", toJsonString(dagResult.errorByStep));
     }
@@ -679,6 +695,7 @@ public class NoSourceDagRunner {
       return processEvent(edge.getTo(), target, currentNodeId, events, runContext);
     } catch (NodeExecutionException nee) {
       if (runContext.bounded != null) throw nee;
+      RunObserver.observe(runObserver, RunObserver::gap);
       runContext.dagResult.recordUnidentifiedFailure(
           nee.getNodeId(), nee.getCommandName(), nee.getMessage(), events.size());
       Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
@@ -728,6 +745,9 @@ public class NoSourceDagRunner {
       ExecutionContext executionContext = command.getExecutionContext();
       if (command instanceof ScalarCommand scalarCommand) {
         if (target != null) executionContext = target.context(executionContext);
+        if (command instanceof KeyedStatefulCommand) {
+          RunObserver.observe(runObserver, RunObserver::gap);
+        }
         // Process the event through a scalar command
         ScalarCommand.ProcessResult result =
             scalarCommand.process(events, runContext.callingUser, executionContext);
@@ -740,6 +760,14 @@ public class NoSourceDagRunner {
             result.getOutput(),
             result.getFailureEvents(),
             counters);
+        if (runContext.sourceTracker != null) {
+          runContext.sourceTracker.record(
+              currentNodeId,
+              upstreamNodeId,
+              result.getOutput(),
+              events,
+              result.getOutputCountsByInput());
+        }
         if (CollectionUtils.isNotEmpty(result.getFailureEvents())) {
           counters.recordProcessingErrorSample(result.getFailureEvents().getFirst().errorMessage());
         }
@@ -1180,6 +1208,11 @@ public class NoSourceDagRunner {
         output,
         List.of(),
         counters);
+    if (runContext.sourceTracker != null) {
+      // Released from records held earlier, so with no single input each; noted so the nodes
+      // downstream can still name them as sources.
+      runContext.sourceTracker.record(nodeId, endOfInputUpstreams.get(nodeId), output, null, null);
+    }
     routeToDownstream(
         nodeId,
         command.commandName(),
@@ -1318,7 +1351,19 @@ public class NoSourceDagRunner {
         }
       }
     } finally {
+      finishObservation();
       terminationFinished.countDown();
+    }
+  }
+
+  private void finishObservation() {
+    if (runObserver == null) return;
+    if (sinkWriter != null || abandonedSinkWriter != null)
+      RunObserver.observe(runObserver, RunObserver::gap);
+    try {
+      runObserver.finish();
+    } catch (RuntimeException | LinkageError | AssertionError | StackOverflowError ignored) {
+      // The missing terminal report is itself a coverage gap.
     }
   }
 
@@ -1500,10 +1545,11 @@ public class NoSourceDagRunner {
     }
   }
 
-  private static void terminateCommand(OperatorCommand command) {
+  private void terminateCommand(OperatorCommand command) {
     try {
       command.terminate();
     } catch (Exception e) {
+      RunObserver.observe(runObserver, RunObserver::gap);
       log.error("failed to terminate command: {}", command, e);
     }
   }
@@ -1519,6 +1565,9 @@ public class NoSourceDagRunner {
     NoSourceDagRunner.DagRunConfig runConfig;
     BoundedExecution bounded;
     String bindingId;
+
+    /** With step output only: notes where each output record came from. */
+    OutputSourceTracker sourceTracker;
 
     /** The records the source handed to this run; null for a flush no input stands behind. */
     List<RecordFleakData> input;

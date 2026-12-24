@@ -16,6 +16,7 @@ package io.fleak.zephflow.lib.commands.source;
 import static io.fleak.zephflow.lib.utils.MiscUtils.threadSleep;
 
 import io.fleak.zephflow.api.*;
+import io.fleak.zephflow.api.execution.RunObserver;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.NodeExecutionException;
 import io.fleak.zephflow.lib.commands.filedecode.UnitRun;
@@ -370,12 +371,22 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     long lastCommitTime = System.currentTimeMillis();
 
     for (ConvertedResult<T> convertedResult : convertedResults) {
-      handledRecords++;
+      int index = handledRecords++;
+      if (runObserver != null) {
+        RunObserver.observe(
+            runObserver,
+            active ->
+                ((SourceExecutionContext<?>) getExecutionContext())
+                    .fetcher()
+                    .observe(index, convertedResult, active));
+      }
       if (convertedResult.error() instanceof MessageDecodeException decodeFailure) {
+        RunObserver.observe(runObserver, active -> active.processed(false));
         deadLetterDecodeFailure(
             convertedResult.sourceRecord(), decodeFailure, dlqWriter, rawDataEncoder);
         continue;
       }
+      boolean complete = false;
       try {
         if (convertedResult.transformedData() == null) {
           throw new NodeExecutionException(
@@ -383,6 +394,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         }
         log.trace("Transformed data: {}", convertedResult.transformedData().size());
         sourceEventAcceptor.accept(convertedResult.transformedData());
+        complete = true;
       } catch (PipelineTerminatedException e) {
         stopForTerminatedPipeline();
         return;
@@ -399,6 +411,11 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
               System.currentTimeMillis(), raw, ExceptionUtils.getStackTrace(e), failingNodeId);
         }
         continue;
+      } finally {
+        if (runObserver != null) {
+          boolean completed = complete;
+          RunObserver.observe(runObserver, active -> active.processed(completed));
+        }
       }
       recordCount++;
       anySucceeded = true;

@@ -22,6 +22,7 @@ import static io.fleak.zephflow.lib.utils.MiscUtils.FIELD_NAME_SOURCETYPE;
 import static io.fleak.zephflow.lib.utils.MiscUtils.FIELD_NAME_TS;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.fleak.zephflow.api.execution.RunObserver;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.NumberPrimitiveFleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
@@ -57,6 +58,13 @@ public class SplunkHecSinkMessageProcessor
   private final String sourcetype;
   private final String source;
   private final LineEncoder lineEncoder;
+  private RunObserver observer;
+  private String nodeId;
+
+  void observeWith(RunObserver observer, String nodeId) {
+    this.observer = observer;
+    this.nodeId = nodeId;
+  }
 
   public SplunkHecSinkMessageProcessor(String index, String sourcetype, String source) {
     this(index, sourcetype, source, null);
@@ -118,7 +126,9 @@ public class SplunkHecSinkMessageProcessor
       envelope.put("time", time);
     }
     String json = OBJECT_MAPPER.writeValueAsString(envelope) + "\n";
-    return new SplunkHecOutboundEvent(json.getBytes(StandardCharsets.UTF_8));
+    byte[] line = json.getBytes(StandardCharsets.UTF_8);
+    RunObserver.observe(observer, active -> active.prepared(nodeId, event, line));
+    return new SplunkHecOutboundEvent(line);
   }
 
   static boolean setsIndex(RecordFleakData event) {
