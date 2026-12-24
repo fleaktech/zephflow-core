@@ -24,7 +24,8 @@ fetches, acknowledges and commits does not change.
   the same mapping as the other message sources.
 - Each source accepts a new `decoding` field; exactly one of `encodingType` and `decoding` is set.
 - A message that fails to decode gets the message-source spec's DLQ text (its 3.3, unit `message`),
-  and a failed write of that entry is logged and the source goes on.
+  and a failed write of that entry is logged and the source goes on, except that it waits while
+  the DLQ storage cannot be written.
 - IoT Hub's records keep their shape: the merged metadata fields and the `_iothub` envelope.
 - Every behavior change for an existing configuration is listed (4.1).
 
@@ -116,7 +117,8 @@ the old ones:
 1. **DLQ error text** for a message that fails to decode: the message-source spec's text instead of
    a stack trace.
 2. **A failed DLQ write** of a message that fails to decode is logged, and the source goes on.
-   Before, it ended the source.
+   Before, it ended the source. Storage that cannot be written is not such a failure: the source
+   waits for it and does not commit past the message.
 3. **Empty value:** as in the message-source spec 4.1 item 5, without the Kafka gzip case.
 4. **Decoding differences:** as in the message-source spec 4.1 item 6, without the Kafka gzip
    case.
