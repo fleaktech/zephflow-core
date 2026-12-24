@@ -20,6 +20,7 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.api.structure.StringPrimitiveFleakData;
 import io.fleak.zephflow.lib.parser.extractions.ExtractionRule;
 import io.fleak.zephflow.lib.parser.extractions.WindowsMultilineExtractionRule;
+import io.fleak.zephflow.lib.utils.NestingDepth;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -181,6 +182,9 @@ public interface CompiledRules {
         }
         var extractedKeys = events == null ? null : Set.copyOf(parsedData.getPayload().keySet());
         mergedRecord = merge(input, parsedData);
+        if (NestingDepth.exceedsMax(mergedRecord)) {
+          throw new NestingDepth.RecordTooDeepException();
+        }
         if (events != null) {
           events.add(
               new RuleEvent(

@@ -387,4 +387,22 @@ class YamlDecodeTest {
         copies.get(0).getPayload().keySet().iterator().next(),
         copies.get(199).getPayload().keySet().iterator().next());
   }
+
+  @Test
+  void aDocumentNestedDeeperThan128LevelsFailsAloneAndTheNextDocumentDecodes() {
+    String deep = "a: " + "[".repeat(128) + "]".repeat(128) + "\n";
+    String input = deep + "---\nz: 1\n";
+    List<Object> outcomes = decode(MULTI, utf8(input));
+    assertEquals(2, outcomes.size(), outcomes::toString);
+    Bad bad = (Bad) outcomes.getFirst();
+    assertEquals(
+        List.of(
+            ErrorKind.MALFORMED,
+            "",
+            1L,
+            "RecordTooDeepException: record nests deeper than 128 levels",
+            false),
+        List.of(bad.kind(), bad.raw(), bad.recordIndex(), bad.error(), bad.terminal()));
+    assertEquals(json("{\"z\":1}"), ((Ok) outcomes.get(1)).record());
+  }
 }

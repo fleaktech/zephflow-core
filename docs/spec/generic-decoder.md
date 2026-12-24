@@ -168,8 +168,13 @@ DecodeResult all = decoder.decodeAll(bytes, limits);              // small input
   A unit over both a caller's limit and a fixed one names the caller's; a multiline event names the
   first limit it reaches.
 - Parser-internal limits (Jackson string/name length, YAML code points, XML attribute length) are
-  lifted so that only these two limits decide. Nesting depth keeps its default and is `MALFORMED`
-  when exceeded.
+  lifted so that only these two limits decide. Parser nesting limits keep their defaults (Jackson
+  1000 for JSON and XML, 500 for YAML) and are `MALFORMED` when exceeded.
+- A decoded record of any format that nests more than 128 records and arrays, counting itself
+  (`NestingDepth.MAX`), is `MALFORMED` with a `RecordTooDeepException`, without its raw bytes, and
+  decoding goes on with the next record. Many walks over a record recurse once per level, and a
+  deeper record could overflow a 1 MiB task stack and end the process. With auto format the record
+  is checked inside its format envelope, which adds two levels.
 
 ### 3.5 Raw bytes and positions
 
