@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.serdes.decode;
 
+import static io.fleak.zephflow.lib.TestUtils.deepJson;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.fleak.zephflow.api.structure.FleakData;
@@ -27,6 +28,7 @@ import io.fleak.zephflow.lib.serdes.decode.config.DecodingConfig;
 import io.fleak.zephflow.lib.serdes.decode.config.DecodingConfigCompiler;
 import io.fleak.zephflow.lib.serdes.decode.config.DecompressionCodec;
 import io.fleak.zephflow.lib.utils.JsonUtils;
+import io.fleak.zephflow.lib.utils.NestingDepth;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -981,6 +983,20 @@ class AutoFormatTest {
           Thread.interrupted();
         }
       }
+    }
+  }
+
+  @Test
+  void theDepthLimitCountsTheFormatEnvelopeTheRecordArrivesIn() throws Exception {
+    // The envelope adds two levels, and the pipeline walks the envelope
+    byte[] input = (deepJson(126) + "\n" + deepJson(127) + "\n").getBytes(StandardCharsets.UTF_8);
+    try (var cursor =
+        decoder(AutoFormatCursor.Unit.FILE)
+            .open(ByteInput.ofBytes(input), new DecodeLimits(1 << 20, 1 << 20))) {
+      assertInstanceOf(DecodeOutcome.Decoded.class, cursor.next());
+      var failed = assertInstanceOf(DecodeOutcome.Failed.class, cursor.next());
+      assertInstanceOf(NestingDepth.RecordTooDeepException.class, failed.error());
+      assertEquals(false, failed.terminal());
     }
   }
 }

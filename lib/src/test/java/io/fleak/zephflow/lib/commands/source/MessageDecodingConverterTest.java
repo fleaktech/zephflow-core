@@ -13,8 +13,13 @@
  */
 package io.fleak.zephflow.lib.commands.source;
 
+import static io.fleak.zephflow.lib.TestUtils.deepJson;
+import static io.fleak.zephflow.lib.TestUtils.onGridStack;
 import static io.fleak.zephflow.lib.utils.MiscUtils.FIELD_NAME_RAW;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyMap;
@@ -47,6 +52,7 @@ import io.fleak.zephflow.lib.serdes.decode.config.ParquetFormatConfig;
 import io.fleak.zephflow.lib.serdes.decode.config.ProtobufFormatConfig;
 import io.fleak.zephflow.lib.serdes.decode.config.TextFormatConfig;
 import io.fleak.zephflow.lib.utils.BoundedLogCapture;
+import io.fleak.zephflow.lib.utils.NestingDepth;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -816,5 +822,28 @@ class MessageDecodingConverterTest {
       gzip.write(text.getBytes(StandardCharsets.UTF_8));
     }
     return out.toByteArray();
+  }
+
+  @Test
+  void aMessageNestedDeeperThan128LevelsFailsToDecodeAndSaysWhy() {
+    ConvertedResult<SerializedEvent> result = convert(JSON_OBJECT, message(deepJson(129)));
+
+    Failure failure = Failure.of(result);
+    assertInstanceOf(NestingDepth.RecordTooDeepException.class, failure.cause());
+    assertEquals(
+        "MALFORMED json message: RecordTooDeepException",
+        failure.dlqText().lines().findFirst().orElseThrow());
+    verify(failures).increase(Map.of());
+    verify(inputCount, never()).increase(anyLong(), anyMap());
+  }
+
+  @Test
+  void aMessageAsDeepAsTheTicketsFailsToDecodeOnTheGridStack() throws Throwable {
+    SerializedEvent message = message(deepJson(990));
+
+    ConvertedResult<SerializedEvent> result = onGridStack(() -> convert(JSON_OBJECT, message));
+
+    assertNotNull(Failure.of(result).cause());
+    verify(inputCount, never()).increase(anyLong(), anyMap());
   }
 }

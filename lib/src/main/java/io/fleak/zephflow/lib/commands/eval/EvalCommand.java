@@ -176,6 +176,11 @@ public class EvalCommand extends ScalarCommand {
       } catch (Exception e) {
         evalContext.getErrorCounter().increase(tags);
         result.getFailureEvents().add(new ErrorOutput(event, e.getMessage()));
+      } catch (StackOverflowError e) {
+        // A record too deep for a recursive walk fails alone instead of ending the process
+        log.debug("Stack overflow at node {}", nodeId, e);
+        evalContext.getErrorCounter().increase(tags);
+        result.getFailureEvents().add(new ErrorOutput(event, STACK_OVERFLOW));
       } finally {
         if (runObserver != null) {
           observeResult(

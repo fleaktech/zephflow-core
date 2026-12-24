@@ -20,6 +20,9 @@ import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_TAG_SERVICE;
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.SourceEventAcceptor;
+import io.fleak.zephflow.api.structure.ArrayFleakData;
+import io.fleak.zephflow.api.structure.FleakData;
+import io.fleak.zephflow.api.structure.NumberPrimitiveFleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import io.fleak.zephflow.lib.utils.JsonUtils;
@@ -31,6 +34,8 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicReference;
 import org.testcontainers.utility.DockerImageName;
 
 public class TestUtils {
@@ -98,5 +103,51 @@ public class TestUtils {
           .map(JsonUtils::toJsonString)
           .forEach(System.out::println);
     }
+  }
+
+  /** The thread stack Grid gives ZephFlow; deep records overflow it first. */
+  public static final long GRID_STACK_BYTES = 1L << 20;
+
+  /** A JSON object whose field nests arrays so the record is {@code depth} containers deep. */
+  public static String deepJson(int depth) {
+    return "{\"d\":" + "[".repeat(depth - 1) + "1" + "]".repeat(depth - 1) + "}";
+  }
+
+  /**
+   * A record whose field nests arrays so it is {@code depth} containers deep, built without
+   * recursion so it can be deeper than any stack.
+   */
+  public static RecordFleakData deepRecord(int depth) {
+    FleakData value = new NumberPrimitiveFleakData(1L, NumberPrimitiveFleakData.NumberType.LONG);
+    for (int level = 1; level < depth; level++) {
+      value = new ArrayFleakData(new ArrayList<>(List.of(value)));
+    }
+    return new RecordFleakData(new HashMap<>(Map.of("d", value)));
+  }
+
+  /**
+   * Runs {@code body} on a thread with {@link #GRID_STACK_BYTES} of stack and rethrows its failure.
+   */
+  public static <T> T onGridStack(Callable<T> body) throws Throwable {
+    AtomicReference<T> result = new AtomicReference<>();
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    Thread thread =
+        new Thread(
+            null,
+            () -> {
+              try {
+                result.set(body.call());
+              } catch (Throwable t) {
+                failure.set(t);
+              }
+            },
+            "grid-stack",
+            GRID_STACK_BYTES);
+    thread.start();
+    thread.join();
+    if (failure.get() != null) {
+      throw failure.get();
+    }
+    return result.get();
   }
 }

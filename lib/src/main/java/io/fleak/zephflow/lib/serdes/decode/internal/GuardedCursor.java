@@ -14,12 +14,14 @@
 package io.fleak.zephflow.lib.serdes.decode.internal;
 
 import io.fleak.zephflow.lib.serdes.decode.DecodeOutcome;
+import io.fleak.zephflow.lib.serdes.decode.DecodeOutcome.Decoded;
 import io.fleak.zephflow.lib.serdes.decode.DecodeOutcome.Failed;
 import io.fleak.zephflow.lib.serdes.decode.DecodeOutcome.Oversized;
 import io.fleak.zephflow.lib.serdes.decode.ErrorKind;
 import io.fleak.zephflow.lib.serdes.decode.RawSpan;
 import io.fleak.zephflow.lib.serdes.decode.RecordCursor;
 import io.fleak.zephflow.lib.serdes.decode.SourceReadException;
+import io.fleak.zephflow.lib.utils.NestingDepth;
 
 /**
  * The one place that applies the classification rule. When the format throws, reaches the end, or
@@ -74,6 +76,15 @@ public final class GuardedCursor implements RecordCursor {
         if (flagged != null) {
           return flagged;
         }
+      }
+      if (outcome instanceof Decoded decoded && NestingDepth.exceedsMax(decoded.record())) {
+        return new Failed(
+            ErrorKind.MALFORMED,
+            EMPTY,
+            decoded.recordIndex(),
+            decoded.span(),
+            new NestingDepth.RecordTooDeepException(),
+            false);
       }
       return outcome;
     } catch (Exception e) {

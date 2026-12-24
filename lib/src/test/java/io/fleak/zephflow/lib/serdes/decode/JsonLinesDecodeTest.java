@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.serdes.decode;
 
+import static io.fleak.zephflow.lib.TestUtils.deepJson;
 import static io.fleak.zephflow.lib.serdes.decode.DecodeTestSupport.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
@@ -337,19 +338,21 @@ class JsonLinesDecodeTest {
   }
 
   @Test
-  void nestingDeeperThanJacksonAllowsIsMalformed() {
-    String deep = "{\"a\":" + "[".repeat(1001) + "]".repeat(1001) + "}";
+  void recordsNestedDeeperThan128LevelsAreMalformed() {
+    String limit = deepJson(128);
+    String deep = deepJson(129);
     assertEquals(
         List.of(
+            new Ok(json(limit), 1, new RawSpan(0, limit.length())),
             new Bad(
                 ErrorKind.MALFORMED,
-                deep,
-                1,
-                new RawSpan(0, deep.length()),
-                "StreamConstraintsException: Document nesting depth (1001) exceeds the maximum allowed"
-                    + " (1000, from `StreamReadConstraints.getMaxNestingDepth()`)",
-                false)),
-        decode(LINES, utf8(deep)));
+                "",
+                2,
+                new RawSpan(limit.length() + 1, deep.length()),
+                "RecordTooDeepException: record nests deeper than 128 levels",
+                false),
+            new Ok(json("{\"a\":1}"), 3, new RawSpan(limit.length() + deep.length() + 2, 7))),
+        decode(LINES, utf8(limit + "\n" + deep + "\n{\"a\":1}")));
   }
 
   @Test
