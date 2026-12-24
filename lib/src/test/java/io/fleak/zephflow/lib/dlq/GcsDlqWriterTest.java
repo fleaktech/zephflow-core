@@ -91,6 +91,7 @@ public class GcsDlqWriterTest {
             keyPrefix,
             "dead-letters",
             "deadletter",
+            new NoopFleakCounter(),
             new NoopFleakCounter());
   }
 
@@ -108,7 +109,8 @@ public class GcsDlqWriterTest {
             keyPrefix,
             "raw-data-samples",
             "sample",
-            new NoopFleakCounter());
+            new NoopFleakCounter(),
+            null);
   }
 
   @AfterEach

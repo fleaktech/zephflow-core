@@ -14,6 +14,7 @@
 package io.fleak.zephflow.lib.dlq;
 
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN;
+import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_NAME_SINK_WRITE_FAILURE_COUNT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -86,6 +87,8 @@ class S3DlqWriterCertificateAuthorityTest {
     store = new HttpsObjectStore(STORE_AUTHORITY.serverContext());
     when(metricClientProvider.counter(METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN, Map.of()))
         .thenReturn(unwrittenDeadLetterCounter);
+    when(metricClientProvider.counter(METRIC_NAME_SINK_WRITE_FAILURE_COUNT, Map.of()))
+        .thenReturn(mock(FleakCounter.class));
   }
 
   @AfterEach

@@ -96,9 +96,14 @@ class DlqWriterWiringTest {
     }
     try {
       assertEquals(1, createdWriters.size());
-      createdWriters
-          .getFirst()
-          .writeToDlq(1L, new SerializedEvent(null, "a".getBytes(), Map.of()), "error", "node");
+      DlqWriter writer = createdWriters.getFirst();
+      writer.allowDropping();
+      writer.writeToDlq(1L, new SerializedEvent(null, "a".getBytes(), Map.of()), "error", "node");
+      Map<Map<String, String>, Long> failedWrites = new HashMap<>();
+      metrics
+          .totals(METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN)
+          .forEach((tags, records) -> failedWrites.put(tags, 3 * records));
+      assertEquals(failedWrites, metrics.totals(METRIC_NAME_SINK_WRITE_FAILURE_COUNT));
       return metrics.totals(METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN);
     } finally {
       command.terminate();

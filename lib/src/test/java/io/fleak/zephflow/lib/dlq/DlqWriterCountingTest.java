@@ -14,8 +14,11 @@
 package io.fleak.zephflow.lib.dlq;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -36,6 +39,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 class DlqWriterCountingTest {
 
   private final FleakCounter unwrittenDeadLetterCounter = mock(FleakCounter.class);
+  private final FleakCounter failedWriteCounter = mock(FleakCounter.class);
 
   @Test
   void deadLettersThatCannotBeSerializedAreCountedAndNotUploaded() {
@@ -50,6 +54,7 @@ class DlqWriterCountingTest {
             "dead-letters",
             "deadletter",
             unwrittenDeadLetterCounter,
+            failedWriteCounter,
             S3DlqWriter.STORAGE_UPLOADS);
 
     writer.doWrite(new DeadLetter(1L, null, null, null, null, null));
@@ -59,7 +64,7 @@ class DlqWriterCountingTest {
   }
 
   @Test
-  void aGcsUploadThatKeepsFailingIsCounted() {
+  void aStoreThatStaysDownFailsTheWriteAtTheLimitAndEveryOneAfterIt() {
     Storage storage = mock(Storage.class);
     when(storage.create(any(BlobInfo.class), any(byte[].class)))
         .thenThrow(new StorageException(503, "unavailable"));
@@ -72,11 +77,27 @@ class DlqWriterCountingTest {
             "prefix",
             "dead-letters",
             "deadletter",
-            unwrittenDeadLetterCounter);
+            unwrittenDeadLetterCounter,
+            failedWriteCounter);
+    writer.limitRetries(Duration.ofSeconds(2));
+    SerializedEvent event = new SerializedEvent(null, "a".getBytes(), Map.of());
 
-    writer.writeToDlq(1L, new SerializedEvent(null, "a".getBytes(), Map.of()), "error", "node-1");
+    DeadLetterNotStoredException failure =
+        assertThrows(
+            DeadLetterNotStoredException.class,
+            () -> writer.writeToDlq(1L, event, "error", "node-1"));
 
+    assertTrue(
+        failure.getMessage().startsWith("Dead letters could not be written to gs://dlq within"),
+        failure.getMessage());
+    assertTrue(failure.getMessage().contains("status 503"), failure.getMessage());
+    verify(failedWriteCounter).increase(2, Map.of());
     verify(unwrittenDeadLetterCounter).increase(1, Map.of());
+
+    assertThrows(DeadLetterNotStoredException.class, writer::flush);
+    assertThrows(
+        DeadLetterNotStoredException.class, () -> writer.writeToDlq(2L, event, "error", "node-1"));
+    verify(storage, times(2)).create(any(BlobInfo.class), any(byte[].class));
   }
 
   @Test

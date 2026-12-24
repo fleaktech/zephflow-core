@@ -26,17 +26,20 @@ import io.fleak.zephflow.lib.deadletter.DeadLetter;
 import io.fleak.zephflow.lib.gcp.GcsClientFactory;
 import io.fleak.zephflow.lib.utils.BufferedWriter;
 import java.io.IOException;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
 public class GcsDlqWriter extends DlqWriter {
   private static final int MAX_RETRIES = 3;
+  private static final Duration CLOSE_DEADLINE = Duration.ofSeconds(30);
   private static final String DEFAULT_PATH_SEGMENT = "dead-letters";
   private static final String DEFAULT_FILE_PREFIX = "deadletter";
 
@@ -48,11 +51,14 @@ public class GcsDlqWriter extends DlqWriter {
   private final String filePrefix;
   private final DeadLetterCommiterSerializer serializer;
   private final FleakCounter unwrittenDeadLetterCounter;
+  // Null for samples, which may be dropped
+  private final DeadLetterRetry retry;
 
   public static GcsDlqWriter createGcsDlqWriter(
       JobContext.GcsDlqConfig gcsDlqConfig,
       String keyPrefix,
-      FleakCounter unwrittenDeadLetterCounter) {
+      FleakCounter unwrittenDeadLetterCounter,
+      FleakCounter failedWriteCounter) {
     return createWriter(
         gcsDlqConfig.getServiceAccountJson(),
         gcsDlqConfig.getBucket(),
@@ -61,7 +67,8 @@ public class GcsDlqWriter extends DlqWriter {
         keyPrefix,
         DEFAULT_PATH_SEGMENT,
         DEFAULT_FILE_PREFIX,
-        unwrittenDeadLetterCounter);
+        unwrittenDeadLetterCounter,
+        Objects.requireNonNull(failedWriteCounter));
   }
 
   public static GcsDlqWriter createGcsSampleWriter(
@@ -74,7 +81,8 @@ public class GcsDlqWriter extends DlqWriter {
         keyPrefix,
         "raw-data-samples",
         "sample",
-        new NoopFleakCounter());
+        new NoopFleakCounter(),
+        null);
   }
 
   private static GcsDlqWriter createWriter(
@@ -85,7 +93,8 @@ public class GcsDlqWriter extends DlqWriter {
       String keyPrefix,
       String pathSegment,
       String filePrefix,
-      FleakCounter unwrittenDeadLetterCounter) {
+      FleakCounter unwrittenDeadLetterCounter,
+      FleakCounter failedWriteCounter) {
     Preconditions.checkArgument(
         batchSize > 0, "batchSize must be positive but provided %d", batchSize);
     Preconditions.checkArgument(
@@ -101,9 +110,11 @@ public class GcsDlqWriter extends DlqWriter {
         keyPrefix,
         pathSegment,
         filePrefix,
-        unwrittenDeadLetterCounter);
+        unwrittenDeadLetterCounter,
+        failedWriteCounter);
   }
 
+  /** Without a {@code failedWriteCounter} the writer is for samples, which may be dropped. */
   @VisibleForTesting
   GcsDlqWriter(
       Storage storage,
@@ -113,7 +124,8 @@ public class GcsDlqWriter extends DlqWriter {
       String keyPrefix,
       String pathSegment,
       String filePrefix,
-      FleakCounter unwrittenDeadLetterCounter) {
+      FleakCounter unwrittenDeadLetterCounter,
+      FleakCounter failedWriteCounter) {
     this.storage = storage;
     this.bucketName = bucketName;
     this.keyPrefix = sanitizeKeyPrefix(keyPrefix);
@@ -121,9 +133,16 @@ public class GcsDlqWriter extends DlqWriter {
     this.filePrefix = filePrefix;
     this.serializer = new DeadLetterCommiterSerializer();
     this.unwrittenDeadLetterCounter = unwrittenDeadLetterCounter;
+    this.retry =
+        failedWriteCounter == null
+            ? null
+            : new DeadLetterRetry("gs://" + bucketName, MAX_RETRIES + 1, failedWriteCounter);
     this.bufferedWriter =
         new BufferedWriter<>(
-            batchSize, flushIntervalMillis, this::uploadToGcs, "gcs-" + pathSegment + "-flusher");
+            batchSize,
+            flushIntervalMillis,
+            retry == null ? this::uploadToGcs : retry.guard(this::uploadToGcs),
+            "gcs-" + pathSegment + "-flusher");
   }
 
   @Override
@@ -134,15 +153,48 @@ public class GcsDlqWriter extends DlqWriter {
   @Override
   protected void doWrite(DeadLetter deadLetter) {
     bufferedWriter.write(deadLetter);
+    throwIfGivenUp();
   }
 
   @Override
   public void flush() {
     bufferedWriter.flush();
+    throwIfGivenUp();
+  }
+
+  /** The buffer logs what its flush handler throws, so a failed upload is reported here. */
+  private void throwIfGivenUp() {
+    if (retry != null) {
+      retry.throwIfGivenUp();
+    }
+  }
+
+  @Override
+  public void limitRetries(Duration limit) {
+    if (retry != null) {
+      retry.limitTo(limit);
+    }
+  }
+
+  @Override
+  public void allowDropping() {
+    if (retry != null) {
+      retry.allowDropping();
+    }
+  }
+
+  @Override
+  public void stopRetrying() {
+    if (retry != null) {
+      retry.stop();
+    }
   }
 
   @Override
   public void close() {
+    if (retry != null) {
+      retry.close(CLOSE_DEADLINE);
+    }
     bufferedWriter.close();
     try {
       storage.close();
@@ -185,16 +237,20 @@ public class GcsDlqWriter extends DlqWriter {
 
     String objectName = generateObjectKey(timestamp, batch.size());
     try {
-      uploadToGcsWithRetry(data, objectName);
+      if (retry == null) {
+        uploadToGcsWithRetry(data, objectName);
+      } else {
+        retry.untilStored(objectName, timeLeft -> upload(data, objectName));
+      }
       log.info("Uploaded {} records to gs://{}/{}", batch.size(), bucketName, objectName);
     } catch (Exception e) {
       unwrittenDeadLetterCounter.increase(batch.size(), Map.of());
       log.error(
-          "Dropped {} {} records, object {} not written: {}",
+          "{} {} records not written, object {}: {}",
           batch.size(),
           pathSegment,
           objectName,
-          describeFailure(e));
+          e instanceof DeadLetterNotStoredException ? e.getMessage() : describeFailure(e));
     }
   }
 
@@ -220,12 +276,15 @@ public class GcsDlqWriter extends DlqWriter {
     return timePath;
   }
 
+  private void upload(byte[] data, String objectName) {
+    storage.create(BlobInfo.newBuilder(bucketName, objectName).build(), data);
+  }
+
   private void uploadToGcsWithRetry(byte[] data, String objectName) {
     int attempt = 0;
     while (true) {
       try {
-        BlobInfo blobInfo = BlobInfo.newBuilder(bucketName, objectName).build();
-        storage.create(blobInfo, data);
+        upload(data, objectName);
         return;
       } catch (Exception e) {
         if (attempt >= MAX_RETRIES) {

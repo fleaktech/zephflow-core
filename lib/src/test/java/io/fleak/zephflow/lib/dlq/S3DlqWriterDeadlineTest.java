@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.dlq;
 
 import static io.fleak.zephflow.lib.dlq.S3DlqWriterHungStoreTest.event;
 import static io.fleak.zephflow.lib.dlq.S3DlqWriterHungStoreTest.writer;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -29,21 +30,24 @@ class S3DlqWriterDeadlineTest {
   private final FleakCounter unwrittenDeadLetterCounter = mock(FleakCounter.class);
 
   @Test
-  void givesUpATenMegabyteBatchOnAStoreThatNeverAnswersWithinNinetySeconds() throws Exception {
+  void anAttemptOnAStoreThatNeverAnswersEndsSoTheRetryLimitHolds() throws Exception {
     try (HungS3Server store = new HungS3Server();
         DlqWriter writer = writer(store.endpoint(), 1, unwrittenDeadLetterCounter)) {
       writer.open();
+      writer.limitRetries(Duration.ofSeconds(20));
       long elapsedMillis =
           assertTimeoutPreemptively(
-              Duration.ofSeconds(150),
+              Duration.ofSeconds(60),
               () -> {
                 long start = System.nanoTime();
-                writer.writeToDlq(1L, event(new byte[10_000_000]), "error", "node-1");
+                assertThrows(
+                    DeadLetterNotStoredException.class,
+                    () -> writer.writeToDlq(1L, event(new byte[10_000_000]), "error", "node-1"));
                 return Duration.ofNanos(System.nanoTime() - start).toMillis();
               });
 
       assertTrue(store.receivedRequest(), "The client never sent a request to the silent store");
-      assertTrue(elapsedMillis < 90_000, "gave up after " + elapsedMillis + " ms");
+      assertTrue(elapsedMillis < 40_000, "gave up after " + elapsedMillis + " ms");
       verify(unwrittenDeadLetterCounter).increase(1, Map.of());
     }
   }

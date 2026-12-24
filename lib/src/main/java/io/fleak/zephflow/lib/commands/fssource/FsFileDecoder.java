@@ -34,6 +34,7 @@ import io.fleak.zephflow.lib.commands.fssource.FsFileAccess.Streamed;
 import io.fleak.zephflow.lib.commands.fssource.FsFileAccess.TooLarge;
 import io.fleak.zephflow.lib.commands.fssource.api.FileEntry;
 import io.fleak.zephflow.lib.commands.source.BatchEmittingConverter.Emitter;
+import io.fleak.zephflow.lib.dlq.DeadLetterNotStoredException;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import io.fleak.zephflow.lib.serdes.decode.ByteInput;
@@ -146,6 +147,8 @@ final class FsFileDecoder {
       try (RecordCursor cursor = decoder.open(input, limits)) {
         DecodeOutcome outcome;
         while ((outcome = cursor.next()) != null && run.visit(outcome)) {}
+      } catch (DeadLetterNotStoredException e) {
+        throw e;
       } catch (Exception e) {
         run.readFailed(e);
       }

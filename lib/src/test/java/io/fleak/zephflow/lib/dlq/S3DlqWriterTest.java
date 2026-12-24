@@ -327,7 +327,9 @@ public class S3DlqWriterTest {
             .s3EndpointOverride(minioContainer.getS3URL())
             .build();
 
-    dlqWriter = S3DlqWriter.createS3DlqWriter(config, TEST_KEY_PREFIX, new NoopFleakCounter());
+    dlqWriter =
+        S3DlqWriter.createS3DlqWriter(
+            config, TEST_KEY_PREFIX, new NoopFleakCounter(), new NoopFleakCounter());
     dlqWriter.s3Client.createBucket(b -> b.bucket(BUCKET_NAME));
 
     writeDeadLetters(1);

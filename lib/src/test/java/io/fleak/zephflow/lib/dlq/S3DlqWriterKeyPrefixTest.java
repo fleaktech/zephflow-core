@@ -33,6 +33,7 @@ class S3DlqWriterKeyPrefixTest {
         "dead-letters",
         "deadletter",
         new NoopFleakCounter(),
+        new NoopFleakCounter(),
         S3DlqWriter.AWS_UPLOADS);
   }
 

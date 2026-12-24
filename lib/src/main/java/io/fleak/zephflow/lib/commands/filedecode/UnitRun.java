@@ -25,6 +25,7 @@ import io.fleak.zephflow.lib.commands.NodeExecutionException.FailedRecord;
 import io.fleak.zephflow.lib.commands.filedecode.DlqTexts.OversizedText;
 import io.fleak.zephflow.lib.commands.source.BatchEmittingConverter.Emitter;
 import io.fleak.zephflow.lib.commands.source.RecordJsonEncoder;
+import io.fleak.zephflow.lib.dlq.DeadLetterNotStoredException;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import io.fleak.zephflow.lib.serdes.decode.DecodeOutcome;
@@ -557,6 +558,9 @@ public final class UnitRun {
       if (emitter.stopped()) {
         log.debug("failed to write a DLQ entry after the stop", e);
         return;
+      }
+      if (e instanceof DeadLetterNotStoredException) {
+        throw e;
       }
       List<String> lines = text.lines().toList();
       log.error(
