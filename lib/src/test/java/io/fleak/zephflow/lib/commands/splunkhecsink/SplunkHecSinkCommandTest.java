@@ -59,6 +59,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
@@ -126,8 +127,62 @@ class SplunkHecSinkCommandTest {
     List<Integer> sizes = List.copyOf(eventsPerRequest);
     assertEquals(1200, sizes.stream().mapToInt(Integer::intValue).sum());
     assertTrue(sizes.stream().allMatch(n -> n <= 500), "request over batchSize: " + sizes);
-    long timerTicks = 1 + elapsedMs / SplunkHecSinkCommand.FLUSH_INTERVAL_MS;
+    long timerTicks = 1 + elapsedMs / SplunkHecSinkDto.DEFAULT_FLUSH_INTERVAL_MILLIS;
     assertTrue(sizes.size() <= 3 + timerTicks, "too many requests: " + sizes);
+  }
+
+  @Test
+  void flushIntervalMillis_sendsAPartialBatchWithoutWaitingForTheDefault() throws Exception {
+    Semaphore received = new Semaphore(0);
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/services/collector/event",
+        exchange -> {
+          exchange.getRequestBody().readAllBytes();
+          byte[] out = "{\"text\":\"Success\",\"code\":0}".getBytes(StandardCharsets.UTF_8);
+          exchange.sendResponseHeaders(200, out.length);
+          try (OutputStream os = exchange.getResponseBody()) {
+            os.write(out);
+          }
+          received.release();
+        });
+    server.start();
+
+    JobContext jobContext =
+        JobContext.builder()
+            .metricTags(TestUtils.JOB_CONTEXT.getMetricTags())
+            .otherProperties(
+                new HashMap<>(Map.of("hec_token", new HashMap<>(Map.of("key", "abcd-1234")))))
+            .build();
+    SplunkHecSinkCommand command =
+        (SplunkHecSinkCommand)
+            new SplunkHecSinkCommandFactory().createCommand("splunkNode", jobContext);
+    command.parseAndValidateArg(
+        Map.of(
+            "hecUrl",
+            "http://127.0.0.1:" + server.getAddress().getPort() + "/services/collector/event",
+            "credentialId",
+            "hec_token",
+            "flushIntervalMillis",
+            200,
+            "encoding",
+            Map.of("format", Map.of("type", "json", "mode", "object"))));
+
+    try {
+      command.initialize(new MetricClientProvider.NoopMetricClientProvider());
+      // the timer first fires within a second at any interval, so only the second event waits for
+      // it
+      for (String seq : List.of("1", "2")) {
+        command.writeToSink(
+            List.of(new RecordFleakData(Map.of("seq", new StringPrimitiveFleakData(seq)))),
+            "test_user",
+            command.getExecutionContext());
+        assertTrue(received.tryAcquire(5, TimeUnit.SECONDS), "event " + seq + " was not sent");
+      }
+    } finally {
+      command.terminate();
+      server.stop(0);
+    }
   }
 
   @Test
