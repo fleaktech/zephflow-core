@@ -22,6 +22,21 @@ import queue_history
 
 WORKER_SHUTDOWN_SECONDS = 10
 
+PR_PRIORITY = {
+    # Overlap local I/O and retries with the image downloads.
+    'io.fleak.zephflow.lib.commands.jdbcsource.JdbcConnectionsLoginTimeoutTest': 0,
+    'io.fleak.zephflow.lib.commands.fssource.FsSourceCommandSkipRetryTest': 0,
+    'io.fleak.zephflow.lib.commands.fssource.FsSourceCommandResumeTest': 0,
+    'io.fleak.zephflow.lib.metric.SplunkMetricSenderTest': 0,
+    'io.fleak.zephflow.lib.commands.splunksource.SplunkSourceFetcherTest': 0,
+    # Start Testcontainers on shorter tests before long cases like S3 store and forward.
+    'io.fleak.zephflow.lib.commands.azureeventhub.AzureEventHubIntegrationTest': 1,
+    'io.fleak.zephflow.lib.commands.activemqsource.ActiveMqSourceArtemisDeliveryTest': 1,
+    'io.fleak.zephflow.lib.dlq.S3DlqWriterStorageTest': 1,
+    'io.fleak.zephflow.lib.commands.s3.BatchS3FlusherDeliveryTest': 1,
+    'io.fleak.zephflow.lib.commands.jdbcsink.JdbcSinkFlusherHungDatabaseTest': 1,
+}
+
 
 class QueueInterrupted(Exception):
     """Cancellation must not be swallowed as an interrupted selector system call."""
@@ -36,8 +51,9 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def ordered_classes(classes, durations):
-    return sorted(classes, key=lambda name: (name in durations, -durations.get(name, 0), name))
+def ordered_classes(classes, durations, pr=False):
+    return sorted(classes, key=lambda name: (
+        PR_PRIORITY.get(name, 2) if pr else 0, name in durations, -durations.get(name, 0), name))
 
 
 def load_durations(path):
@@ -395,7 +411,7 @@ def execute(configuration):
         history = None
     if history:
         durations = queue_history.estimates(history, configuration, classes, durations)
-    classes = ordered_classes(classes, durations)
+    classes = ordered_classes(classes, durations, pr=bool(history))
     (directory / 'order.json').write_text(json.dumps(classes, indent=2))
     emit('starting', task=configuration['task'], workers=configuration['workers'],
          max_heap=configuration['max_heap'], classes=len(classes), directory=str(directory))

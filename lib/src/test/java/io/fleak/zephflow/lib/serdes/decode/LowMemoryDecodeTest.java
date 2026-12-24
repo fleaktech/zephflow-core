@@ -189,7 +189,7 @@ class LowMemoryDecodeTest {
 
   @Test
   void hugeSingleLineIsOversizedAndTheNextLineStillDecodes() {
-    InputStream input = generated(TARGET_BYTES / 1000, i -> "x".repeat(1000), "", "\n{\"ok\":1}\n");
+    InputStream input = repeated(TARGET_BYTES / 1000, "x".repeat(1000), "", "\n{\"ok\":1}\n");
     assertEquals(
         Map.of("Oversized", 1L, "Decoded", 1L),
         count(decoder("{\"format\":{\"type\":\"json\",\"mode\":\"lines\"}}"), input, LIMITS));
@@ -198,7 +198,7 @@ class LowMemoryDecodeTest {
   @Test
   void hugeArrayElementIsOversized() {
     InputStream input =
-        generated(TARGET_BYTES / 1000, i -> "x".repeat(1000), "[{\"ok\":1},{\"s\":\"", "\"}]");
+        repeated(TARGET_BYTES / 1000, "x".repeat(1000), "[{\"ok\":1},{\"s\":\"", "\"}]");
     assertEquals(
         Map.of("Decoded", 1L, "Oversized", 1L),
         count(decoder("{\"format\":{\"type\":\"json\",\"mode\":\"array\"}}"), input, LIMITS));
@@ -206,7 +206,7 @@ class LowMemoryDecodeTest {
 
   @Test
   void hugeDocumentIsOversized() {
-    InputStream input = generated(TARGET_BYTES / 1000, i -> "x".repeat(1000), "{\"s\":\"", "\"}");
+    InputStream input = repeated(TARGET_BYTES / 1000, "x".repeat(1000), "{\"s\":\"", "\"}");
     assertEquals(
         Map.of("Oversized", 1L),
         count(decoder("{\"format\":{\"type\":\"json\",\"mode\":\"object\"}}"), input, LIMITS));
@@ -222,7 +222,7 @@ class LowMemoryDecodeTest {
   @Test
   void hugeMultilineEventIsOversizedAndTheNextEventStillDecodes() {
     InputStream input =
-        generated(TARGET_BYTES / 1000, i -> "\t" + "x".repeat(999) + "\n", "start\n", "next\n");
+        repeated(TARGET_BYTES / 1000, "\t" + "x".repeat(999) + "\n", "start\n", "next\n");
     assertEquals(Map.of("Oversized", 1L, "Decoded", 1L), count(decoder(MULTILINE), input, LIMITS));
   }
 
@@ -388,7 +388,7 @@ class LowMemoryDecodeTest {
             Collections.enumeration(
                 List.of(
                     new ByteArrayInputStream(concat(header, hugeHead.toByteArray())),
-                    generated(hugeSize / 1000, i -> "x".repeat(1000), "", ""),
+                    repeated(hugeSize / 1000, "x".repeat(1000), "", ""),
                     new ByteArrayInputStream(concat(sync, avroBlock(sync, 0, 1))))));
     assertEquals(
         Map.of("Oversized", 1L, "Decoded", 1L),
@@ -451,7 +451,7 @@ class LowMemoryDecodeTest {
       InputStream bomb =
           new SequenceInputStream(
               new ByteArrayInputStream(prefix.toByteArray()),
-              generated(length / 1024, i -> "x".repeat(1024), "", ""));
+              repeated(length / 1024, "x".repeat(1024), "", ""));
       byte[] small = avroRecords(0, 1);
       InputStream input =
           new ByteArrayInputStream(
@@ -566,7 +566,7 @@ class LowMemoryDecodeTest {
             Collections.enumeration(
                 List.of(
                     new ByteArrayInputStream(head.toByteArray()),
-                    generated(length / 1000, i -> "x".repeat(1000), "", ""),
+                    repeated(length / 1000, "x".repeat(1000), "", ""),
                     new ByteArrayInputStream(protobufMessage("ok")))));
     assertEquals(
         Map.of("Oversized", 1L, "Decoded", 1L), count(decoder(protobufConfig()), input, LIMITS));
@@ -643,7 +643,7 @@ class LowMemoryDecodeTest {
         suffix.getBytes(charset));
   }
 
-  private static InputStream repeated(long count, String item, String prefix, String suffix) {
+  static InputStream repeated(long count, String item, String prefix, String suffix) {
     byte[] bytes = item.getBytes(StandardCharsets.UTF_8);
     return generatedBytes(
         count,
