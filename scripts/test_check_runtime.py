@@ -79,6 +79,21 @@ def fixture_command(scenario):
 
 
 class QueueHistoryTest(unittest.TestCase):
+    def test_pr_starts_local_work_then_shorter_container_tests_from_selected_classes(self):
+        prefix = 'io.fleak.zephflow.lib.'
+        local = [prefix + 'metric.SplunkMetricSenderTest',
+                 prefix + 'commands.fssource.FsSourceCommandResumeTest']
+        containers = [prefix + 'dlq.S3DlqWriterStorageTest',
+                      prefix + 'commands.s3.BatchS3FlusherDeliveryTest']
+        times = {local[0]: 10, local[1]: 15, containers[0]: 20, containers[1]: 25,
+                 'Long': 50, 'Short': 5}
+        self.assertEqual(['Long', *reversed(containers), *reversed(local), 'Short'],
+                         test_queue.ordered_classes(list(times), times))
+        for first, second in [(local, containers), (local, []), ([], containers), ([], [])]:
+            order = test_queue.ordered_classes(['Short', *second, 'Long', *first], times, pr=True)
+            self.assertEqual([*reversed(first), *reversed(second), 'Long', 'Short'], order)
+        self.assertCountEqual([0] * 5 + [1] * 5, test_queue.PR_PRIORITY.values())
+
     def setUp(self):
         # Keep simulated cache hits and misses out of the real PR queue log.
         stack = contextlib.ExitStack()

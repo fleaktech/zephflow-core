@@ -47,7 +47,7 @@ class StructuredLowMemoryDecodeTest {
   @Test
   void hugeCsvFieldIsOversizedAndTheNextRowStillDecodes() {
     InputStream input =
-        generated(TARGET_BYTES / 1000, i -> "x".repeat(1000), "id,pad\n1,\"", "\"\n2,ok\n");
+        repeated(TARGET_BYTES / 1000, "x".repeat(1000), "id,pad\n1,\"", "\"\n2,ok\n");
     assertEquals(
         Map.of("Oversized", 1L, "Decoded", 1L),
         count(decoder("{\"format\":{\"type\":\"csv\"}}"), input, LIMITS));
@@ -68,9 +68,9 @@ class StructuredLowMemoryDecodeTest {
   @Test
   void hugeXmlElementIsOversized() {
     InputStream input =
-        generated(
+        repeated(
             TARGET_BYTES / 1000,
-            i -> "x".repeat(1000),
+            "x".repeat(1000),
             "<Events><Event>1</Event><Event>",
             "</Event></Events>");
     assertEquals(Map.of("Decoded", 1L, "Oversized", 1L), count(decoder(XML_EVENTS), input, LIMITS));
@@ -85,8 +85,7 @@ class StructuredLowMemoryDecodeTest {
 
   @Test
   void hugeYamlDocumentIsOversized() {
-    InputStream input =
-        generated(TARGET_BYTES / 1000, i -> "x".repeat(1000), "a: 1\n---\nb: ", "\n");
+    InputStream input = repeated(TARGET_BYTES / 1000, "x".repeat(1000), "a: 1\n---\nb: ", "\n");
     assertEquals(Map.of("Decoded", 1L, "Oversized", 1L), count(decoder(YAML_MULTI), input, LIMITS));
   }
 }
