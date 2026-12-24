@@ -32,6 +32,7 @@ class GcsDlqWriterKeyPrefixTest {
         keyPrefix,
         "dead-letters",
         "deadletter",
+        new NoopFleakCounter(),
         new NoopFleakCounter());
   }
 

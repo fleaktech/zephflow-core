@@ -14,12 +14,14 @@
 package io.fleak.zephflow.lib.commands.parser;
 
 import static io.fleak.zephflow.lib.TestUtils.JOB_CONTEXT;
+import static io.fleak.zephflow.lib.TestUtils.deepJson;
 import static io.fleak.zephflow.lib.utils.JsonUtils.fromJsonBytes;
 import static io.fleak.zephflow.lib.utils.MiscUtils.FIELD_NAME_RAW;
 import static org.junit.jupiter.api.Assertions.*;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
@@ -149,5 +151,31 @@ class ParserCommandTest {
   /** The object as a record, as JSON_OBJECT read it. */
   private static RecordFleakData jsonObject(byte[] bytes) {
     return JsonUtils.fromJsonPayload(fromJsonBytes(bytes, new TypeReference<ObjectNode>() {}));
+  }
+
+  @Test
+  void parsedJsonNestedDeeperThan128LevelsFailsOnlyItsEvent() throws Exception {
+    var command = (ParserCommand) new ParserCommandFactory().createCommand("parse", JOB_CONTEXT);
+    command.parseAndValidateArg(
+        Map.of(
+            "targetField",
+            "message",
+            "targetFieldPath",
+            List.of("message"),
+            "extractionConfig",
+            Map.of("type", "json", "outputFieldName", "parsed")));
+    command.initialize(new MetricClientProvider.NoopMetricClientProvider());
+    var context = command.getExecutionContext();
+    try {
+      var limit = (RecordFleakData) FleakData.wrap(Map.of("message", deepJson(127)));
+      var deep = (RecordFleakData) FleakData.wrap(Map.of("message", deepJson(128)));
+      var result = command.process(List.of(deep, limit), "test_user", context);
+      assertEquals(1, result.getOutput().size());
+      assertEquals(
+          List.of("record nests deeper than 128 levels"),
+          result.getFailureEvents().stream().map(ErrorOutput::errorMessage).toList());
+    } finally {
+      context.close();
+    }
   }
 }

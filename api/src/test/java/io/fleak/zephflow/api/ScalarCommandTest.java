@@ -16,8 +16,12 @@ package io.fleak.zephflow.api;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import io.fleak.zephflow.api.ScalarCommand.ProcessResult;
+import io.fleak.zephflow.api.execution.RunObserver;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
@@ -27,7 +31,7 @@ import org.junit.jupiter.api.Test;
 
 class ScalarCommandTest {
 
-  /** Gives two records for "split", fails on "fail", and passes anything else on. */
+  /** Gives two records for "split", fails on "fail" and "overflow", and passes anything else on. */
   private static class Splitter extends ScalarCommand {
     Splitter() {
       super("node", null, null, null);
@@ -53,6 +57,9 @@ class ScalarCommandTest {
       Object kind = event.unwrap().get("kind");
       if ("fail".equals(kind)) {
         throw new IllegalArgumentException("failed");
+      }
+      if ("overflow".equals(kind)) {
+        throw new StackOverflowError();
       }
       return "split".equals(kind) ? List.of(event, event) : List.of(event);
     }
@@ -89,5 +96,34 @@ class ScalarCommandTest {
     ProcessResult result = new HoldingSplitter().process(List.of(record("keep")), "user", null);
 
     assertNull(result.getOutputCountsByInput());
+  }
+
+  @Test
+  void anEventThatOverflowsTheStackFailsAloneAndTheNextOneIsProcessed() {
+    RecordFleakData deep = record("overflow");
+    RecordFleakData keep = record("keep");
+
+    ProcessResult result = new Splitter().process(List.of(deep, keep), "user", null);
+
+    assertEquals(List.of(keep), result.getOutput());
+    assertEquals(
+        List.of(
+            new ErrorOutput(
+                deep, "processing overflowed the stack; the record may nest too deeply")),
+        result.getFailureEvents());
+    assertArrayEquals(new int[] {0, 1}, result.getOutputCountsByInput());
+  }
+
+  @Test
+  void anObserverSeesAnOverflowedEventAsFailed() {
+    RecordFleakData deep = record("overflow");
+    RunObserver observer = mock(RunObserver.class);
+    when(observer.enabled()).thenReturn(true);
+    Splitter command = new Splitter();
+    command.runObserver = observer;
+
+    command.process(List.of(deep), "user", null);
+
+    verify(observer).scalarResult("node", deep, List.of(), true);
   }
 }

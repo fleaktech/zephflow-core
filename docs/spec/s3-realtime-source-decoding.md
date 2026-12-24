@@ -48,7 +48,8 @@ only to such a converter, so every other source, including those outside this re
 exactly as before. On this path the raw-data sampler samples the records of each emitted batch,
 not the fetched messages (3.3), and the messages are handled one at a time: a message's objects
 are decoded and emitted, and the message is committed before the next one starts; the commit
-first waits until the message's DLQ entries are uploaded, so a crash cannot lose a message that is in neither the output nor the DLQ. Committing records the message
+first waits until the message's DLQ entries are uploaded, so a crash cannot lose a message that is in neither the output nor the DLQ. While the DLQ storage
+cannot be written, that wait goes on until the storage is back or the source stops. Committing records the message
 for deletion; it is deleted from SQS once the sinks have delivered its records (9). A
 notification the fetcher rejects (not an S3 notification, malformed, received more than
 `maxRetries` times) is deleted only after one DLQ upload that covers every rejected message of the

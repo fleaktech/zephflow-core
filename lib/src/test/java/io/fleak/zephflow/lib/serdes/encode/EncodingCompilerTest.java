@@ -13,12 +13,15 @@
  */
 package io.fleak.zephflow.lib.serdes.encode;
 
+import static io.fleak.zephflow.lib.TestUtils.deepJson;
+import static io.fleak.zephflow.lib.TestUtils.onGridStack;
 import static io.fleak.zephflow.lib.serdes.encode.EncodeTestSupport.*;
 import static io.fleak.zephflow.lib.utils.CompressionUtils.gunzip;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.fleak.zephflow.api.ConfigurationIssue;
 import io.fleak.zephflow.api.ConfigurationPath;
@@ -501,5 +504,12 @@ class EncodingCompilerTest {
 
   private static String csv(String options) {
     return format("{\"type\":\"csv\"" + options + "}");
+  }
+
+  @Test
+  void csvWritesARecordAtTheNestingLimitOnTheGridStack() throws Throwable {
+    RecordFleakData limit = json(deepJson(128));
+    RecordEncoder encoder = EncodingCompiler.recordEncoder(encoding(csv("")), KAFKA);
+    assertTrue(onGridStack(() -> encoder.encode(limit)).length > 0);
   }
 }

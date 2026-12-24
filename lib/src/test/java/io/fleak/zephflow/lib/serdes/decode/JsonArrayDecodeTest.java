@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.serdes.decode;
 
+import static io.fleak.zephflow.lib.TestUtils.deepJson;
 import static io.fleak.zephflow.lib.serdes.decode.DecodeTestSupport.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -233,5 +234,25 @@ class JsonArrayDecodeTest {
     assertEquals(
         List.of(new Ok(json("{\"a\":1}"), 1, new RawSpan(1, 7)), new Threw("SourceReadException")),
         decode(decoder(ARRAY), failingAt(input, 12), DecodeLimits.UNLIMITED));
+  }
+
+  @Test
+  void anElementNestedDeeperThan128LevelsFailsAloneAndTheNextElementsDecode() {
+    String deep = deepJson(129);
+    String limit = deepJson(128);
+    String input = "[" + deep + "," + limit + ",{\"x\":1}]";
+    int limitAt = deep.length() + 2;
+    assertEquals(
+        List.of(
+            new Bad(
+                ErrorKind.MALFORMED,
+                "",
+                1,
+                new RawSpan(1, deep.length()),
+                "RecordTooDeepException: record nests deeper than 128 levels",
+                false),
+            new Ok(json(limit), 2, new RawSpan(limitAt, limit.length())),
+            new Ok(json("{\"x\":1}"), 3, new RawSpan(limitAt + limit.length() + 1, 7))),
+        decode(ARRAY, utf8(input)));
   }
 }

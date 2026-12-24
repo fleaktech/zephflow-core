@@ -1,0 +1,7 @@
+{
+  "targetField": "message",
+  "extractionConfig": {
+    "type": "json",
+    "outputFieldName": "parsed"
+  }
+}

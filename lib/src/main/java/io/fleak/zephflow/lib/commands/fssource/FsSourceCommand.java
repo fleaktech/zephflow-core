@@ -35,6 +35,7 @@ import io.fleak.zephflow.lib.commands.fssource.util.PendingFileSelector;
 import io.fleak.zephflow.lib.commands.fssource.util.SourceIdHasher;
 import io.fleak.zephflow.lib.commands.source.BatchEmittingConverter.Emitter;
 import io.fleak.zephflow.lib.commands.source.SourcePause;
+import io.fleak.zephflow.lib.dlq.DeadLetterNotStoredException;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import java.time.Instant;
@@ -56,6 +57,7 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
   static final String SKIP_REASON_FILE_TOO_LARGE = "file_too_large";
 
   private volatile boolean terminated = false;
+  private volatile DlqWriter runningDlqWriter;
   private final SourcePause pause = new SourcePause();
 
   public FsSourceCommand(String nodeId, JobContext jobContext) {
@@ -255,6 +257,13 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
   public void execute(String user, SourceEventAcceptor eventAcceptor) throws Exception {
     FsSourceExecutionContext executionContext = (FsSourceExecutionContext) getExecutionContext();
     FsSourceDto.Config config = (FsSourceDto.Config) commandConfig;
+    if (executionContext.dlqWriter != null) {
+      executionContext.dlqWriter.limitRetries(DlqWriter.BATCH_RUN_RETRY_LIMIT);
+      runningDlqWriter = executionContext.dlqWriter;
+      if (terminated) {
+        runningDlqWriter.stopRetrying();
+      }
+    }
 
     List<Integer> ownedBuckets =
         Partitioner.ownedBuckets(executionContext.replicaIndex, executionContext.replicaCount);
@@ -382,7 +391,18 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
         FileEntry fileEntry = pending.entry();
         int bucket = bucketOf(pending);
 
-        FsFileDecoder.Result result = fileDecoder.decode(fileEntry, access, emitter);
+        FsFileDecoder.Result result;
+        try {
+          result = fileDecoder.decode(fileEntry, access, emitter);
+          // The file's dead letters are stored before the checkpoint passes it
+          if (executionContext.dlqWriter != null) {
+            executionContext.dlqWriter.flush();
+          }
+        } catch (DeadLetterNotStoredException e) {
+          if (!terminated) throw e;
+          log.warn("fs_source stopped; the file in hand is read again: {}", e.getMessage());
+          break;
+        }
         switch (result) {
           case TOO_LARGE -> {
             // A retry would find the same file over the same cap, so it is done, not retried.
@@ -411,10 +431,6 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
                     pending.timestamp(),
                     ceilingByBucket.getOrDefault(bucket, Instant.MAX));
         checkpointByBucket.put(bucket, updated);
-        // The file's dead letters are stored before the checkpoint passes it
-        if (executionContext.dlqWriter != null) {
-          executionContext.dlqWriter.flush();
-        }
         deferredCheckpoints.add(
             eventAcceptor.markDelivery(), sourceIdByBucket.get(bucket), updated);
       }
@@ -486,6 +502,10 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
   public boolean requestStop() {
     terminated = true;
     pause.wake();
+    DlqWriter dlqWriter = runningDlqWriter;
+    if (dlqWriter != null) {
+      dlqWriter.stopRetrying();
+    }
     return true;
   }
 

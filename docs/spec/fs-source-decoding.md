@@ -476,8 +476,8 @@ The first plan is the version of this design that was agreed before implementati
   limit. Parquet's footer and row group budget becomes `maxFileBytes`, with rows up to that size. A
   large `maxFileBytes` needs a heap to match.
 - A file is checkpointed only after its DLQ entries are uploaded, so the checkpoint waits for one
-  DLQ upload when the file has entries. An entry whose upload fails after the writer's retries is
-  counted as not written and the file is still checkpointed, as before.
+  DLQ upload when the file has entries. While the DLQ storage cannot be written the run waits and
+  retries; after 15 minutes it fails with the storage error, and the next run reads the file again.
 - A file is checkpointed only once the sinks have delivered its records. A sink that holds records
   in memory (S3, Databricks, Splunk HEC) delays the checkpoint until it flushes them; a crash before
   that reads the file again on the next run, so its records can reach the sink twice. A write the

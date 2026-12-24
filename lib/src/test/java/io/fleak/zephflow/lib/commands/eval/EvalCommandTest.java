@@ -14,17 +14,27 @@
 package io.fleak.zephflow.lib.commands.eval;
 
 import static io.fleak.zephflow.lib.TestUtils.JOB_CONTEXT;
+import static io.fleak.zephflow.lib.TestUtils.deepJson;
+import static io.fleak.zephflow.lib.TestUtils.deepRecord;
+import static io.fleak.zephflow.lib.TestUtils.onGridStack;
 import static io.fleak.zephflow.lib.utils.JsonUtils.*;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.ScalarCommand;
+import io.fleak.zephflow.api.execution.RunObserver;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.utils.JsonUtils;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -1392,5 +1402,69 @@ dict(
         processResult.getFailureEvents().stream().map(ErrorOutput::errorMessage).toList());
     System.out.println(toJsonString(processResult.getOutput()));
     return processResult;
+  }
+
+  @Test
+  void aRecordTooDeepForTheStackFailsAloneInsteadOfEndingTheProcess() throws Throwable {
+    // Deep enough to overflow a 1 MB stack whether or not the JIT has compiled the walk
+    RecordFleakData deep = deepRecord(20_000);
+    RecordFleakData normal = (RecordFleakData) loadFleakDataFromJsonString("{\"b\":2}");
+    RunObserver observer = mock(RunObserver.class);
+    when(observer.enabled()).thenReturn(true);
+    // The outputs are a view that is only valid during the callback
+    List<List<Object>> observed = new ArrayList<>();
+    doAnswer(
+            call -> {
+              List<?> outputs = call.getArgument(2);
+              observed.add(
+                  List.of(call.getArgument(1) == deep, outputs.size(), call.getArgument(3)));
+              return null;
+            })
+        .when(observer)
+        .scalarResult(any(), any(), any(), anyBoolean());
+    ScalarCommand.ProcessResult result =
+        onGridStack(() -> evalAll(List.of(deep, normal), "dict_merge($, dict(a=1))", observer));
+    assertEquals(
+        List.of(Map.of("b", 2L, "a", 1L)),
+        result.getOutput().stream().map(RecordFleakData::unwrap).toList());
+    assertEquals(
+        List.of("processing overflowed the stack; the record may nest too deeply"),
+        result.getFailureEvents().stream().map(ErrorOutput::errorMessage).toList());
+    assertArrayEquals(new int[] {0, 1}, result.getOutputCountsByInput());
+    assertEquals(List.of(List.of(true, 0, true), List.of(false, 1, false)), observed);
+  }
+
+  @Test
+  void recordsAtTheNestingLimitPassTheDeepFunctionsOnTheGridStack() throws Throwable {
+    RecordFleakData limit = (RecordFleakData) loadFleakDataFromJsonString(deepJson(128));
+    List<String> expressions =
+        List.of(
+            "dict_merge($, dict(a=1))",
+            "dict_set($, 'k', 1)",
+            "dict_remove($, 'k')",
+            "dict(s=to_str($))",
+            "dict(r=concat('a', $.d))",
+            "dict(f=arr_flatten($.d))",
+            "dict(i=in($.d, array($.d)))");
+    for (String expression : expressions) {
+      ScalarCommand.ProcessResult result = onGridStack(() -> evalAll(List.of(limit), expression));
+      assertEquals(List.of(), result.getFailureEvents(), expression);
+      assertEquals(1, result.getOutput().size(), expression);
+    }
+  }
+
+  private static ScalarCommand.ProcessResult evalAll(
+      List<RecordFleakData> events, String evalExpr) {
+    return evalAll(events, evalExpr, null);
+  }
+
+  private static ScalarCommand.ProcessResult evalAll(
+      List<RecordFleakData> events, String evalExpr, RunObserver observer) {
+    EvalCommand evalCommand =
+        (EvalCommand) new EvalCommandFactory().createCommand("my_node_id", JOB_CONTEXT);
+    evalCommand.setRunObserver(observer);
+    evalCommand.parseAndValidateArg(Map.of("expression", evalExpr));
+    evalCommand.initialize(new MetricClientProvider.NoopMetricClientProvider());
+    return evalCommand.process(events, "test_user", evalCommand.getExecutionContext());
   }
 }

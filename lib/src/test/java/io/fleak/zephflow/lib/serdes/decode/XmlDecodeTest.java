@@ -243,4 +243,23 @@ class XmlDecodeTest {
         List.of(new Ok(json(json.append('}').toString()), 1, new RawSpan(0, xml.length()))),
         decode(DOCUMENT, utf8(xml)));
   }
+
+  @Test
+  void aDocumentNestedDeeperThan128LevelsIsMalformed() {
+    // Each element with an element inside adds one record level; the innermost one is text
+    String limit = "<r>" + "<a>".repeat(128) + "x" + "</a>".repeat(128) + "</r>";
+    String deep = "<r>" + "<a>".repeat(129) + "x" + "</a>".repeat(129) + "</r>";
+    assertEquals(1, decode(DOCUMENT, utf8(limit)).size());
+    assertTrue(decode(DOCUMENT, utf8(limit)).getFirst() instanceof Ok);
+    assertEquals(
+        List.of(
+            new Bad(
+                ErrorKind.MALFORMED,
+                "",
+                1,
+                new RawSpan(0, deep.length()),
+                "RecordTooDeepException: record nests deeper than 128 levels",
+                false)),
+        decode(DOCUMENT, utf8(deep)));
+  }
 }

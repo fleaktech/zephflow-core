@@ -14,6 +14,7 @@
 package io.fleak.zephflow.lib.dlq;
 
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN;
+import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_NAME_SINK_WRITE_FAILURE_COUNT;
 
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.metric.FleakCounter;
@@ -33,11 +34,16 @@ public class DlqWriterFactory {
       Map<String, String> metricTags) {
     FleakCounter unwrittenDeadLetterCounter =
         metricClientProvider.counter(METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN, metricTags);
+    // On a source node this counts dead-letter writes: a source has no other destination
+    FleakCounter failedWriteCounter =
+        metricClientProvider.counter(METRIC_NAME_SINK_WRITE_FAILURE_COUNT, metricTags);
     if (dlqConfig instanceof JobContext.S3DlqConfig s3DlqConfig) {
-      return S3DlqWriter.createS3DlqWriter(s3DlqConfig, keyPrefix, unwrittenDeadLetterCounter);
+      return S3DlqWriter.createS3DlqWriter(
+          s3DlqConfig, keyPrefix, unwrittenDeadLetterCounter, failedWriteCounter);
     }
     if (dlqConfig instanceof JobContext.GcsDlqConfig gcsDlqConfig) {
-      return GcsDlqWriter.createGcsDlqWriter(gcsDlqConfig, keyPrefix, unwrittenDeadLetterCounter);
+      return GcsDlqWriter.createGcsDlqWriter(
+          gcsDlqConfig, keyPrefix, unwrittenDeadLetterCounter, failedWriteCounter);
     }
     throw unsupported(dlqConfig);
   }

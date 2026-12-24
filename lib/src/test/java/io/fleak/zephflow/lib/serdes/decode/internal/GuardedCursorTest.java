@@ -13,18 +13,24 @@
  */
 package io.fleak.zephflow.lib.serdes.decode.internal;
 
+import static io.fleak.zephflow.lib.TestUtils.deepJson;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.serdes.decode.DecodeOutcome;
 import io.fleak.zephflow.lib.serdes.decode.ErrorKind;
 import io.fleak.zephflow.lib.serdes.decode.LimitKind;
 import io.fleak.zephflow.lib.serdes.decode.RawSpan;
 import io.fleak.zephflow.lib.serdes.decode.SourceReadException;
+import io.fleak.zephflow.lib.utils.JsonUtils;
 import java.io.IOException;
+import java.util.Iterator;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /** The classification rule itself, independent of any format: flags decide, not exceptions. */
@@ -171,5 +177,29 @@ class GuardedCursorTest {
               throw new OutOfMemoryError("real");
             });
     assertThrows(OutOfMemoryError.class, cursor::next);
+  }
+
+  @Test
+  void aDecodedRecordNestedDeeperThan128LevelsFailsAndTheNextRecordIsKept() throws Exception {
+    RecordFleakData deep = (RecordFleakData) JsonUtils.loadFleakDataFromJsonString(deepJson(129));
+    RecordFleakData limit = (RecordFleakData) JsonUtils.loadFleakDataFromJsonString(deepJson(128));
+    RawSpan span = new RawSpan(3, 9);
+    Iterator<DecodeOutcome> outcomes =
+        List.<DecodeOutcome>of(
+                new DecodeOutcome.Decoded(deep, 1, span), new DecodeOutcome.Decoded(limit, 2, null))
+            .iterator();
+    GuardedCursor cursor = cursor(flags -> outcomes.hasNext() ? outcomes.next() : null);
+    DecodeOutcome.Failed failed = assertInstanceOf(DecodeOutcome.Failed.class, cursor.next());
+    assertEquals(
+        List.of(ErrorKind.MALFORMED, 0, 1L, span, false, "record nests deeper than 128 levels"),
+        List.of(
+            failed.kind(),
+            failed.raw().length,
+            failed.recordIndex(),
+            failed.span(),
+            failed.terminal(),
+            failed.error().getMessage()));
+    assertSame(limit, assertInstanceOf(DecodeOutcome.Decoded.class, cursor.next()).record());
+    assertNull(cursor.next());
   }
 }

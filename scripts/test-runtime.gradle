@@ -44,16 +44,22 @@ gradle.taskGraph.whenReady { graph ->
       // The queue and the 64 MiB decoder forks share a small hosted runner.
       if (task.path in [':lib:test', ':lib:lowMemoryTest']) {
         task.jvmArgs '-XX:+UseSerialGC'
-        // Skip probes in third-party codecs and clients loaded in every fresh decoder JVM.
-        // Our own classes include org.apache.parquet and com.databricks, so keep those packages.
+      }
+      if (task.path in [':api:test', ':clistarter:test', ':lib:test', ':lib:lowMemoryTest', ':runner:test']) {
+        // Skip probes in third-party codecs and clients loaded by the test JVMs.
+        // Keep project classes directly in org.apache.parquet and com.databricks.sdk.core.
         task.jacoco.excludes = (task.jacoco.excludes ?: []) + [
           'org.apache.commons.compress.*', 'org.apache.avro.*', 'org.apache.hadoop.*',
           'org.apache.kafka.*', 'com.fasterxml.jackson.*', 'org.yaml.snakeyaml.*',
+          'org.apache.parquet.format.*', 'org.apache.parquet.schema.*',
+          'org.apache.parquet.column.*', 'org.apache.parquet.hadoop.*',
+          'org.apache.commons.csv.*', 'org.tukaani.xz.*', 'com.google.protobuf.*',
+          'com.azure.*', 'org.apache.activemq.*', 'io.netty.*',
           'software.amazon.awssdk.*', 'org.testcontainers.*', 'net.bytebuddy.*',
           'org.mockito.*', 'org.junit.*'
         ]
       }
-      if (task.path in [':lib:test', ':runner:test']) {
+      if (task.path in [':api:test', ':clistarter:test', ':lib:test', ':runner:test']) {
         // Avoid optimizing one-off integration code. Retain the normal tiered code cache size.
         task.jvmArgs '-XX:TieredStopAtLevel=1', '-XX:ReservedCodeCacheSize=240m'
       }

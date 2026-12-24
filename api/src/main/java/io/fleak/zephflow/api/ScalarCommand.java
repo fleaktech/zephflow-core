@@ -28,6 +28,10 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public abstract class ScalarCommand extends OperatorCommand {
 
+  /** The failure of an event whose processing overflowed the stack, most likely by nesting. */
+  protected static final String STACK_OVERFLOW =
+      "processing overflowed the stack; the record may nest too deeply";
+
   protected final void observeResult(
       RecordFleakData input, List<RecordFleakData> outputs, boolean failed) {
     if (runObserver != null) {
@@ -88,6 +92,11 @@ public abstract class ScalarCommand extends OperatorCommand {
                 nodeId,
                 e.getClass().getSimpleName());
           processResult.failureEvents.add(errorOutput);
+          oneOutput = null;
+        } catch (StackOverflowError e) {
+          // A record too deep for a recursive walk fails alone instead of ending the process
+          log.debug("Stack overflow at node {}", nodeId, e);
+          processResult.failureEvents.add(new ErrorOutput(event, STACK_OVERFLOW));
           oneOutput = null;
         }
         observeResult(event, oneOutput == null ? List.of() : oneOutput, oneOutput == null);

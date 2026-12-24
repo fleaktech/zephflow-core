@@ -14,7 +14,9 @@
 package io.fleak.zephflow.lib.dlq;
 
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN;
+import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_NAME_SINK_WRITE_FAILURE_COUNT;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -31,6 +33,7 @@ import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import io.fleak.zephflow.lib.utils.JsonUtils;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
@@ -136,6 +139,8 @@ class S3DlqWriterStorageTest {
     FleakCounter unwrittenDeadLetterCounter = mock(FleakCounter.class);
     when(metricClientProvider.counter(METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN, Map.of()))
         .thenReturn(unwrittenDeadLetterCounter);
+    when(metricClientProvider.counter(METRIC_NAME_SINK_WRITE_FAILURE_COUNT, Map.of()))
+        .thenReturn(mock(FleakCounter.class));
 
     try (S3Client reader =
         new AwsClientFactory().createS3Client(REGION, credential, store.endpoint())) {
@@ -201,6 +206,9 @@ class S3DlqWriterStorageTest {
     Map<String, String> metricTags = Map.of("node_id", "node-1");
     when(metricClientProvider.counter(METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN, metricTags))
         .thenReturn(unwrittenDeadLetterCounter);
+    FleakCounter failedWriteCounter = mock(FleakCounter.class);
+    when(metricClientProvider.counter(METRIC_NAME_SINK_WRITE_FAILURE_COUNT, metricTags))
+        .thenReturn(failedWriteCounter);
 
     List<CapturedEvent> events;
     try (RootLogCapture capture = new RootLogCapture();
@@ -208,21 +216,24 @@ class S3DlqWriterStorageTest {
             DlqWriterFactory.createDlqWriter(
                 config, KEY_PREFIX, metricClientProvider, metricTags)) {
       writer.open();
-      for (int i = 0; i < 2; i++) {
-        writer.writeToDlq(
-            i,
-            new SerializedEvent(
-                ("key-" + i).getBytes(StandardCharsets.UTF_8),
-                (recordValue + "-" + i).getBytes(StandardCharsets.UTF_8),
-                Map.of("header", recordValue)),
-            "error " + recordValue,
-            "node-1");
-      }
+      writer.limitRetries(Duration.ofSeconds(2));
+      writeDeadLetter(writer, 0, recordValue);
+      DeadLetterNotStoredException notStored =
+          assertThrows(
+              DeadLetterNotStoredException.class, () -> writeDeadLetter(writer, 1, recordValue));
+      assertFalse(
+          ExceptionUtils.getStackTrace(notStored).contains("software.amazon"),
+          "carries the storage's own error");
       events = capture.events();
     }
 
     List<CapturedEvent> writerEvents =
-        events.stream().filter(e -> e.logger().equals(S3DlqWriter.class.getName())).toList();
+        events.stream()
+            .filter(
+                e ->
+                    e.logger().equals(S3DlqWriter.class.getName())
+                        || e.logger().equals(DeadLetterRetry.class.getName()))
+            .toList();
     String objectKey = objectKeyOf(writerEvents.getFirst());
     assertTrue(
         objectKey.matches(
@@ -230,28 +241,29 @@ class S3DlqWriterStorageTest {
                 + "/dead-letters/dt=\\d{4}-\\d{2}-\\d{2}/hr=\\d{2}/deadletter-\\d+_[0-9a-f-]+_n2\\.avro"),
         objectKey);
     String failure = "NoSuchBucketException, status 404, error code NoSuchBucket";
-    List<CapturedEvent> expectedWriterEvents = new ArrayList<>();
-    for (int attempt = 1; attempt <= 2; attempt++) {
-      expectedWriterEvents.add(
-          new CapturedEvent(
-              S3DlqWriter.class.getName(),
-              Level.WARN,
-              "Upload of "
-                  + objectKey
-                  + " failed (attempt "
-                  + attempt
-                  + "/3), retrying: "
-                  + failure,
-              null));
-    }
-    expectedWriterEvents.add(
-        new CapturedEvent(
-            S3DlqWriter.class.getName(),
-            Level.ERROR,
-            "Dropped 2 dead-letters records, object " + objectKey + " not written: " + failure,
-            null));
+    List<CapturedEvent> expectedWriterEvents =
+        List.of(
+            new CapturedEvent(
+                DeadLetterRetry.class.getName(),
+                Level.WARN,
+                "Dead letters not written, the source waits for them: "
+                    + objectKey
+                    + " failed (attempt 1), retrying in 1000 ms: "
+                    + failure,
+                null),
+            new CapturedEvent(
+                S3DlqWriter.class.getName(),
+                Level.ERROR,
+                "2 dead-letters records not written, object "
+                    + objectKey
+                    + ": Dead letters could not be written to s3://"
+                    + config.getBucket()
+                    + " within 0 min: "
+                    + failure,
+                null));
     assertEquals(expectedWriterEvents, writerEvents);
     verify(unwrittenDeadLetterCounter).increase(2, Map.of());
+    verify(failedWriteCounter).increase(2, Map.of());
 
     for (CapturedEvent event : events) {
       String text = event.message() + (event.thrown() == null ? "" : event.thrown());
@@ -259,6 +271,17 @@ class S3DlqWriterStorageTest {
       assertFalse(text.contains(MINIO.getPassword()), text);
       assertFalse(decodesToContent(text, recordValue), text);
     }
+  }
+
+  private static void writeDeadLetter(DlqWriter writer, int index, String recordValue) {
+    writer.writeToDlq(
+        index,
+        new SerializedEvent(
+            ("key-" + index).getBytes(StandardCharsets.UTF_8),
+            (recordValue + "-" + index).getBytes(StandardCharsets.UTF_8),
+            Map.of("header", recordValue)),
+        "error " + recordValue,
+        "node-1");
   }
 
   private static List<StoredDeadLetter> readDeadLetters(byte[] object) throws Exception {
@@ -304,7 +327,7 @@ class S3DlqWriterStorageTest {
   }
 
   private static String objectKeyOf(CapturedEvent event) {
-    Matcher matcher = Pattern.compile("Upload of (\\S+) failed").matcher(event.message());
+    Matcher matcher = Pattern.compile("waits for them: (\\S+) failed").matcher(event.message());
     assertTrue(matcher.find(), event.message());
     return matcher.group(1);
   }
