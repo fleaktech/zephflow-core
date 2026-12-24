@@ -118,7 +118,8 @@ the old ones:
    a stack trace.
 2. **A failed DLQ write** of a message that fails to decode is logged, and the source goes on.
    Before, it ended the source. Storage that cannot be written is not such a failure: the source
-   waits for it and does not commit past the message.
+   waits for it and does not commit past the message. A source without commits (MQTT) cannot
+   read the message again, so it drops the entry after a few attempts and goes on.
 3. **Empty value:** as in the message-source spec 4.1 item 5, without the Kafka gzip case.
 4. **Decoding differences:** as in the message-source spec 4.1 item 6, without the Kafka gzip
    case.
