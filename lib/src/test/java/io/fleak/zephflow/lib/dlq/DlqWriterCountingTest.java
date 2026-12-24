@@ -91,7 +91,7 @@ class DlqWriterCountingTest {
         failure.getMessage().startsWith("Dead letters could not be written to gs://dlq within"),
         failure.getMessage());
     assertTrue(failure.getMessage().contains("status 503"), failure.getMessage());
-    verify(failedWriteCounter, times(2)).increase(1, Map.of());
+    verify(failedWriteCounter).increase(2, Map.of());
     verify(unwrittenDeadLetterCounter).increase(1, Map.of());
 
     assertThrows(DeadLetterNotStoredException.class, writer::flush);

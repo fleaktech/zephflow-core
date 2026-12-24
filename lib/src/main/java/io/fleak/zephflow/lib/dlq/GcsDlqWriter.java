@@ -139,7 +139,10 @@ public class GcsDlqWriter extends DlqWriter {
             : new DeadLetterRetry("gs://" + bucketName, MAX_RETRIES + 1, failedWriteCounter);
     this.bufferedWriter =
         new BufferedWriter<>(
-            batchSize, flushIntervalMillis, this::uploadToGcs, "gcs-" + pathSegment + "-flusher");
+            batchSize,
+            flushIntervalMillis,
+            retry == null ? this::uploadToGcs : retry.guard(this::uploadToGcs),
+            "gcs-" + pathSegment + "-flusher");
   }
 
   @Override
@@ -170,6 +173,13 @@ public class GcsDlqWriter extends DlqWriter {
   public void limitRetries(Duration limit) {
     if (retry != null) {
       retry.limitTo(limit);
+    }
+  }
+
+  @Override
+  public void allowDropping() {
+    if (retry != null) {
+      retry.allowDropping();
     }
   }
 

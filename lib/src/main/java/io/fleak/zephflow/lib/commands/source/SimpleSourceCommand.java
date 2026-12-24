@@ -77,6 +77,8 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     if (dlqWriter != null) {
       if (sourceType() == SourceType.BATCH) {
         dlqWriter.limitRetries(DlqWriter.BATCH_RUN_RETRY_LIMIT);
+      } else if (committer == null) {
+        dlqWriter.allowDropping();
       }
       runningDlqWriter = dlqWriter;
       if (stopping.get()) {
@@ -150,13 +152,6 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       log.error("Fleak Source unexpected exception", e);
     } finally {
       try {
-        rawDataSampler.close();
-        recordSampler.close();
-      } catch (Exception e) {
-        log.debug("failed to close raw data sampler", e);
-      }
-
-      try {
         sourceEventAcceptor.terminate();
       } catch (Exception e) {
         log.error("failed to terminate sourceEventAcceptor", e);
@@ -166,6 +161,14 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         terminate();
       } catch (Exception e) {
         log.error("failed to terminate source command", e);
+      }
+
+      // Last: a store that hangs can hold this up for longer than a stop has
+      try {
+        rawDataSampler.close();
+        recordSampler.close();
+      } catch (Exception e) {
+        log.debug("failed to close raw data sampler", e);
       }
     }
   }

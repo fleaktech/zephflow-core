@@ -18,7 +18,6 @@ import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_NAME_SINK_WRITE_FAILU
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -264,7 +263,7 @@ class S3DlqWriterStorageTest {
                 null));
     assertEquals(expectedWriterEvents, writerEvents);
     verify(unwrittenDeadLetterCounter).increase(2, Map.of());
-    verify(failedWriteCounter, times(2)).increase(1, Map.of());
+    verify(failedWriteCounter).increase(2, Map.of());
 
     for (CapturedEvent event : events) {
       String text = event.message() + (event.thrown() == null ? "" : event.thrown());

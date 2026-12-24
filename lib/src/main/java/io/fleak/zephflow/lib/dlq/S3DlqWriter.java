@@ -250,7 +250,10 @@ public class S3DlqWriter extends DlqWriter {
                 "s3://" + bucketName, uploadPolicy.maxAttempts(), failedWriteCounter);
     this.bufferedWriter =
         new BufferedWriter<>(
-            batchSize, flushIntervalMillis, this::uploadToS3, "s3-" + pathSegment + "-flusher");
+            batchSize,
+            flushIntervalMillis,
+            retry == null ? this::uploadToS3 : retry.guard(this::uploadToS3),
+            "s3-" + pathSegment + "-flusher");
   }
 
   @Override
@@ -281,6 +284,13 @@ public class S3DlqWriter extends DlqWriter {
   public void limitRetries(Duration limit) {
     if (retry != null) {
       retry.limitTo(limit);
+    }
+  }
+
+  @Override
+  public void allowDropping() {
+    if (retry != null) {
+      retry.allowDropping();
     }
   }
 

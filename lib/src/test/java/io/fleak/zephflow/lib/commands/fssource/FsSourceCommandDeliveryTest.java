@@ -25,6 +25,9 @@ import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.commands.fssource.api.FsBackendRegistry;
 import io.fleak.zephflow.lib.commands.fssource.backend.local.LocalFsBackend;
 import io.fleak.zephflow.lib.commands.sink.HeldRecordsSink;
+import io.fleak.zephflow.lib.deadletter.DeadLetter;
+import io.fleak.zephflow.lib.dlq.DeadLetterNotStoredException;
+import io.fleak.zephflow.lib.dlq.DlqWriter;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
@@ -149,6 +152,50 @@ class FsSourceCommandDeliveryTest {
         new AbandonedWriteOutcome(List.of(false, false, false), "DeliveryNotConfirmedException"),
         new AbandonedWriteOutcome(
             List.of(isCheckpointed(1), isCheckpointed(2), isCheckpointed(3)), runFailure));
+  }
+
+  @Test
+  void aBatchRunEndsAtTheFirstDeadLetterItCannotStore(@TempDir Path dir) throws Exception {
+    writeFiles(dir, "a", "b");
+    Files.writeString(dir.resolve(fileName(2)), "not json\n{\"v\":\"b\"}");
+    BufferingSink sink = new BufferingSink();
+    FsSourceCommand command = newCommand(dir);
+    setDlqWriter(command, () -> {});
+
+    assertThrows(DeadLetterNotStoredException.class, () -> command.execute("u", sink));
+
+    assertEquals(List.of("a"), sink.held, "read on after the storage error");
+    assertFalse(isCheckpointed(2));
+  }
+
+  @Test
+  void aStopDuringAStorageOutageEndsTheRunWithoutTheFileInHand(@TempDir Path dir) throws Exception {
+    writeFiles(dir, "a", "b");
+    Files.writeString(dir.resolve(fileName(2)), "not json\n{\"v\":\"b\"}");
+    FsSourceCommand command = newCommand(dir);
+    setDlqWriter(command, command::requestStop);
+
+    command.execute("u", new BufferingSink());
+
+    assertTrue(isCheckpointed(1));
+    assertFalse(isCheckpointed(2));
+  }
+
+  private static void setDlqWriter(FsSourceCommand command, Runnable beforeFailing) {
+    ((FsSourceExecutionContext) command.getExecutionContext()).dlqWriter =
+        new DlqWriter() {
+          @Override
+          protected void doWrite(DeadLetter deadLetter) {
+            beforeFailing.run();
+            throw new DeadLetterNotStoredException("storage down", null);
+          }
+
+          @Override
+          public void open() {}
+
+          @Override
+          public void close() {}
+        };
   }
 
   @Test

@@ -391,16 +391,17 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
         FileEntry fileEntry = pending.entry();
         int bucket = bucketOf(pending);
 
-        FsFileDecoder.Result result = fileDecoder.decode(fileEntry, access, emitter);
-        // The file's dead letters are stored before the checkpoint passes it
-        if (executionContext.dlqWriter != null) {
-          try {
+        FsFileDecoder.Result result;
+        try {
+          result = fileDecoder.decode(fileEntry, access, emitter);
+          // The file's dead letters are stored before the checkpoint passes it
+          if (executionContext.dlqWriter != null) {
             executionContext.dlqWriter.flush();
-          } catch (DeadLetterNotStoredException e) {
-            if (!terminated) throw e;
-            log.warn("fs_source stopped; the file in hand is read again: {}", e.getMessage());
-            break;
           }
+        } catch (DeadLetterNotStoredException e) {
+          if (!terminated) throw e;
+          log.warn("fs_source stopped; the file in hand is read again: {}", e.getMessage());
+          break;
         }
         switch (result) {
           case TOO_LARGE -> {

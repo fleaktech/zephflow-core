@@ -19,9 +19,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.cloud.storage.BlobInfo;
@@ -34,6 +36,7 @@ import io.fleak.zephflow.lib.commands.source.CommitStrategy;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.SimpleSourceCommand;
 import io.fleak.zephflow.lib.commands.source.SourceLoopHarness;
+import io.fleak.zephflow.lib.deadletter.DeadLetter;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import java.time.Duration;
 import java.util.List;
@@ -67,6 +70,7 @@ class SourceWaitsForDeadLetterStorageTest {
   private final AtomicInteger stored = new AtomicInteger();
   private final FleakCounter failedWrites = mock(FleakCounter.class);
   private final AtomicInteger commits = new AtomicInteger();
+  private int batchSize = 100;
   private final CountDownLatch attempted = new CountDownLatch(1);
   private final CountDownLatch release = new CountDownLatch(1);
   private SimpleSourceCommand<SerializedEvent> source;
@@ -76,7 +80,9 @@ class SourceWaitsForDeadLetterStorageTest {
   void tearDown() throws Exception {
     storageDown.set(false);
     release.countDown();
-    source.requestStop();
+    if (source != null) {
+      source.requestStop();
+    }
     if (run != null) {
       run.join(20_000);
     }
@@ -91,7 +97,8 @@ class SourceWaitsForDeadLetterStorageTest {
     Thread.sleep(4_500);
     assertEquals(0, commits.get(), "committed while the dead letter was not stored");
     assertTrue(run.isAlive(), "the run ended during the outage");
-    verify(failedWrites, atLeast(3)).increase(1, Map.of());
+    verify(failedWrites).increase(2, Map.of());
+    verify(failedWrites, atLeast(1)).increase(1, Map.of());
 
     storageDown.set(false);
     long deadline = System.nanoTime() + Duration.ofSeconds(12).toNanos();
@@ -115,6 +122,61 @@ class SourceWaitsForDeadLetterStorageTest {
     assertTimeoutPreemptively(Duration.ofSeconds(8), () -> run.join());
     assertFalse(run.isAlive());
     assertEquals(0, commits.get());
+  }
+
+  @Test
+  void aFailureTheNextAttemptMakesGoodIsNotReported() throws Exception {
+    start(Store.S3);
+    assertTrue(attempted.await(5, TimeUnit.SECONDS));
+    storageDown.set(false);
+
+    long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+    while (commits.get() == 0 && System.nanoTime() < deadline) {
+      Thread.sleep(20);
+    }
+    assertEquals(1, commits.get());
+    verifyNoInteractions(failedWrites);
+  }
+
+  @ParameterizedTest
+  @EnumSource(Store.class)
+  void aStreamingSourceWithoutCommitsGoesOnToTheRecordsBehind(Store store) throws Exception {
+    batchSize = 1;
+    CountDownLatch readOn = new CountDownLatch(1);
+    @SuppressWarnings("unchecked")
+    Fetcher<SerializedEvent> fetcher = mock(Fetcher.class);
+    when(fetcher.fetch())
+        .thenReturn(List.of(EVENT))
+        .thenAnswer(
+            call -> {
+              readOn.countDown();
+              return List.of();
+            });
+    CommitStrategy strategy = BatchCommitStrategy.ofBatchSize(100);
+    when(fetcher.commitStrategy()).thenReturn(strategy);
+
+    start(store, fetcher);
+
+    assertTrue(readOn.await(12, TimeUnit.SECONDS), "the source waits for the storage");
+    assertTrue(run.isAlive(), "the run ended during the outage");
+    verify(failedWrites).increase(2, Map.of());
+  }
+
+  @Test
+  void anErrorDuringAnUploadEndsTheSourceWithoutACommit() throws Exception {
+    DlqWriter writer = s3Writer();
+    DeadLetter unserializable = mock(DeadLetter.class);
+    when(unserializable.get(anyInt())).thenThrow(new OutOfMemoryError("test"));
+    when(unserializable.getSchema()).thenThrow(new OutOfMemoryError("test"));
+
+    assertThrows(
+        OutOfMemoryError.class,
+        () -> {
+          writer.doWrite(unserializable);
+          writer.flush();
+        });
+
+    assertThrows(DeadLetterNotStoredException.class, writer::flush);
   }
 
   @Test
@@ -150,6 +212,10 @@ class SourceWaitsForDeadLetterStorageTest {
     when(fetcher.committer()).thenReturn(commits::incrementAndGet);
     CommitStrategy strategy = BatchCommitStrategy.ofBatchSize(100);
     when(fetcher.commitStrategy()).thenReturn(strategy);
+    start(store, fetcher);
+  }
+
+  private void start(Store store, Fetcher<SerializedEvent> fetcher) {
     DlqWriter writer = store == Store.S3 ? s3Writer() : gcsWriter();
     writer.open();
     source =
@@ -199,7 +265,7 @@ class SourceWaitsForDeadLetterStorageTest {
     return new S3DlqWriter(
         client,
         "dlq",
-        100,
+        batchSize,
         600_000,
         "prefix",
         "dead-letters",
@@ -226,7 +292,7 @@ class SourceWaitsForDeadLetterStorageTest {
     return new GcsDlqWriter(
         storage,
         "dlq",
-        100,
+        batchSize,
         600_000,
         "prefix",
         "dead-letters",

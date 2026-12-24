@@ -60,6 +60,12 @@ public abstract class DlqWriter implements Closeable {
   /** Ends the wait for the storage after {@code limit}; without it the wait has no end. */
   public void limitRetries(Duration limit) {}
 
+  /**
+   * For a source that cannot read a record again: waiting would lose the records behind it, so a
+   * batch is dropped after a few attempts.
+   */
+  public void allowDropping() {}
+
   /** The source is stopping: an upload in progress gets a few seconds and is not retried. */
   public void stopRetrying() {}
 

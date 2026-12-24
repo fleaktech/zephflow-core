@@ -41,6 +41,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 
 class SimpleSourceCommandTest {
@@ -401,6 +402,20 @@ class SimpleSourceCommandTest {
     assertEquals(10, samples.size());
     assertEquals(10, sampled.size());
     assertTrue(encoded.containsAll(sampled), sampled.toString());
+  }
+
+  @Test
+  void theSinksAreClosedBeforeTheLastSamplesAreUploaded() throws Exception {
+    givenADlq(Map.of());
+    command.sampleWriter = mock(DlqWriter.class);
+    when(mockFetcher.isExhausted()).thenReturn(true);
+
+    command.initialize(mockMetricClientProvider);
+    command.execute("testUser", mockSourceEventAcceptor);
+
+    InOrder order = inOrder(mockSourceEventAcceptor, command.sampleWriter);
+    order.verify(mockSourceEventAcceptor).terminate();
+    order.verify(command.sampleWriter).close();
   }
 
   @Test

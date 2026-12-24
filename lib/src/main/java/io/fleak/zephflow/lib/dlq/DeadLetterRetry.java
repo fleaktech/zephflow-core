@@ -14,6 +14,7 @@
 package io.fleak.zephflow.lib.dlq;
 
 import io.fleak.zephflow.api.metric.FleakCounter;
+import io.fleak.zephflow.lib.utils.BufferedWriter;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -26,7 +27,8 @@ import lombok.extern.slf4j.Slf4j;
 /**
  * Uploads batches of dead letters, retrying each one until it is stored. It gives up only when the
  * source stops, the writer closes, the thread is interrupted, or the limit of a batch run passes.
- * From then on every upload and {@link #throwIfGivenUp()} fail, so the source cannot commit.
+ * From then on every upload and {@link #throwIfGivenUp()} fail, so the source cannot commit. A
+ * source that cannot read a record again loses the batch after a few attempts instead.
  */
 @Slf4j
 final class DeadLetterRetry {
@@ -48,23 +50,42 @@ final class DeadLetterRetry {
   }
 
   private final String destination;
-  private final int maxAttemptsWhenClosing;
+  private final int maxBoundedAttempts;
   private final FleakCounter failedAttemptCounter;
   private final CompletableFuture<Void> stopped = new CompletableFuture<>();
   private final CompletableFuture<Void> closing = new CompletableFuture<>();
   private volatile long closeDeadlineNanos;
   private volatile Duration limit;
+  private volatile boolean mayDrop;
   private volatile DeadLetterNotStoredException givenUp;
 
-  DeadLetterRetry(
-      String destination, int maxAttemptsWhenClosing, FleakCounter failedAttemptCounter) {
+  /**
+   * @param maxBoundedAttempts attempts per batch while closing, or when batches may be dropped
+   */
+  DeadLetterRetry(String destination, int maxBoundedAttempts, FleakCounter failedAttemptCounter) {
     this.destination = destination;
-    this.maxAttemptsWhenClosing = maxAttemptsWhenClosing;
+    this.maxBoundedAttempts = maxBoundedAttempts;
     this.failedAttemptCounter = failedAttemptCounter;
   }
 
   void limitTo(Duration limit) {
     this.limit = limit;
+  }
+
+  void allowDropping() {
+    mayDrop = true;
+  }
+
+  /** An error leaves the batch unwritten and out of the buffer, so it counts as giving up. */
+  <T> BufferedWriter.FlushHandler<T> guard(BufferedWriter.FlushHandler<T> upload) {
+    return batch -> {
+      try {
+        upload.flush(batch);
+      } catch (Error e) {
+        givenUp = notStored("because of " + e.getClass().getSimpleName(), null);
+        throw e;
+      }
+    };
   }
 
   void stop() {
@@ -102,12 +123,18 @@ final class DeadLetterRetry {
       } catch (Exception e) {
         lastFailure = e;
       }
-      failedAttemptCounter.increase(1, Map.of());
+      // A single failure that the next attempt makes good is not an outage
+      if (attempt > 1) {
+        failedAttemptCounter.increase(attempt == 2 ? 2 : 1, Map.of());
+      }
       if (stopped.isDone()) {
         throw giveUp("before the source stopped", lastFailure);
       }
-      if (closing.isDone() && attempt >= maxAttemptsWhenClosing) {
+      if (closing.isDone() && attempt >= maxBoundedAttempts) {
         throw giveUp("before the writer closed", lastFailure);
+      }
+      if (mayDrop && attempt >= maxBoundedAttempts) {
+        throw notStored("in " + attempt + " attempts", lastFailure);
       }
       Duration retryLimit = limit;
       if (retryLimit != null
@@ -116,8 +143,8 @@ final class DeadLetterRetry {
         throw giveUp("within " + retryLimit.toMinutes() + " min", lastFailure);
       }
       log.warn(
-          "Dead letters not written, the source waits for them: {} failed (attempt {}), retrying"
-              + " in {} ms: {}",
+          "Dead letters not written{}: {} failed (attempt {}), retrying in {} ms: {}",
+          mayDrop ? "" : ", the source waits for them",
           objectKey,
           attempt,
           delayMillis,
@@ -184,12 +211,15 @@ final class DeadLetterRetry {
     return closing.isDone() ? Duration.ofNanos(closeDeadlineNanos - System.nanoTime()) : null;
   }
 
-  /** Without the storage's exception as the cause: its message must not reach the logs. */
   private DeadLetterNotStoredException giveUp(String when, Exception failure) {
-    String reason = failure == null ? "" : ": " + DlqWriter.describeFailure(failure);
-    givenUp =
-        new DeadLetterNotStoredException(
-            "Dead letters could not be written to " + destination + " " + when + reason, null);
+    givenUp = notStored(when, failure);
     return givenUp;
+  }
+
+  /** Without the storage's exception as the cause: its message must not reach the logs. */
+  private DeadLetterNotStoredException notStored(String when, Exception failure) {
+    String reason = failure == null ? "" : ": " + DlqWriter.describeFailure(failure);
+    return new DeadLetterNotStoredException(
+        "Dead letters could not be written to " + destination + " " + when + reason, null);
   }
 }

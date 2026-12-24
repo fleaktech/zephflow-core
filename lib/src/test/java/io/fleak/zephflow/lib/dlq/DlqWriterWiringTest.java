@@ -15,7 +15,6 @@ package io.fleak.zephflow.lib.dlq;
 
 import static io.fleak.zephflow.lib.utils.MiscUtils.*;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mockStatic;
@@ -98,15 +97,13 @@ class DlqWriterWiringTest {
     try {
       assertEquals(1, createdWriters.size());
       DlqWriter writer = createdWriters.getFirst();
-      writer.stopRetrying();
-      assertThrows(
-          DeadLetterNotStoredException.class,
-          () ->
-              writer.writeToDlq(
-                  1L, new SerializedEvent(null, "a".getBytes(), Map.of()), "error", "node"));
-      assertEquals(
-          metrics.totals(METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN),
-          metrics.totals(METRIC_NAME_SINK_WRITE_FAILURE_COUNT));
+      writer.allowDropping();
+      writer.writeToDlq(1L, new SerializedEvent(null, "a".getBytes(), Map.of()), "error", "node");
+      Map<Map<String, String>, Long> failedWrites = new HashMap<>();
+      metrics
+          .totals(METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN)
+          .forEach((tags, records) -> failedWrites.put(tags, 3 * records));
+      assertEquals(failedWrites, metrics.totals(METRIC_NAME_SINK_WRITE_FAILURE_COUNT));
       return metrics.totals(METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN);
     } finally {
       command.terminate();
