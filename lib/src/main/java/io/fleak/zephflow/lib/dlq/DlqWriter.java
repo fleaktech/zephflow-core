@@ -19,6 +19,7 @@ import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import org.apache.commons.lang3.exception.ExceptionUtils;
@@ -26,6 +27,9 @@ import software.amazon.awssdk.awscore.exception.AwsServiceException;
 
 /** Created by bolei on 11/5/24 */
 public abstract class DlqWriter implements Closeable {
+  /** How long a batch run waits for the storage before it fails. */
+  public static final Duration BATCH_RUN_RETRY_LIMIT = Duration.ofMinutes(15);
+
   public void writeToDlq(
       long processingTs, SerializedEvent serializedEvent, String errorMsg, String nodeId) {
     DeadLetter.Builder builder =
@@ -45,11 +49,19 @@ public abstract class DlqWriter implements Closeable {
   protected abstract void doWrite(DeadLetter deadLetter);
 
   /**
-   * Returns once every dead letter written so far has been uploaded, or counted as not written when
-   * its upload failed. A source calls it before it commits past a dead-lettered record, so a crash
-   * cannot lose a record that is neither in the output nor in the DLQ.
+   * Returns once every dead letter written so far has been uploaded, waiting for as long as the
+   * storage cannot be written. A source calls it before it commits past a dead-lettered record, so
+   * a record that is neither in the output nor in the DLQ is read again.
+   *
+   * @throws DeadLetterNotStoredException when the wait ended without storing them
    */
   public void flush() {}
+
+  /** Ends the wait for the storage after {@code limit}; without it the wait has no end. */
+  public void limitRetries(Duration limit) {}
+
+  /** The source is stopping: an upload in progress gets a few seconds and is not retried. */
+  public void stopRetrying() {}
 
   public void writeNow(List<DeadLetter> deadLetters) throws IOException {
     throw new UnsupportedOperationException(getClass().getSimpleName() + " cannot write now");

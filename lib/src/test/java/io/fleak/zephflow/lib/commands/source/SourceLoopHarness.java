@@ -19,6 +19,7 @@ import static org.mockito.Mockito.when;
 import io.fleak.zephflow.api.CommandConfig;
 import io.fleak.zephflow.api.ConfigParser;
 import io.fleak.zephflow.api.JobContext;
+import io.fleak.zephflow.api.SourceCommand;
 import io.fleak.zephflow.api.SourceEventAcceptor;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
@@ -105,15 +106,25 @@ public final class SourceLoopHarness {
   /** An initialized source over {@code fetcher}, for tests that drive its loop themselves. */
   public static <T> SimpleSourceCommand<T> source(
       Fetcher<T> fetcher, RawDataConverter<T> converter, DlqWriter dlqWriter) {
+    return source(fetcher, converter, mock(), dlqWriter, SourceCommand.SourceType.STREAMING);
+  }
+
+  public static <T> SimpleSourceCommand<T> source(
+      Fetcher<T> fetcher,
+      RawDataConverter<T> converter,
+      RawDataEncoder<T> encoder,
+      DlqWriter dlqWriter,
+      SourceCommand.SourceType sourceType) {
     SourceExecutionContext<T> context =
-        new SourceExecutionContext<>(fetcher, converter, mock(), mock(), mock(), mock(), dlqWriter);
+        new SourceExecutionContext<>(
+            fetcher, converter, encoder, mock(), mock(), mock(), dlqWriter);
     ConfigParser parser = mock();
     when(parser.parseConfig(CONFIG)).thenReturn(mock(CommandConfig.class));
     SimpleSourceCommand<T> source =
         new SimpleSourceCommand<>("source", mock(JobContext.class), parser, mock()) {
           @Override
           public SourceType sourceType() {
-            return SourceType.STREAMING;
+            return sourceType;
           }
 
           @Override

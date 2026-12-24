@@ -20,6 +20,7 @@ import io.fleak.zephflow.api.execution.RunObserver;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.NodeExecutionException;
 import io.fleak.zephflow.lib.commands.filedecode.UnitRun;
+import io.fleak.zephflow.lib.dlq.DeadLetterNotStoredException;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
@@ -48,6 +49,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
   // Set only by requestStop() and terminate(); finished is also set when the fetcher is exhausted.
   private final AtomicBoolean stopping = new AtomicBoolean();
   private final SourcePause pause = new SourcePause();
+  private volatile DlqWriter runningDlqWriter;
   private final DeferredCommits deferredCommits = new DeferredCommits();
   // Source records by the list handed downstream, until a commit confirms or rejects their output
   private final Map<List<RecordFleakData>, T> unconfirmedInputs = new IdentityHashMap<>();
@@ -72,6 +74,15 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     Fetcher.Committer committer = fetcher.committer();
 
     DlqWriter dlqWriter = sourceInitializedConfig.dlqWriter();
+    if (dlqWriter != null) {
+      if (sourceType() == SourceType.BATCH) {
+        dlqWriter.limitRetries(DlqWriter.BATCH_RUN_RETRY_LIMIT);
+      }
+      runningDlqWriter = dlqWriter;
+      if (stopping.get()) {
+        dlqWriter.stopRetrying();
+      }
+    }
     boolean batchEmitting = converter instanceof BatchEmittingConverter<T>;
     RawDataSampler<T> rawDataSampler =
         batchEmitting ? RawDataSampler.noOp() : createRawDataSampler(encoder);
@@ -125,8 +136,16 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         processFetchedData(
             convertedResults, sourceEventAcceptor, committer, dlqWriter, encoder, commitStrategy);
       }
+      // A source without commits has not waited for its dead letters yet
+      flushDeadLetters(dlqWriter);
     } catch (DeliveryNotConfirmedException e) {
       throw e;
+    } catch (DeadLetterNotStoredException e) {
+      if (!stopping.get()) {
+        throw e;
+      }
+      log.warn(
+          "Source {} stopped without committing the records in hand: {}", nodeId, e.getMessage());
     } catch (Exception e) {
       log.error("Fleak Source unexpected exception", e);
     } finally {
@@ -570,6 +589,8 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
           rawDataEncoder.serialize(sourceRecord),
           failure.getDlqText(),
           nodeId);
+    } catch (DeadLetterNotStoredException e) {
+      throw e;
     } catch (Exception e) {
       log.error(
           "failed to write a message that failed to decode to the DLQ: {}",
@@ -595,6 +616,10 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     stopping.set(true);
     finished.set(true);
     pause.wake();
+    DlqWriter dlqWriter = runningDlqWriter;
+    if (dlqWriter != null) {
+      dlqWriter.stopRetrying();
+    }
     return true;
   }
 

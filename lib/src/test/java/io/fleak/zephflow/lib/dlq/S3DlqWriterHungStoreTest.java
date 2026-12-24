@@ -14,6 +14,7 @@
 package io.fleak.zephflow.lib.dlq;
 
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN;
+import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_NAME_SINK_WRITE_FAILURE_COUNT;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -38,6 +39,7 @@ import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 class S3DlqWriterHungStoreTest {
 
   private final FleakCounter unwrittenDeadLetterCounter = mock(FleakCounter.class);
+  private final FleakCounter failedWriteCounter = mock(FleakCounter.class);
 
   @Test
   void uploadSetsAnAttemptDeadlineBasedOnSerializedBytes() {
@@ -87,6 +89,7 @@ class S3DlqWriterHungStoreTest {
         "dead-letters",
         "deadletter",
         unwrittenDeadLetterCounter,
+        failedWriteCounter,
         S3DlqWriter.STORAGE_UPLOADS);
   }
 
@@ -98,7 +101,9 @@ class S3DlqWriterHungStoreTest {
     Thread pipeline =
         new Thread(
             () -> {
-              writer.writeToDlq(1L, event("a".getBytes()), "error", "node-1");
+              assertThrows(
+                  DeadLetterNotStoredException.class,
+                  () -> writer.writeToDlq(1L, event("a".getBytes()), "error", "node-1"));
               interruptedAfterWrite.set(Thread.currentThread().isInterrupted());
             });
     pipeline.start();
@@ -117,6 +122,8 @@ class S3DlqWriterHungStoreTest {
     MetricClientProvider metricClientProvider = mock(MetricClientProvider.class);
     when(metricClientProvider.counter(METRIC_NAME_DLQ_RECORDS_NOT_WRITTEN, Map.of()))
         .thenReturn(unwrittenDeadLetterCounter);
+    when(metricClientProvider.counter(METRIC_NAME_SINK_WRITE_FAILURE_COUNT, Map.of()))
+        .thenReturn(mock(FleakCounter.class));
     JobContext.S3DlqConfig config =
         JobContext.S3DlqConfig.builder()
             .region("us-east-1")

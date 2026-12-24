@@ -29,6 +29,7 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import javax.annotation.Nonnull;
 import lombok.NonNull;
@@ -56,8 +57,7 @@ public class S3DlqWriter extends DlqWriter {
 
   /**
    * Covers connecting and the store's answer to a small PUT. With the payload term, a 10 MB batch
-   * gets 25 s per attempt, so a store that never answers costs it 3 × 25 s plus 1 s and 2 s of
-   * backoff = 78 s; only larger batches get proportionally more.
+   * gets 25 s per attempt; only larger batches get proportionally more.
    */
   static final Duration STORAGE_ATTEMPT_BASE_TIMEOUT = Duration.ofSeconds(15);
 
@@ -90,13 +90,16 @@ public class S3DlqWriter extends DlqWriter {
   private final DeadLetterCommiterSerializer serializer;
   private final FleakCounter unwrittenDeadLetterCounter;
   private final UploadPolicy uploadPolicy;
+  // Null for samples, which may be dropped
+  private final DeadLetterRetry retry;
   private volatile long closeDeadlineNanos;
   private volatile boolean closing;
 
   public static S3DlqWriter createS3DlqWriter(
       JobContext.S3DlqConfig s3DlqConfig,
       String keyPrefix,
-      FleakCounter unwrittenDeadLetterCounter) {
+      FleakCounter unwrittenDeadLetterCounter,
+      FleakCounter failedWriteCounter) {
     return createWriter(
         s3DlqConfig.getRegion(),
         s3DlqConfig.getBucket(),
@@ -109,7 +112,8 @@ public class S3DlqWriter extends DlqWriter {
         keyPrefix,
         DEFAULT_PATH_SEGMENT,
         DEFAULT_FILE_PREFIX,
-        unwrittenDeadLetterCounter);
+        unwrittenDeadLetterCounter,
+        Objects.requireNonNull(failedWriteCounter));
   }
 
   @VisibleForTesting
@@ -132,6 +136,7 @@ public class S3DlqWriter extends DlqWriter {
         keyPrefix,
         DEFAULT_PATH_SEGMENT,
         DEFAULT_FILE_PREFIX,
+        new NoopFleakCounter(),
         new NoopFleakCounter());
   }
 
@@ -149,7 +154,8 @@ public class S3DlqWriter extends DlqWriter {
         keyPrefix,
         "raw-data-samples",
         "sample",
-        new NoopFleakCounter());
+        new NoopFleakCounter(),
+        null);
   }
 
   @VisibleForTesting
@@ -172,7 +178,8 @@ public class S3DlqWriter extends DlqWriter {
         keyPrefix,
         "raw-data-samples",
         "sample",
-        new NoopFleakCounter());
+        new NoopFleakCounter(),
+        null);
   }
 
   private static S3DlqWriter createWriter(
@@ -186,7 +193,8 @@ public class S3DlqWriter extends DlqWriter {
       String keyPrefix,
       String pathSegment,
       String filePrefix,
-      FleakCounter unwrittenDeadLetterCounter) {
+      FleakCounter unwrittenDeadLetterCounter,
+      FleakCounter failedWriteCounter) {
     Preconditions.checkArgument(
         batchSize > 0, "batchSize must be positive but provided %d", batchSize);
     Preconditions.checkArgument(
@@ -210,9 +218,11 @@ public class S3DlqWriter extends DlqWriter {
         pathSegment,
         filePrefix,
         unwrittenDeadLetterCounter,
+        failedWriteCounter,
         awsStorage ? AWS_UPLOADS : STORAGE_UPLOADS);
   }
 
+  /** Without a {@code failedWriteCounter} the writer is for samples, which may be dropped. */
   @VisibleForTesting
   S3DlqWriter(
       S3Client s3Client,
@@ -223,6 +233,7 @@ public class S3DlqWriter extends DlqWriter {
       String pathSegment,
       String filePrefix,
       FleakCounter unwrittenDeadLetterCounter,
+      FleakCounter failedWriteCounter,
       UploadPolicy uploadPolicy) {
     this.s3Client = s3Client;
     this.bucketName = bucketName;
@@ -232,6 +243,11 @@ public class S3DlqWriter extends DlqWriter {
     this.serializer = new DeadLetterCommiterSerializer();
     this.unwrittenDeadLetterCounter = unwrittenDeadLetterCounter;
     this.uploadPolicy = uploadPolicy;
+    this.retry =
+        failedWriteCounter == null
+            ? null
+            : new DeadLetterRetry(
+                "s3://" + bucketName, uploadPolicy.maxAttempts(), failedWriteCounter);
     this.bufferedWriter =
         new BufferedWriter<>(
             batchSize, flushIntervalMillis, this::uploadToS3, "s3-" + pathSegment + "-flusher");
@@ -245,17 +261,43 @@ public class S3DlqWriter extends DlqWriter {
   @Override
   protected void doWrite(DeadLetter deadLetter) {
     bufferedWriter.write(deadLetter);
+    throwIfGivenUp();
   }
 
   @Override
   public void flush() {
     bufferedWriter.flush();
+    throwIfGivenUp();
+  }
+
+  /** The buffer logs what its flush handler throws, so a failed upload is reported here. */
+  private void throwIfGivenUp() {
+    if (retry != null) {
+      retry.throwIfGivenUp();
+    }
+  }
+
+  @Override
+  public void limitRetries(Duration limit) {
+    if (retry != null) {
+      retry.limitTo(limit);
+    }
+  }
+
+  @Override
+  public void stopRetrying() {
+    if (retry != null) {
+      retry.stop();
+    }
   }
 
   @Override
   public void close() {
     closeDeadlineNanos = System.nanoTime() + CLOSE_DEADLINE.toNanos();
     closing = true;
+    if (retry != null) {
+      retry.close(CLOSE_DEADLINE);
+    }
     bufferedWriter.close();
     s3Client.close();
   }
@@ -294,16 +336,22 @@ public class S3DlqWriter extends DlqWriter {
 
     String objectKey = generateS3ObjectKey(timestamp, batch.size());
     try {
-      uploadToS3WithRetry(data, objectKey);
+      if (retry == null) {
+        uploadToS3WithRetry(data, objectKey);
+      } else {
+        retry.untilStored(objectKey, timeLeft -> upload(data, objectKey, timeLeft));
+      }
       log.info("Uploaded {} records to s3://{}/{}", batch.size(), bucketName, objectKey);
     } catch (Exception e) {
       unwrittenDeadLetterCounter.increase(batch.size(), Map.of());
       log.error(
-          "Dropped {} {} records, object {} not written: {}",
+          "{} {} records not written, object {}: {}",
           batch.size(),
           pathSegment,
           objectKey,
-          e instanceof UploadAbandonedException ? e.getMessage() : describeFailure(e));
+          e instanceof UploadAbandonedException || e instanceof DeadLetterNotStoredException
+              ? e.getMessage()
+              : describeFailure(e));
     }
   }
 
@@ -340,8 +388,7 @@ public class S3DlqWriter extends DlqWriter {
         throw new UploadAbandonedException("the writer's close deadline passed", lastFailure);
       }
       try {
-        s3Client.putObject(
-            putRequest(objectKey, data.length, timeLeft), RequestBody.fromBytes(data));
+        upload(data, objectKey, timeLeft);
         return;
       } catch (Exception e) {
         if (attempt >= uploadPolicy.maxAttempts()) {
@@ -359,6 +406,10 @@ public class S3DlqWriter extends DlqWriter {
         }
       }
     }
+  }
+
+  private void upload(byte[] data, String objectKey, Duration timeLeft) {
+    s3Client.putObject(putRequest(objectKey, data.length, timeLeft), RequestBody.fromBytes(data));
   }
 
   private PutObjectRequest putRequest(String objectKey, int payloadBytes, Duration timeLeft) {

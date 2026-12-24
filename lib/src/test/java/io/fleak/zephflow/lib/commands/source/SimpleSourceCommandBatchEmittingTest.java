@@ -312,7 +312,7 @@ class SimpleSourceCommandBatchEmittingTest {
               throw new IllegalStateException("bug");
             }));
 
-    assertEquals(List.of("ack a", "flush dlq", "commit"), events);
+    assertEquals(List.of("ack a", "flush dlq", "commit", "flush dlq"), events);
   }
 
   @Test
@@ -335,7 +335,8 @@ class SimpleSourceCommandBatchEmittingTest {
             "flush dlq 1",
             "delivered",
             "flush dlq 2",
-            "commit"),
+            "commit",
+            "flush dlq 2"),
         events);
     assertEquals(
         List.of(rejectedEntry("{\"id\":\"a-1\"}"), rejectedEntry("{\"id\":\"a-2\"}")), dlq);
