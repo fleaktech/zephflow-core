@@ -1,6 +1,6 @@
 # Corretto 21, pinned by digest so Renovate proposes base updates. GraalVM is only used as
 # Maven libraries (Polyglot, GraalPy), which run on any JDK 21.
-FROM public.ecr.aws/amazoncorretto/amazoncorretto:21-al2023@sha256:862dc6a93b17b80773ec98dce64d0e5bb6facf1344fbb9e91be215d596a96f6e
+FROM public.ecr.aws/amazoncorretto/amazoncorretto:21-al2023@sha256:7c5b23082a808d518074340306994b617fb8aac6e3f81f010dfbf3d869edd276
 
 WORKDIR /app
 
