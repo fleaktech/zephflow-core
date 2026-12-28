@@ -15,6 +15,8 @@ package io.fleak.zephflow.lib.commands.kafkasink;
 
 import io.fleak.zephflow.api.*;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
+import io.fleak.zephflow.lib.kafka.KafkaClientProperties;
+import java.util.List;
 
 public class KafkaSinkCommandFactory extends CommandFactory {
   private final KafkaProducerClientFactory kafkaProducerClientFactory;
@@ -39,5 +41,19 @@ public class KafkaSinkCommandFactory extends CommandFactory {
   @Override
   public CommandType commandType() {
     return CommandType.SINK;
+  }
+
+  @Override
+  public List<SinkDeliveryContract> deliveryContracts() {
+    var buffer = new SinkDeliveryContract.MemoryBuffer(KafkaClientProperties.PRODUCER_BUFFER_BYTES);
+    return List.of(
+        SinkDeliveryContract.atLeastOnce("io.fleak.zephflow.runner.KafkaSinkCrashTest")
+            .inMode("WAIT_FOR_ACK (default)")
+            .buffering(buffer),
+        SinkDeliveryContract.notYetVerified()
+            .inMode("WAIT_FOR_ACK, storeAndForwardEnabled")
+            .buffering(buffer)
+            .storingAndForwarding(new KafkaSinkDto.Config().getLocalStoreMaxBytes()),
+        SinkDeliveryContract.bestEffort().inMode("FIRE_AND_FORGET").buffering(buffer));
   }
 }

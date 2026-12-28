@@ -13,9 +13,16 @@
  */
 package io.fleak.zephflow.api;
 
+import java.util.List;
+
 /** Created by bolei on 9/4/24 */
 public abstract class CommandFactory {
   public abstract OperatorCommand createCommand(String nodeId, JobContext jobContext);
 
   public abstract CommandType commandType();
+
+  /** One contract per delivery mode. Every sink declares at least one; other commands none. */
+  public List<SinkDeliveryContract> deliveryContracts() {
+    return List.of();
+  }
 }

@@ -17,9 +17,11 @@ import io.fleak.zephflow.api.CommandFactory;
 import io.fleak.zephflow.api.CommandType;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
+import io.fleak.zephflow.api.SinkDeliveryContract;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
 import java.net.http.HttpClient;
 import java.time.Duration;
+import java.util.List;
 import java.util.function.Supplier;
 
 public class AzureMonitorSinkCommandFactory extends CommandFactory {
@@ -50,5 +52,10 @@ public class AzureMonitorSinkCommandFactory extends CommandFactory {
   @Override
   public CommandType commandType() {
     return CommandType.SINK;
+  }
+
+  @Override
+  public List<SinkDeliveryContract> deliveryContracts() {
+    return List.of(SinkDeliveryContract.notYetVerified());
   }
 }

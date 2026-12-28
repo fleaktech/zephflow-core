@@ -17,8 +17,10 @@ import io.fleak.zephflow.api.CommandFactory;
 import io.fleak.zephflow.api.CommandType;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
+import io.fleak.zephflow.api.SinkDeliveryContract;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
 import io.fleak.zephflow.lib.commands.azureeventhub.AzureEventHubClientFactory;
+import java.util.List;
 
 /** Creates {@link AzureEventHubSinkCommand} instances. */
 public class AzureEventHubSinkCommandFactory extends CommandFactory {
@@ -44,5 +46,10 @@ public class AzureEventHubSinkCommandFactory extends CommandFactory {
   @Override
   public CommandType commandType() {
     return CommandType.SINK;
+  }
+
+  @Override
+  public List<SinkDeliveryContract> deliveryContracts() {
+    return List.of(SinkDeliveryContract.notYetVerified());
   }
 }

@@ -17,7 +17,9 @@ import io.fleak.zephflow.api.CommandFactory;
 import io.fleak.zephflow.api.CommandType;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
+import io.fleak.zephflow.api.SinkDeliveryContract;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
+import java.util.List;
 
 public class DatabricksSinkCommandFactory extends CommandFactory {
   @Override
@@ -31,5 +33,14 @@ public class DatabricksSinkCommandFactory extends CommandFactory {
   @Override
   public CommandType commandType() {
     return CommandType.SINK;
+  }
+
+  @Override
+  public List<SinkDeliveryContract> deliveryContracts() {
+    DatabricksSinkDto.Config defaults = new DatabricksSinkDto.Config();
+    return List.of(
+        SinkDeliveryContract.notYetVerified()
+            .buffering(defaults.getBatchSize(), defaults.getFlushIntervalMillis())
+            .givingUpOn("a COPY INTO that fails after its validation, or any with force=true"));
   }
 }
