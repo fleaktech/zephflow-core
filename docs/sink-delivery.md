@@ -1,7 +1,7 @@
 # Sink delivery
 
 Generated from the declaration next to each sink. To update it, run
-`./gradlew :runner:test --tests '*SinkDeliveryContractTest' -DsinkDelivery.update=true`.
+`./gradlew :lib:test --tests '*SinkDeliveryContractTest' -DsinkDelivery.update=true`.
 
 A job that sets `SINK_SPILL_AFTER_MS` gives every sink without store-and-forward a local disk
 queue; this table describes sinks without it.

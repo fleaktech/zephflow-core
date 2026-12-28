@@ -8,7 +8,6 @@ def brokerRestart = ['**/KafkaSinkBrokerRestartTest.class', '**/KafkaSinkBrokerR
 
 tasks.named('test') {
   exclude brokerRestart
-  systemProperty 'sinkDelivery.update', System.getProperty('sinkDelivery.update', 'false')
   useJUnitPlatform()
   testLogging.showStandardStreams = true
   // Chronicle Queue memory-maps files via JDK internals; Java 17+ needs these opened/exported.

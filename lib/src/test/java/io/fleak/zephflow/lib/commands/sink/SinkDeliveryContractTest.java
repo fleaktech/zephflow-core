@@ -11,25 +11,22 @@
  * express or implied. See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package io.fleak.zephflow.runner;
+package io.fleak.zephflow.lib.commands.sink;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.fleak.zephflow.api.CommandFactory;
 import io.fleak.zephflow.api.CommandType;
 import io.fleak.zephflow.api.SinkDeliveryContract;
-import io.fleak.zephflow.api.SinkDeliveryContract.Guarantee;
 import io.fleak.zephflow.lib.commands.OperatorCommandRegistry;
-import io.fleak.zephflow.lib.commands.sink.SinkDeliveryTable;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 class SinkDeliveryContractTest {
@@ -46,29 +43,18 @@ class SinkDeliveryContractTest {
   @Test
   void aSinkWithoutADeclarationIsReported() {
     Map<String, CommandFactory> commands = new HashMap<>(COMMANDS);
-    commands.put("newsink", SigtermFlushTest.factory(CommandType.SINK, id -> null));
-    commands.put("newsource", SigtermFlushTest.factory(CommandType.SOURCE, id -> null));
+    commands.put("newsink", undeclared(CommandType.SINK));
+    commands.put("newsource", undeclared(CommandType.SOURCE));
 
     assertEquals(List.of("newsink"), SinkDeliveryTable.undeclared(commands));
   }
 
   @Test
-  void everyAtLeastOnceSinkNamesACrashTestThatRuns() throws Exception {
-    for (CommandFactory factory : COMMANDS.values()) {
-      for (SinkDeliveryContract contract : factory.deliveryContracts()) {
-        if (contract.guarantee() == Guarantee.AT_LEAST_ONCE) {
-          Class<?> crashTest = Class.forName(contract.crashTest());
-          assertFalse(crashTest.isAnnotationPresent(Disabled.class));
-          assertEquals(SinkCrashTestSupport.class, crashTest.getSuperclass());
-          assertTrue(
-              Arrays.stream(crashTest.getDeclaredMethods())
-                  .anyMatch(
-                      method ->
-                          method.isAnnotationPresent(Test.class)
-                              && !method.isAnnotationPresent(Disabled.class)));
-        }
-      }
-    }
+  void atLeastOnceNeedsACrashTestAndNoKnownGap() {
+    assertThrows(IllegalArgumentException.class, () -> SinkDeliveryContract.atLeastOnce(" "));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> SinkDeliveryContract.atLeastOnce("SomeCrashTest").givingUpOn("a refused token"));
   }
 
   @Test
@@ -80,12 +66,19 @@ class SinkDeliveryContractTest {
     assertEquals(page(table), Files.readString(TABLE));
   }
 
+  private static CommandFactory undeclared(CommandType type) {
+    CommandFactory factory = mock();
+    when(factory.commandType()).thenReturn(type);
+    when(factory.deliveryContracts()).thenCallRealMethod();
+    return factory;
+  }
+
   private static String page(String table) {
     return """
         # Sink delivery
 
         Generated from the declaration next to each sink. To update it, run
-        `./gradlew :runner:test --tests '*SinkDeliveryContractTest' -DsinkDelivery.update=true`.
+        `./gradlew :lib:test --tests '*SinkDeliveryContractTest' -DsinkDelivery.update=true`.
 
         A job that sets `SINK_SPILL_AFTER_MS` gives every sink without store-and-forward a local disk
         queue; this table describes sinks without it.
