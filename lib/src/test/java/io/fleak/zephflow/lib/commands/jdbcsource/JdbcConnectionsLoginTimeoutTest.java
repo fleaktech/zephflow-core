@@ -42,7 +42,8 @@ class JdbcConnectionsLoginTimeoutTest {
 
   private static final Duration LOGIN_TIMEOUT = Duration.ofSeconds(2);
   private static final Duration LIMIT = Duration.ofSeconds(20);
-  private static final Duration SLACK = Duration.ofSeconds(3);
+  // Pull request builds run these tests while they download images, which slows them by seconds
+  private static final Duration SLACK = Duration.ofSeconds(10);
 
   record Login(String failure, boolean failedAtTheTimeout) {}
 

@@ -15,7 +15,8 @@ package io.fleak.zephflow.api;
 
 /**
  * Thrown by {@link SourceEventAcceptor#beforeCommit} when records handed over may not have reached
- * their sinks. The run must end as failed, so that it is retried from the last committed position.
+ * their sinks. Unless the source was stopping anyway, the run must end as failed, so that it is
+ * retried from the last committed position.
  */
 public class DeliveryNotConfirmedException extends RuntimeException {
   private final String nodeId;

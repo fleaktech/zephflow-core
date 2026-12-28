@@ -113,6 +113,7 @@ class SqsSourceBufferedSinkDeliveryTest {
     CompletableFuture<Void> write = CompletableFuture.runAsync(sink::writeHeldRecords);
     assertTrue(sink.awaitWriteStarted());
 
+    sink.giveUpWritesAfter(Duration.ofSeconds(1));
     source.requestStop();
     loop.join(TIMEOUT.toMillis());
     sink.releaseWrites();

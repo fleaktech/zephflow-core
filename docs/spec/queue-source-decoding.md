@@ -202,7 +202,7 @@ As in the message-source spec 8, and:
   delivered and dead-lettered again, as today.
 - SQS deletes, and Pub/Sub acknowledges, a message only once the sinks have delivered its records.
   A sink that holds records in memory (S3, Azure Blob, Databricks, Splunk HEC, Snowflake) delays
-  the delete or ack until it writes its batch; messages still held or being written when the job
+  the delete or ack until it writes its batch; messages whose write is not confirmed when the job
   stops stay on the queue or subscription, and are delivered again after the visibility timeout or
   ack deadline. While a delete or ack waits, the source keeps the message from being delivered
   again before each receive or pull, so it is not handed out with a new receipt handle or ack id:
@@ -221,8 +221,9 @@ As in the message-source spec 8, and:
 
   The extension runs on the fetching thread, so a pause or a sink write that blocks that thread
   past the visibility timeout or ack deadline can still let the message be delivered again (a
-  duplicate, not a loss). Pausing writes the held records and deletes or acknowledges their
-  messages first.
+  duplicate, not a loss). Pausing or stopping writes the held records and deletes or acknowledges
+  their messages first. A stop does not interrupt a receive or pull: when the job ends during one,
+  the messages whose delete or ack still waits are delivered again too.
 - SQS bodies are text: the fetcher re-encodes each body as UTF-8 before decoding, so compressed
   data and binary formats (avro, protobuf, parquet) cannot arrive intact, as on StdIn. A `decoding`
   with a codec other than `auto`, or with a binary format, passes validation and then fails on

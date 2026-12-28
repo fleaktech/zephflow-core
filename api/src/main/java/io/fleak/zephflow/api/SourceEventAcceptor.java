@@ -27,7 +27,8 @@ public interface SourceEventAcceptor extends Consumer<List<RecordFleakData>> {
   /**
    * Called before the source commits its read position. Throws {@link
    * DeliveryNotConfirmedException} if records handed over so far may not have reached their sinks,
-   * in which case the source must stop without committing and let the exception end the run.
+   * in which case the source must stop without committing and, unless it was stopping anyway, let
+   * the exception end the run.
    */
   default void beforeCommit() {}
 

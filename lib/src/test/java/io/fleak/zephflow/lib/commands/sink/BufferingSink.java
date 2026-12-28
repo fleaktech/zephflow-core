@@ -20,6 +20,7 @@ import io.fleak.zephflow.api.SourceEventAcceptor;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -95,6 +96,11 @@ public class BufferingSink implements SourceEventAcceptor {
 
   public void releaseWrites() {
     flusher.writeGate.countDown();
+  }
+
+  /** Gives writes the time a stopping pipeline has left for them; a write cut short is given up. */
+  public void giveUpWritesAfter(Duration remaining) {
+    flusher.prepareForTermination(Instant.now().plus(remaining));
   }
 
   public void close() {

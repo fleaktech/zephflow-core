@@ -26,6 +26,7 @@ import io.fleak.zephflow.lib.TestUtils;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.commands.sink.BufferingSink;
 import jakarta.jms.*;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.BooleanSupplier;
@@ -158,10 +159,32 @@ public class ActiveMqSourceCommandTest {
   }
 
   @Test
-  void messagesTheSinkStillHoldsWhenTheSourceStopsAreDeliveredAgain() throws Exception {
+  void messagesTheSinkStillHoldsWhenTheSourceStopsAreWrittenAndNotDeliveredAgain()
+      throws Exception {
     String queueName = "held-queue-" + System.currentTimeMillis();
     sendMessages(queueName, false);
     BufferingSink sink = new BufferingSink();
+    ActiveMqSourceCommand command = queueSource(queueName);
+    Thread loop = new Thread(() -> command.execute("test_user", sink));
+    loop.start();
+    try {
+      awaitTrue(() -> sink.acceptedBatches() == 3);
+    } finally {
+      command.requestStop();
+      loop.join(TimeUnit.SECONDS.toMillis(10));
+      sink.close();
+    }
+
+    assertEquals(List.of(3), sink.writtenBatchSizes());
+    assertEquals(List.of(), receiveAll(queueName));
+  }
+
+  @Test
+  void messagesTheSinkCannotWriteBeforeTheSourceStopsAreDeliveredAgain() throws Exception {
+    String queueName = "unwritten-queue-" + System.currentTimeMillis();
+    sendMessages(queueName, false);
+    BufferingSink sink = new BufferingSink();
+    sink.giveUpWritesAfter(Duration.ZERO);
     ActiveMqSourceCommand command = queueSource(queueName);
     Thread loop = new Thread(() -> command.execute("test_user", sink));
     loop.start();

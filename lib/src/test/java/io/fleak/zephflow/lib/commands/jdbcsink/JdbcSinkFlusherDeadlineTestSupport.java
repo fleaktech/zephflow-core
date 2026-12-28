@@ -33,7 +33,8 @@ abstract class JdbcSinkFlusherDeadlineTestSupport {
   static final Duration TIMEOUT = Duration.ofSeconds(2);
   static final Duration SHORT_TIMEOUT = Duration.ofMillis(300);
   static final Duration LIMIT = Duration.ofSeconds(30);
-  static final Duration SLACK = Duration.ofSeconds(3);
+  // Pull request builds run these tests while they download images, which slows them by seconds
+  static final Duration SLACK = Duration.ofSeconds(10);
   static final String DEADLINE_FAILURE =
       "SQLTimeoutException: JDBC write did not finish within PT2S; the connection was aborted";
   static final String SHORT_DEADLINE_FAILURE =

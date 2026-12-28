@@ -138,11 +138,13 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         processFetchedData(
             convertedResults, sourceEventAcceptor, committer, dlqWriter, encoder, commitStrategy);
       }
+      if (!deferredCommits.isEmpty()) {
+        // Before the sinks close, so the next run does not read again what they still hold
+        deferredCommits.commitAll(sourceEventAcceptor);
+      }
       // A source without commits has not waited for its dead letters yet
       flushDeadLetters(dlqWriter);
-    } catch (DeliveryNotConfirmedException e) {
-      throw e;
-    } catch (DeadLetterNotStoredException e) {
+    } catch (DeliveryNotConfirmedException | DeadLetterNotStoredException e) {
       if (!stopping.get()) {
         throw e;
       }
@@ -419,7 +421,9 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         complete = true;
       } catch (PipelineTerminatedException e) {
         stopForTerminatedPipeline();
-        return;
+        // The batch ends before this record; the next run reads it again
+        handledRecords = index;
+        break;
       } catch (Exception e) {
         log.debug(
             "failed to process {} records",
@@ -607,9 +611,9 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     return true;
   }
 
-  /** Leaves the records in hand unacknowledged and uncommitted, to be read again. */
+  /** Leaves the record in hand unacknowledged and uncommitted, to be read again. */
   private void stopForTerminatedPipeline() {
-    log.info("Pipeline terminated; source {} stops without committing the records in hand", nodeId);
+    log.info("Pipeline terminated; source {} stops without committing the record in hand", nodeId);
     requestStop();
   }
 
