@@ -545,14 +545,16 @@ Small PRs into the integration branch `feature/s3rt-decoder`; the user merges it
 
 - A message is deleted only once the sinks have delivered its records, as on the SQS source. A
   sink that holds records in memory (S3, Azure Blob, Databricks, Splunk HEC, Snowflake) delays the
-  delete until it writes its batch; messages still held or being written when the job stops stay on
+  delete until it writes its batch; messages whose write is not confirmed when the job stops stay on
   the queue and are received again after the visibility timeout. While a delete waits, the source
   extends the message's visibility before each receive, for at least the receive's wait plus five
   seconds, so SQS does not hand it out again. This needs `sqs:ChangeMessageVisibility`; without it
   the source logs a warning on each receive and a message whose delete waits that long can be
   received again; its receive count then rises, and a message received more than `maxRetries`
   times is dead-lettered (or, without a DLQ, dropped) even while the sink still holds its records. A message still being processed
-  is not extended (2). Pausing writes the held records and deletes their messages first.
+  is not extended (2). Pausing or stopping writes the held records and deletes their messages first.
+  A stop does not interrupt a receive: when the job ends during one, the messages whose delete
+  still waits are received again too.
 - A record already emitted from an object stays emitted when the object later fails; the DLQ entry
   says where it failed. A crash or stop before the commit emits the message's records again.
 - One receive takes up to `maxNumberOfMessages` messages under one visibility timeout, and they are

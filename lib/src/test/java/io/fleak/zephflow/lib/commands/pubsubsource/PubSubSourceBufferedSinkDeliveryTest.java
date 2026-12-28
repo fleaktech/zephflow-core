@@ -44,7 +44,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * The Pub/Sub source acknowledges a message only once a sink that batches records in memory has
- * written the batch holding it, so a message the sink still holds is delivered again.
+ * written the batch holding it, so a message whose write is not confirmed is delivered again.
  */
 class PubSubSourceBufferedSinkDeliveryTest {
 
@@ -123,6 +123,7 @@ class PubSubSourceBufferedSinkDeliveryTest {
     CompletableFuture<Void> write = CompletableFuture.runAsync(sink::writeHeldRecords);
     assertTrue(sink.awaitWriteStarted());
 
+    sink.giveUpWritesAfter(Duration.ofSeconds(1));
     source.requestStop();
     loop.join(TIMEOUT.toMillis());
     sink.releaseWrites();

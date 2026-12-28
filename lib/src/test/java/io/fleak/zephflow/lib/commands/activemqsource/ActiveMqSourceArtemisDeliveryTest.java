@@ -28,6 +28,7 @@ import jakarta.jms.MessageConsumer;
 import jakarta.jms.MessageProducer;
 import jakarta.jms.Session;
 import jakarta.jms.TextMessage;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -57,10 +58,24 @@ class ActiveMqSourceArtemisDeliveryTest {
           .waitingFor(Wait.forLogMessage(".*AMQ221007.*", 1));
 
   @Test
-  void messagesTheSinkStillHoldsWhenTheSourceStopsAreDeliveredAgain() throws Exception {
+  void messagesTheSinkStillHoldsWhenTheSourceStopsAreWrittenAndNotDeliveredAgain()
+      throws Exception {
     String queueName = "held-queue-" + System.nanoTime();
     send(queueName);
     BufferingSink sink = new BufferingSink();
+
+    readAllThenStop(queueName, sink, false);
+
+    assertEquals(List.of(3), sink.writtenBatchSizes());
+    assertEquals(List.of(), receiveAll(queueName));
+  }
+
+  @Test
+  void messagesTheSinkCannotWriteBeforeTheSourceStopsAreDeliveredAgain() throws Exception {
+    String queueName = "unwritten-queue-" + System.nanoTime();
+    send(queueName);
+    BufferingSink sink = new BufferingSink();
+    sink.giveUpWritesAfter(Duration.ZERO);
 
     readAllThenStop(queueName, sink, false);
 

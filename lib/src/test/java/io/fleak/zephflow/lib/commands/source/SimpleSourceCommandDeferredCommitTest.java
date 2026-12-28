@@ -16,6 +16,8 @@ package io.fleak.zephflow.lib.commands.source;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.fleak.zephflow.api.DeliveryCheck;
+import io.fleak.zephflow.api.DeliveryNotConfirmedException;
+import io.fleak.zephflow.api.PipelineTerminatedException;
 import io.fleak.zephflow.api.SourceEventAcceptor;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import java.time.Duration;
@@ -42,8 +44,11 @@ class SimpleSourceCommandDeferredCommitTest {
   private final AtomicInteger accepted = new AtomicInteger();
   private final AtomicInteger marks = new AtomicInteger();
   private final AtomicBoolean delivered = new AtomicBoolean();
+  private volatile int terminatedAtRecord;
+  private volatile boolean givesUpWrites;
   private volatile List<List<Integer>> fetches = List.of();
   private Thread loop;
+  private volatile Throwable loopFailure;
 
   private final Fetcher<Integer> fetcher =
       new Fetcher<>() {
@@ -93,7 +98,9 @@ class SimpleSourceCommandDeferredCommitTest {
       new SourceEventAcceptor() {
         @Override
         public void accept(List<RecordFleakData> records) {
-          accepted.incrementAndGet();
+          if (accepted.incrementAndGet() == terminatedAtRecord) {
+            throw new PipelineTerminatedException("Pipeline terminated while processing records");
+          }
         }
 
         @Override
@@ -113,13 +120,18 @@ class SimpleSourceCommandDeferredCommitTest {
             @Override
             public void awaitDelivered() {
               calls.add("send held records");
+              if (givesUpWrites) {
+                throw new DeliveryNotConfirmedException("sink", new IllegalStateException("down"));
+              }
               delivered.set(true);
             }
           };
         }
 
         @Override
-        public void terminate() {}
+        public void terminate() {
+          calls.add("close sinks");
+        }
       };
 
   @AfterEach
@@ -172,6 +184,50 @@ class SimpleSourceCommandDeferredCommitTest {
   }
 
   @Test
+  void stoppingSendsHeldRecordsAndCommitsEveryPosition() throws Exception {
+    fetches = List.of(List.of(1, 2, 3));
+    SimpleSourceCommand<Integer> source = start();
+    awaitTrue(() -> marks.get() == 2);
+
+    source.requestStop();
+    loop.join(TIMEOUT.toMillis());
+
+    assertFalse(loop.isAlive());
+    assertEquals(
+        List.of("send held records", "commit 2", "commit 3", "close sinks"),
+        new ArrayList<>(calls));
+  }
+
+  @Test
+  void aRecordThatFailsWhileStoppingIsReadAgainButNotTheOnesBeforeIt() throws Exception {
+    fetches = List.of(List.of(1, 2, 3, 4, 5));
+    terminatedAtRecord = 4;
+
+    start();
+    loop.join(TIMEOUT.toMillis());
+
+    assertFalse(loop.isAlive());
+    assertEquals(
+        List.of("send held records", "commit 2", "commit 3", "close sinks"),
+        new ArrayList<>(calls));
+  }
+
+  @Test
+  void aStopWithoutConfirmedDeliveryCommitsNothingAndDoesNotFailTheRun() throws Exception {
+    fetches = List.of(List.of(1, 2, 3));
+    givesUpWrites = true;
+    SimpleSourceCommand<Integer> source = start();
+    awaitTrue(() -> marks.get() == 2);
+
+    source.requestStop();
+    loop.join(TIMEOUT.toMillis());
+
+    assertFalse(loop.isAlive());
+    assertNull(loopFailure);
+    assertEquals(List.of("send held records", "close sinks"), new ArrayList<>(calls));
+  }
+
+  @Test
   void aFailedDeliveryMarkStopsTheSourceWithoutCommitting() throws Exception {
     fetches = List.of(List.of(1, 2, 3));
     SourceEventAcceptor failingAcceptor =
@@ -200,6 +256,7 @@ class SimpleSourceCommandDeferredCommitTest {
   private SimpleSourceCommand<Integer> start() {
     SimpleSourceCommand<Integer> source = SourceLoopHarness.source(fetcher, converter(), null);
     loop = new Thread(() -> source.execute("user", acceptor));
+    loop.setUncaughtExceptionHandler((thread, thrown) -> loopFailure = thrown);
     loop.start();
     return source;
   }

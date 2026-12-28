@@ -312,12 +312,12 @@ PR 4, with approval.
   session mode, since the standard modes acknowledge everything received before the message too),
   and only once the sinks have delivered its records. A sink that holds records in memory (S3,
   Azure Blob, Databricks, Splunk HEC, Snowflake) delays the ack until it writes its batch; messages
-  still held or being written when the job stops are delivered again once the session closes. The
+  whose write is not confirmed when the job stops are delivered again once the session closes. The
   broker keeps unacknowledged messages assigned to the consumer, so a queue's other consumers do
-  not get them meanwhile. Pausing writes the held records and acknowledges their messages first. A
-  message whose body cannot be read (not a `TextMessage` or `BytesMessage`) is logged and
-  acknowledged unread with the next position, as the transaction's commit did before. The ack needs
-  no broker permission beyond consuming.
+  not get them meanwhile. Pausing or stopping writes the held records and acknowledges their
+  messages first. A message whose body cannot be read (not a `TextMessage` or `BytesMessage`) is
+  logged and acknowledged unread with the next position, as the transaction's commit did before. The
+  ack needs no broker permission beyond consuming.
 - A Kinesis record without an explicit hash key has a null metadata value, which the DLQ's Avro
   schema cannot hold, so its DLQ entry (and the others written in the same flush) is dropped with a
   log line, as today.

@@ -38,6 +38,10 @@ final class DeferredCommits {
     }
   }
 
+  boolean isEmpty() {
+    return pending.isEmpty();
+  }
+
   void commitAll(SourceEventAcceptor sourceEventAcceptor) throws Exception {
     sourceEventAcceptor.markDelivery().awaitDelivered();
     while (!pending.isEmpty()) {
