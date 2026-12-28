@@ -17,7 +17,9 @@ import io.fleak.zephflow.api.CommandFactory;
 import io.fleak.zephflow.api.CommandType;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
+import io.fleak.zephflow.api.SinkDeliveryContract;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
+import java.util.List;
 
 public class SplunkHecSinkCommandFactory extends CommandFactory {
 
@@ -33,5 +35,18 @@ public class SplunkHecSinkCommandFactory extends CommandFactory {
   @Override
   public CommandType commandType() {
     return CommandType.SINK;
+  }
+
+  @Override
+  public List<SinkDeliveryContract> deliveryContracts() {
+    SplunkHecSinkDto.Config defaults = new SplunkHecSinkDto.Config();
+    SinkDeliveryContract contract =
+        SinkDeliveryContract.notYetVerified()
+            .buffering(defaults.getBatchSize(), defaults.getFlushIntervalMillis());
+    return List.of(
+        contract.inMode("default").givingUpOn("a refused token (401, 403) or index"),
+        contract
+            .inMode("storeAndForwardEnabled")
+            .storingAndForwarding(defaults.getLocalStoreMaxBytes()));
   }
 }

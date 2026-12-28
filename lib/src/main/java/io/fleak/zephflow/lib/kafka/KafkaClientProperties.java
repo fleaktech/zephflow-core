@@ -32,6 +32,9 @@ import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 
 public final class KafkaClientProperties {
+
+  public static final long PRODUCER_BUFFER_BYTES = 64L << 20;
+
   private KafkaClientProperties() {}
 
   public static Properties source(KafkaSourceDto.Config config) {
@@ -134,7 +137,7 @@ public final class KafkaClientProperties {
 
     props.put(ProducerConfig.BATCH_SIZE_CONFIG, "65536");
     props.put(ProducerConfig.LINGER_MS_CONFIG, "10");
-    props.put(ProducerConfig.BUFFER_MEMORY_CONFIG, "67108864");
+    props.put(ProducerConfig.BUFFER_MEMORY_CONFIG, Long.toString(PRODUCER_BUFFER_BYTES));
     props.put(ProducerConfig.COMPRESSION_TYPE_CONFIG, "lz4");
     props.put(ProducerConfig.ACKS_CONFIG, waitForBrokerAcks ? "all" : "1");
     props.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, "5");

@@ -169,6 +169,10 @@ tasks.named('test') {
   if (System.getProperty('autoframing.snapshot.update') != null) {
     systemProperty 'autoframing.snapshot.update', System.getProperty('autoframing.snapshot.update')
   }
+  // -DsinkDelivery.update=true rewrites docs/sink-delivery.md
+  if (System.getProperty('sinkDelivery.update') != null) {
+    systemProperty 'sinkDelivery.update', System.getProperty('sinkDelivery.update')
+  }
   // Chronicle Queue memory-maps files via JDK internals; Java 17+ needs these opened/exported.
   jvmArgs += [
     '--add-exports', 'java.base/jdk.internal.ref=ALL-UNNAMED',

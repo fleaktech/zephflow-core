@@ -17,8 +17,10 @@ import io.fleak.zephflow.api.CommandFactory;
 import io.fleak.zephflow.api.CommandType;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
+import io.fleak.zephflow.api.SinkDeliveryContract;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
+import java.util.List;
 
 /** Created by bolei on 9/4/24 */
 public class KinesisSinkCommandFactory extends CommandFactory {
@@ -34,5 +36,10 @@ public class KinesisSinkCommandFactory extends CommandFactory {
   @Override
   public CommandType commandType() {
     return CommandType.SINK;
+  }
+
+  @Override
+  public List<SinkDeliveryContract> deliveryContracts() {
+    return List.of(SinkDeliveryContract.notYetVerified());
   }
 }

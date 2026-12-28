@@ -17,7 +17,9 @@ import io.fleak.zephflow.api.CommandFactory;
 import io.fleak.zephflow.api.CommandType;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
+import io.fleak.zephflow.api.SinkDeliveryContract;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
+import java.util.List;
 
 public class ZerobusSinkCommandFactory extends CommandFactory {
   @Override
@@ -31,5 +33,15 @@ public class ZerobusSinkCommandFactory extends CommandFactory {
   @Override
   public CommandType commandType() {
     return CommandType.SINK;
+  }
+
+  @Override
+  public List<SinkDeliveryContract> deliveryContracts() {
+    ZerobusSinkDto.Config defaults = new ZerobusSinkDto.Config();
+    return List.of(
+        SinkDeliveryContract.notYetVerified().inMode("default"),
+        SinkDeliveryContract.notYetVerified()
+            .inMode("storeAndForwardEnabled")
+            .storingAndForwarding(defaults.getLocalStoreMaxBytes()));
   }
 }

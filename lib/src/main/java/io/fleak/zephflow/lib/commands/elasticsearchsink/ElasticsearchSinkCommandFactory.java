@@ -17,7 +17,9 @@ import io.fleak.zephflow.api.CommandFactory;
 import io.fleak.zephflow.api.CommandType;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
+import io.fleak.zephflow.api.SinkDeliveryContract;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
+import java.util.List;
 
 public class ElasticsearchSinkCommandFactory extends CommandFactory {
 
@@ -33,5 +35,10 @@ public class ElasticsearchSinkCommandFactory extends CommandFactory {
   @Override
   public CommandType commandType() {
     return CommandType.SINK;
+  }
+
+  @Override
+  public List<SinkDeliveryContract> deliveryContracts() {
+    return List.of(SinkDeliveryContract.notYetVerified());
   }
 }

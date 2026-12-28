@@ -17,8 +17,10 @@ import io.fleak.zephflow.api.CommandFactory;
 import io.fleak.zephflow.api.CommandType;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
+import io.fleak.zephflow.api.SinkDeliveryContract;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
+import java.util.List;
 
 /** Created by bolei on 9/4/24 */
 public class S3SinkCommandFactory extends CommandFactory {
@@ -34,5 +36,18 @@ public class S3SinkCommandFactory extends CommandFactory {
   @Override
   public CommandType commandType() {
     return CommandType.SINK;
+  }
+
+  @Override
+  public List<SinkDeliveryContract> deliveryContracts() {
+    S3SinkDto.Config defaults = new S3SinkDto.Config();
+    return List.of(
+        SinkDeliveryContract.atLeastOnce("io.fleak.zephflow.runner.S3SinkCrashTest")
+            .inMode("default")
+            .buffering(defaults.getBatchSize(), defaults.getFlushIntervalMillis()),
+        SinkDeliveryContract.notYetVerified()
+            .inMode("storeAndForwardEnabled")
+            .buffering(defaults.getBatchSize(), defaults.getFlushIntervalMillis())
+            .storingAndForwarding(defaults.getLocalStoreMaxBytes()));
   }
 }
