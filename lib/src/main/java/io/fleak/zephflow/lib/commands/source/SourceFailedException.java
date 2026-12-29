@@ -21,8 +21,4 @@ public class SourceFailedException extends RuntimeException {
   public SourceFailedException(String message) {
     super(message);
   }
-
-  public SourceFailedException(String message, Throwable cause) {
-    super(message, cause);
-  }
 }
