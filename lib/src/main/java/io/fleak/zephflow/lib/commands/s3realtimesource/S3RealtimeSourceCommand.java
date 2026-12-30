@@ -24,11 +24,11 @@ import io.fleak.zephflow.lib.commands.source.*;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import java.io.IOException;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.stream.Stream;
 import lombok.AccessLevel;
 import lombok.Getter;
 import org.apache.commons.lang3.StringUtils;
@@ -59,15 +59,10 @@ public class S3RealtimeSourceCommand extends SimpleSourceCommand<S3EventMessage>
       String nodeId) {
     S3RealtimeSourceDto.Config config = (S3RealtimeSourceDto.Config) commandConfig;
 
-    boolean oneCredential =
-        StringUtils.trimToNull(config.getS3CredentialId()) == null
-            || config.getS3CredentialId().equals(config.getCredentialId());
     return credentialsSource(jobContext, config, config.getCredentialId())
         .ownedBy(
             sqsCredentials ->
-                (oneCredential
-                        ? sqsCredentials
-                        : credentialsSource(jobContext, config, config.getS3CredentialId()))
+                s3CredentialsSource(jobContext, config, sqsCredentials)
                     .ownedBy(
                         s3Credentials ->
                             createExecutionContext(
@@ -77,6 +72,17 @@ public class S3RealtimeSourceCommand extends SimpleSourceCommand<S3EventMessage>
                                 nodeId,
                                 sqsCredentials,
                                 s3Credentials)));
+  }
+
+  private AwsCredentialsSource s3CredentialsSource(
+      JobContext jobContext,
+      S3RealtimeSourceDto.Config config,
+      AwsCredentialsSource sqsCredentials) {
+    String s3CredentialId = config.getS3CredentialId();
+    if (StringUtils.isBlank(s3CredentialId) || s3CredentialId.equals(config.getCredentialId())) {
+      return sqsCredentials;
+    }
+    return credentialsSource(jobContext, config, s3CredentialId);
   }
 
   private AwsCredentialsSource credentialsSource(
@@ -147,7 +153,7 @@ public class S3RealtimeSourceCommand extends SimpleSourceCommand<S3EventMessage>
         new S3RealtimeSourceFetcher(
             sqsClient,
             s3Clients,
-            List.of(sqsCredentials, s3Credentials),
+            Stream.of(sqsCredentials, s3Credentials).distinct().toList(),
             config.getQueueUrl(),
             orDefault(
                 config.getMaxNumberOfMessages(),

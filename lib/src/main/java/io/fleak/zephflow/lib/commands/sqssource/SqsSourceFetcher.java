@@ -236,12 +236,10 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
 
   @Override
   public void close() throws IOException {
-    try {
+    try (credentials) {
       if (sqsClient != null) {
         sqsClient.close();
       }
-    } finally {
-      credentials.close();
     }
   }
 }

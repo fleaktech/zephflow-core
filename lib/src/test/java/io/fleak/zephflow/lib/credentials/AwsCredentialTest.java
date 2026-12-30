@@ -106,6 +106,7 @@ class AwsCredentialTest {
             "enforces an external ID but has none",
             Map.of("roleArn", ROLE_ARN, "enforceExternalId", true)),
         Arguments.of("has role fields but no roleArn", Map.of("externalId", "an-external-id")),
+        Arguments.of("has role fields but no roleArn", Map.of("roleArn", " ")),
         Arguments.of("needs both username and password", Map.of("username", "AKIAEXAMPLE")),
         Arguments.of(
             "needs both username and password",

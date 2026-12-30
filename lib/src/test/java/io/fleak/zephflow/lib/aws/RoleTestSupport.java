@@ -29,11 +29,9 @@ import software.amazon.awssdk.services.sts.model.AssumeRoleResponse;
 import software.amazon.awssdk.services.sts.model.Credentials;
 import software.amazon.awssdk.services.sts.model.StsException;
 
-/** Fakes of AWS STS for tests of nodes that sign with a role. */
 public final class RoleTestSupport {
   private RoleTestSupport() {}
 
-  /** A factory whose roles are assumed through {@code stsClient} and never through AWS. */
   public static AwsClientFactory factoryAssumingThrough(StsClient stsClient) {
     return new AwsClientFactory() {
       @Override
@@ -43,7 +41,6 @@ public final class RoleTestSupport {
     };
   }
 
-  /** A factory for which AWS refuses every role. */
   public static AwsClientFactory factoryAwsRefuses() {
     StsClient stsClient = mock(StsClient.class);
     when(stsClient.assumeRole(any(AssumeRoleRequest.class))).thenThrow(accessDenied());

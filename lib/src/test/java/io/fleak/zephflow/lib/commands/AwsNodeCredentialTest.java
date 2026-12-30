@@ -62,6 +62,7 @@ import java.util.Optional;
 import java.util.function.BiFunction;
 import java.util.stream.Stream;
 import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -74,6 +75,10 @@ class AwsNodeCredentialTest {
           "roleArn", ROLE_ARN, "externalId", "organization-external-id", "enforceExternalId", true);
   private static final AwsCredential ROLE =
       new AwsCredential.Role(ROLE_ARN, "organization-external-id", "zephflow", true);
+  private static final Map<String, Object> ACCESS_KEY_ENTRY =
+      Map.of("username", "access-key-id", "password", "secret-access-key");
+  private static final AwsCredential ACCESS_KEY =
+      new AwsCredential.AccessKey("access-key-id", "secret-access-key");
   private static final Map<String, Object> JSON_LINES_ENCODING =
       Map.of("format", Map.of("type", "json", "mode", "lines"));
   private static final Map<String, Object> NO_ENTRY = Map.of();
@@ -288,6 +293,64 @@ class AwsNodeCredentialTest {
             ExceptionUtils.getRootCause(blankId).getMessage(),
             ExceptionUtils.getRootCause(noEntry).getMessage()));
     verifyNoInteractions(factory);
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("nodes")
+  void credentialRequiredAndAnEntryWithoutAKey_failsTheStartAndBuildsNoClient(Node node) {
+    AwsClientFactory factory = mock(AwsClientFactory.class);
+
+    Throwable keylessEntry =
+        startFailure(
+            node,
+            factory,
+            Map.of(CREDENTIAL_ID, Map.of("username", "", "password", "")),
+            CREDENTIAL_ID,
+            true);
+
+    assertEquals(
+        "this node must sign with an AWS credential, and credentialId aws_credential gives none",
+        ExceptionUtils.getRootCause(keylessEntry).getMessage());
+    verifyNoInteractions(factory);
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("nodes")
+  void credentialRequiredAndOneGiven_signsWithIt(Node node) {
+    AwsClientFactory factory = mock(AwsClientFactory.class);
+
+    startFailure(node, factory, Map.of(CREDENTIAL_ID, ACCESS_KEY_ENTRY), CREDENTIAL_ID, true);
+
+    verify(factory).credentialsSource(ACCESS_KEY);
+    verifyNoMoreInteractions(factory);
+  }
+
+  @Test
+  void s3EventSourceCredentialRequiredAndNoneForItsObjects_failsTheStart() {
+    Node source =
+        nodes()
+            .filter(node -> node.configClass() == S3RealtimeSourceDto.Config.class)
+            .findFirst()
+            .orElseThrow();
+    Map<String, Object> config = new HashMap<>(source.config());
+    config.put("s3CredentialId", "s3_credential");
+    AwsClientFactory factory = mock(AwsClientFactory.class);
+    AwsCredentialsSource queueCredentials = RoleTestSupport.credentialsSourceMock();
+    when(factory.credentialsSource(ACCESS_KEY)).thenReturn(queueCredentials);
+
+    Throwable startFailure =
+        startFailure(
+            new Node(source.name(), source.configClass(), source.command(), config),
+            factory,
+            Map.of(CREDENTIAL_ID, ACCESS_KEY_ENTRY),
+            CREDENTIAL_ID,
+            true);
+
+    assertEquals(
+        "this node must sign with an AWS credential, and credentialId s3_credential gives none",
+        ExceptionUtils.getRootCause(startFailure).getMessage());
+    verify(factory).credentialsSource(ACCESS_KEY);
+    verifyNoMoreInteractions(factory);
   }
 
   @ParameterizedTest(name = "{0}")

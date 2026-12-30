@@ -41,10 +41,8 @@ public final class S3Reader implements FileReader {
 
   @Override
   public void close() {
-    try {
+    try (credentials) {
       client.close();
-    } finally {
-      credentials.close();
     }
   }
 }
