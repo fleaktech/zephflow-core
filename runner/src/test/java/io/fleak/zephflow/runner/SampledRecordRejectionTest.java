@@ -50,6 +50,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -117,19 +118,18 @@ class SampledRecordRejectionTest {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void aRecordReleasedAtTheEndOfTheInputIsTraced(boolean whileWriting) {
+  void aRecordReleasedAtTheEndOfTheInputIsTraced(boolean whileWriting) throws Exception {
     sink.rejectsWhileWriting = whileWriting;
     NoSourceDagRunner runner = runner(false, List.of(keepsFirst(10)));
     List<RecordFleakData> first = List.of(event(TOO_LARGE));
     runner.run(first, USER, CONFIG);
 
-    assertTrue(runner.releaseHeldRecords(USER));
+    runner.finishWrites(USER).get(10, TimeUnit.SECONDS);
 
     assertRejected(first, first.getFirst(), runner.takeRejectedInputs());
-    assertFalse(runner.releaseHeldRecords(USER));
+    runner.finishWrites(USER).get(10, TimeUnit.SECONDS);
     runner.terminate();
     assertEquals(1, sink.writes.size());
-    assertFalse(runner.releaseHeldRecords(USER));
   }
 
   @Test
@@ -151,7 +151,7 @@ class SampledRecordRejectionTest {
 
     assertThrows(
         NodeExecutionException.class, () -> runner.run(List.of(event(TOO_LARGE)), USER, CONFIG));
-    assertFalse(runner.releaseHeldRecords(USER));
+    assertFalse(runner.holdsRecords());
     assertTrue(runner.takeRejectedInputs().isEmpty());
   }
 

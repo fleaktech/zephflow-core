@@ -15,6 +15,7 @@ package io.fleak.zephflow.runner;
 
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_NAME_SINK_ERROR_COUNT;
 
+import com.sun.net.httpserver.HttpServer;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
@@ -24,6 +25,7 @@ import io.fleak.zephflow.lib.deadletter.DeadLetter;
 import io.fleak.zephflow.runner.dag.AdjacencyListDagDefinition;
 import io.fleak.zephflow.runner.dag.AdjacencyListDagDefinition.DagNode;
 import java.io.Serializable;
+import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -39,6 +41,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
 import org.apache.avro.file.DataFileReader;
 import org.apache.avro.file.SeekableByteArrayInput;
 import org.apache.avro.specific.SpecificDatumReader;
@@ -135,10 +138,47 @@ abstract class RejectedRecordDlqTestSupport {
     run.get(60, TimeUnit.SECONDS);
   }
 
-  /** Runs a pipeline whose source ends on its own. */
-  void runToEnd(DagNode... nodes) throws Exception {
-    CompletableFuture.supplyAsync(() -> runPipeline(List.of(nodes), Map.of()), pipeline)
-        .get(120, TimeUnit.SECONDS);
+  /** Runs an Elasticsearch source, which never commits, over one page of documents to its end. */
+  void runSearchToEnd(List<String> documents, Map<String, String> sinkCredential, DagNode sink)
+      throws Exception {
+    String page =
+        "{\"_scroll_id\":\"s\",\"hits\":{\"hits\":["
+            + documents.stream()
+                .map(source -> "{\"_id\":\"1\",\"_index\":\"events\",\"_source\":" + source + "}")
+                .collect(Collectors.joining(","))
+            + "]}}";
+    String lastPage = "{\"_scroll_id\":\"s\",\"hits\":{\"hits\":[]}}";
+    HttpServer elasticsearch = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    elasticsearch.createContext(
+        "/",
+        exchange -> {
+          exchange.getRequestBody().readAllBytes();
+          boolean first = exchange.getRequestURI().getPath().startsWith("/events/");
+          byte[] body = (first ? page : lastPage).getBytes(StandardCharsets.UTF_8);
+          exchange.sendResponseHeaders(200, body.length);
+          exchange.getResponseBody().write(body);
+          exchange.close();
+        });
+    elasticsearch.start();
+    try {
+      DagNode source =
+          DagNode.builder()
+              .id("source")
+              .commandName("elasticsearchsource")
+              .config(
+                  Map.of(
+                      "host",
+                      "http://127.0.0.1:" + elasticsearch.getAddress().getPort(),
+                      "index",
+                      "events"))
+              .outputs(List.of(sink.getId()))
+              .build();
+      CompletableFuture.supplyAsync(
+              () -> runPipeline(List.of(source, sink), sinkCredential), pipeline)
+          .get(120, TimeUnit.SECONDS);
+    } finally {
+      elasticsearch.stop(0);
+    }
   }
 
   private void awaitCommittedThrough(AdminClient admin, CompletableFuture<Boolean> run, long offset)

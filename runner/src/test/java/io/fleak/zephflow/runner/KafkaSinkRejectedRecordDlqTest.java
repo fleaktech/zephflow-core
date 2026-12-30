@@ -16,17 +16,13 @@ package io.fleak.zephflow.runner;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.sun.net.httpserver.HttpServer;
 import io.fleak.zephflow.runner.dag.AdjacencyListDagDefinition.DagNode;
-import java.net.InetSocketAddress;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -73,42 +69,8 @@ class KafkaSinkRejectedRecordDlqTest extends RejectedRecordDlqTestSupport {
   @Test
   void aSourceWithoutCommitsThatEndsRightAfterTheRejectedRecordDeadLettersItToo() throws Exception {
     String tooLarge = message("too-large", incompressible(8192));
-    String page =
-        "{\"_scroll_id\":\"s\",\"hits\":{\"hits\":["
-            + Stream.of(message("small-1", "x"), tooLarge, message("small-2", "x"))
-                .map(source -> "{\"_id\":\"1\",\"_index\":\"events\",\"_source\":" + source + "}")
-                .collect(Collectors.joining(","))
-            + "]}}";
-    String lastPage = "{\"_scroll_id\":\"s\",\"hits\":{\"hits\":[]}}";
-    HttpServer elasticsearch = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-    elasticsearch.createContext(
-        "/",
-        exchange -> {
-          exchange.getRequestBody().readAllBytes();
-          boolean first = exchange.getRequestURI().getPath().startsWith("/events/");
-          byte[] body = (first ? page : lastPage).getBytes(StandardCharsets.UTF_8);
-          exchange.sendResponseHeaders(200, body.length);
-          exchange.getResponseBody().write(body);
-          exchange.close();
-        });
-    elasticsearch.start();
-    try {
-      runToEnd(
-          DagNode.builder()
-              .id("source")
-              .commandName("elasticsearchsource")
-              .config(
-                  Map.of(
-                      "host",
-                      "http://127.0.0.1:" + elasticsearch.getAddress().getPort(),
-                      "index",
-                      "events"))
-              .outputs(List.of("sink"))
-              .build(),
-          sink());
-    } finally {
-      elasticsearch.stop(0);
-    }
+    runSearchToEnd(
+        List.of(message("small-1", "x"), tooLarge, message("small-2", "x")), Map.of(), sink());
 
     List<StoredDeadLetter> deadLetters = deadLetters();
     assertEquals(List.of("small-1", "small-2"), deliveredKeys());

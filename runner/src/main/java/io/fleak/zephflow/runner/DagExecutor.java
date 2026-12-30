@@ -30,6 +30,7 @@ import io.fleak.zephflow.runner.spi.CommandProvider;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
@@ -214,8 +215,18 @@ public record DagExecutor(
             }
 
             @Override
-            public boolean releaseHeldRecords() {
-              return noSourceDagRunner.releaseHeldRecords(jobConfig.getJobId());
+            public boolean holdsRecords() {
+              return noSourceDagRunner.holdsRecords();
+            }
+
+            @Override
+            public List<RejectedInput> takeKnownRejectedInputs() {
+              return noSourceDagRunner.takeKnownRejectedInputs();
+            }
+
+            @Override
+            public Future<?> finishWrites() {
+              return noSourceDagRunner.finishWrites(jobConfig.getJobId());
             }
 
             @Override
