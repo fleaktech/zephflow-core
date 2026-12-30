@@ -324,7 +324,11 @@ public class S3DlqWriter extends DlqWriter {
   public void writeNow(List<DeadLetter> deadLetters) throws IOException {
     byte[] data = serializer.serialize(deadLetters);
     String objectKey = generateS3ObjectKey(System.currentTimeMillis(), deadLetters.size());
-    uploadToS3WithRetry(data, objectKey);
+    if (retry != null && retry.isLimited()) {
+      retry.untilStored(objectKey, timeLeft -> upload(data, objectKey, timeLeft));
+    } else {
+      uploadToS3WithRetry(data, objectKey);
+    }
     log.info("Uploaded {} records to s3://{}/{}", deadLetters.size(), bucketName, objectKey);
   }
 

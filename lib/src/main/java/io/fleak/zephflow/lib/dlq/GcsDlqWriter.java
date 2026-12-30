@@ -215,7 +215,11 @@ public class GcsDlqWriter extends DlqWriter {
   public void writeNow(List<DeadLetter> deadLetters) throws IOException {
     byte[] data = serializer.serialize(deadLetters);
     String objectName = generateObjectKey(System.currentTimeMillis(), deadLetters.size());
-    uploadToGcsWithRetry(data, objectName);
+    if (retry != null && retry.isLimited()) {
+      retry.untilStored(objectName, timeLeft -> upload(data, objectName));
+    } else {
+      uploadToGcsWithRetry(data, objectName);
+    }
     log.info("Uploaded {} records to gs://{}/{}", deadLetters.size(), bucketName, objectName);
   }
 
