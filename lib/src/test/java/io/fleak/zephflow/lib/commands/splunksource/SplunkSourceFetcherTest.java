@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.fleak.zephflow.lib.aws.TestCertificateAuthority;
 import io.fleak.zephflow.lib.commands.source.NoCommitStrategy;
+import io.fleak.zephflow.lib.commands.source.SourceLoopHarness;
 import io.fleak.zephflow.lib.commands.splunksource.SplunkStub.Request;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import java.io.IOException;
@@ -146,6 +147,31 @@ class SplunkSourceFetcherTest {
                               "none")),
                       cancel(job)),
                   stub.requests()));
+    }
+  }
+
+  @Test
+  void aJobThatExpiredBetweenPagesFailsTheRunAsNotFullyRead() throws Exception {
+    try (SplunkStub stub =
+        new SplunkStub(List.of("{\"host\":\"a\"}", "{\"host\":\"b\"}", "{\"host\":\"c\"}"), 0)) {
+      stub.expireTheJobAt(2);
+      SplunkSourceDto.Config config = config(stub);
+      config.setBatchSize(2);
+      var source =
+          SourceLoopHarness.source(
+              fetcher(stub, config),
+              SourceLoopHarness.<Map<String, String>>oneEventPerRecord(),
+              null);
+
+      Exception failure =
+          assertThrows(
+              Exception.class,
+              () -> source.execute("user", SourceLoopHarness.failing(record -> false)));
+
+      assertEquals(
+          "Not all input was read (events read: 2 of 3): Splunk answered reading the search results"
+              + " with HTTP 404.",
+          failure.getMessage());
     }
   }
 

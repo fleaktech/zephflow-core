@@ -54,6 +54,7 @@ public class ElasticsearchSourceFetcher implements Fetcher<ElasticsearchDocument
 
   private String scrollId;
   private boolean exhausted = false;
+  private long documentsRead;
 
   public ElasticsearchSourceFetcher(
       String host,
@@ -95,7 +96,12 @@ public class ElasticsearchSourceFetcher implements Fetcher<ElasticsearchDocument
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new RuntimeException("Elasticsearch fetch interrupted", e);
+    } catch (InputNotReadException e) {
+      throw e;
     } catch (Exception e) {
+      if (scrollId != null) {
+        throw new InputNotReadException("reading the next page from Elasticsearch failed", e);
+      }
       throw new RuntimeException("Failed to fetch from Elasticsearch", e);
     }
   }
@@ -128,14 +134,26 @@ public class ElasticsearchSourceFetcher implements Fetcher<ElasticsearchDocument
     HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
     if (response.statusCode() != 200) {
-      throw new RuntimeException(
-          "Elasticsearch scroll failed with status "
-              + response.statusCode()
-              + ": "
-              + response.body());
+      throw new InputNotReadException(
+          response.statusCode() == 404
+              ? "Elasticsearch no longer holds the search, which it keeps open for "
+                  + scrollTimeout
+                  + " between pages (scrollTimeout)"
+              : "Elasticsearch answered with HTTP " + response.statusCode(),
+          new IOException(
+              "Elasticsearch scroll failed with status "
+                  + response.statusCode()
+                  + ": "
+                  + response.body()));
     }
 
     return parseScrollResponse(response.body());
+  }
+
+  private final class InputNotReadException extends RuntimeException {
+    InputNotReadException(String reason, Exception cause) {
+      super("Not all input was read (documents read: " + documentsRead + "): " + reason, cause);
+    }
   }
 
   private HttpRequest buildRequest(String url, String body) {
@@ -163,6 +181,13 @@ public class ElasticsearchSourceFetcher implements Fetcher<ElasticsearchDocument
       scrollId = scrollIdNode.asText();
     }
 
+    // Elasticsearch answers 200 with the other shards' documents when only some shards fail
+    if (root.path("_shards").path("failed").asInt() > 0 || root.path("timed_out").asBoolean()) {
+      throw new InputNotReadException(
+          "Elasticsearch left out the documents of some shards",
+          new IOException("Shard failures: " + root.path("_shards")));
+    }
+
     JsonNode hitsNode = root.path("hits").path("hits");
     if (!hitsNode.isArray() || hitsNode.isEmpty()) {
       exhausted = true;
@@ -184,6 +209,7 @@ public class ElasticsearchSourceFetcher implements Fetcher<ElasticsearchDocument
               id, docIndex, source, response.sourceSizes().getOrDefault(hit, 0L)));
     }
 
+    documentsRead += docs.size();
     log.debug("Fetched {} documents from Elasticsearch scroll", docs.size());
     return docs;
   }

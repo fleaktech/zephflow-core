@@ -57,8 +57,21 @@ public class SplunkSourceFetcher implements Fetcher<Map<String, String>> {
       log.info("Fetched {} events from Splunk (offset now: {})", results.size(), currentOffset);
       return results;
     } catch (Exception e) {
+      if (currentOffset > 0) {
+        throw new SplunkSourceFetcherError(notAllRead(e), e);
+      }
       throw new RuntimeException("Failed to fetch data from Splunk", e);
     }
+  }
+
+  private String notAllRead(Exception failure) {
+    return "Not all input was read (events read: "
+        + currentOffset
+        + (totalResultCount < 0 ? "" : " of " + totalResultCount)
+        + "): "
+        + (failure instanceof SplunkSourceFetcherError
+            ? failure.getMessage()
+            : "reading the next results from Splunk failed.");
   }
 
   private void initializeJob() throws IOException {

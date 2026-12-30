@@ -16,11 +16,13 @@ package io.fleak.zephflow.lib.commands.elasticsearchsource;
 import static io.fleak.zephflow.lib.commands.elasticsearchsource.ElasticsearchStub.json;
 import static io.fleak.zephflow.lib.utils.JsonUtils.OBJECT_MAPPER;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.fleak.zephflow.lib.commands.elasticsearchsource.ElasticsearchStub.Response;
+import io.fleak.zephflow.lib.commands.source.SourceLoopHarness;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -154,21 +156,57 @@ class ElasticsearchSourceFetcherTest {
     }
   }
 
+  private static final String FIRST_PAGE =
+      json("{'_scroll_id':'S1','hits':{'hits':[{'_id':'1','_source':{}}]}}");
+  private static final String LAST_PAGE = json("{'_scroll_id':'S1','hits':{'hits':[]}}");
+
   @Test
-  void aFailedScrollFailsTheFetch() throws Exception {
-    try (var stub =
-            new ElasticsearchStub(
-                new Response(
-                    200, json("{'_scroll_id':'S1','hits':{'hits':[{'_id':'1','_source':{}}]}}")),
-                new Response(503, "busy"));
-        var fetcher = fetcher(stub)) {
-      fetcher.fetch();
-      RuntimeException e = assertThrows(RuntimeException.class, fetcher::fetch);
-      assertEquals(
-          List.of(
-              "Failed to fetch from Elasticsearch",
-              "Elasticsearch scroll failed with status 503: busy"),
-          List.of(e.getMessage(), e.getCause().getMessage()));
+  void aSearchThatExpiredBetweenPagesFailsTheRunAsNotFullyRead() throws Exception {
+    assertEquals(
+        "Not all input was read (documents read: 1): Elasticsearch no longer holds the search, which"
+            + " it keeps open for 1m between pages (scrollTimeout)",
+        runFailure(new Response(200, FIRST_PAGE), new Response(404, "no search context")));
+  }
+
+  @Test
+  void aPageRefusedForAnotherReasonFailsTheRunAsNotFullyRead() throws Exception {
+    assertEquals(
+        "Not all input was read (documents read: 1): Elasticsearch answered with HTTP 503",
+        runFailure(new Response(200, FIRST_PAGE), new Response(503, "busy")));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"'_shards':{'total':3,'failed':1}", "'timed_out':true"})
+  void aPageMissingTheDocumentsOfSomeShardsFailsTheRunAsNotFullyRead(String partial)
+      throws Exception {
+    Response page =
+        new Response(200, json("{'_scroll_id':'S1'," + partial + ",'hits':{'hits':[]}}"));
+
+    assertEquals(
+        "Not all input was read (documents read: 1): Elasticsearch left out the documents of some"
+            + " shards",
+        runFailure(new Response(200, FIRST_PAGE), page));
+    assertEquals(
+        "Not all input was read (documents read: 0): Elasticsearch left out the documents of some"
+            + " shards",
+        runFailure(page));
+  }
+
+  @Test
+  void aSearchReadToItsEndDoesNotFailTheRun() throws Exception {
+    assertNull(runFailure(new Response(200, FIRST_PAGE), new Response(200, LAST_PAGE)));
+  }
+
+  /** The message a run over these pages fails with, or null when it succeeds. */
+  private static String runFailure(Response... pages) throws Exception {
+    try (var stub = new ElasticsearchStub(pages)) {
+      var source =
+          SourceLoopHarness.source(
+              fetcher(stub), SourceLoopHarness.<ElasticsearchDocument>oneEventPerRecord(), null);
+      source.execute("user", SourceLoopHarness.failing(record -> false));
+      return null;
+    } catch (RuntimeException e) {
+      return e.getMessage();
     }
   }
 
