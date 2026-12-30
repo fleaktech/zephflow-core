@@ -14,6 +14,7 @@
 package io.fleak.zephflow.api;
 
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
@@ -42,6 +43,22 @@ public interface SourceEventAcceptor extends Consumer<List<RecordFleakData>> {
   default DeliveryCheck markDelivery() {
     beforeCommit();
     return DeliveryCheck.DELIVERED;
+  }
+
+  /**
+   * As {@link #markDelivery}, but reports delivery only once no node holds a record handed over so
+   * far. Never does for a record still held when the pipeline starts to terminate.
+   */
+  default DeliveryCheck markHandled() {
+    return markDelivery();
+  }
+
+  /**
+   * As {@link #markHandled()}, but waits for the held records of {@code inputs} only: lists given
+   * to {@link #accept}, by identity.
+   */
+  default DeliveryCheck markHandled(Collection<List<RecordFleakData>> inputs) {
+    return markDelivery();
   }
 
   /**

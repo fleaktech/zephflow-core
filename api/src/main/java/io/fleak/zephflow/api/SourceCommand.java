@@ -47,6 +47,14 @@ public abstract class SourceCommand extends OperatorCommand {
     return false;
   }
 
+  /**
+   * Whether {@link #execute}, without {@link #confirmsDeliveryBeforeCommit}, takes the rejections
+   * of records that nodes held, and commits by {@link SourceEventAcceptor#markHandled}.
+   */
+  public boolean takesRejectionsOfHeldRecords() {
+    return false;
+  }
+
   public enum SourceType {
     BATCH,
     STREAMING

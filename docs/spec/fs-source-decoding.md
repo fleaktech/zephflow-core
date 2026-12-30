@@ -482,6 +482,9 @@ The first plan is the version of this design that was agreed before implementati
   in memory (S3, Databricks, Splunk HEC) delays the checkpoint until it flushes them; a crash before
   that reads the file again on the next run, so its records can reach the sink twice. A write the
   sink gives up on while the pipeline stops is not delivered either, so the file is read again.
+- With a DLQ and a Sample node, a file is checkpointed only once no Sample node holds one of its
+  records. A held record that a sink rejects after its release gets a DLQ entry with its JSON, and
+  the file that released it is not held for it.
 - Several replicas on one machine each use up to `localSpoolMaxBytes` of its disk.
 - The memory limits of the S3 realtime spec 9 (tree documents near the limit, the DLQ writer's
   buffer) apply here too.

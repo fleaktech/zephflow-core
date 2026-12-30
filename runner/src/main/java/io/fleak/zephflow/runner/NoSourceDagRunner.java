@@ -18,6 +18,7 @@ import static io.fleak.zephflow.lib.utils.MiscUtils.*;
 import static io.fleak.zephflow.runner.DagResult.sinkResultToOutputEvent;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.MapMaker;
 import io.fleak.zephflow.api.CommitBarrierSink;
 import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.DeliveryNotConfirmedException;
@@ -125,6 +126,10 @@ public class NoSourceDagRunner {
   private final DagRunCounters counters;
   private final boolean useDlq;
   private boolean attributesWrites;
+  private boolean tracesRecords;
+  // Weak keys compare by identity and hold a record only while a sink may still reject its output
+  private final Map<RecordFleakData, RecordFleakData> madeFrom =
+      new MapMaker().weakKeys().makeMap();
   // Not from a sink: records released from an earlier input that failed in the run of a later one,
   // and rejections taken while the sinks closed
   private final Queue<SourceEventAcceptor.RejectedInput> earlierRejections =
@@ -468,6 +473,15 @@ public class NoSourceDagRunner {
     }
   }
 
+  /**
+   * With a DLQ and a node that can hold records, reports rejected writes to the source, traced to
+   * the record it handed over where the nodes in between allow. Changes nothing otherwise.
+   */
+  public void reportRejectionsOfHeldRecords() {
+    attributesWrites = useDlq && !recordHolders.isEmpty();
+    tracesRecords = attributesWrites;
+  }
+
   public void awaitDeliveryConfirmation() {
     forEachInitializedBarrierSink(CommitBarrierSink::awaitDeliveryConfirmation);
   }
@@ -476,6 +490,75 @@ public class NoSourceDagRunner {
     List<DeliveryCheck> checks = new ArrayList<>();
     forEachInitializedBarrierSink(sink -> checks.add(sink.markDelivery()));
     return DeliveryCheck.allOf(checks);
+  }
+
+  /** As {@link #markDelivery}, but not delivered while a node holds a record of the runs so far. */
+  public DeliveryCheck markHandled() {
+    return markHandled(null);
+  }
+
+  /** As {@link #markHandled()}, for the held records of {@code inputs}, or of all when null. */
+  public DeliveryCheck markHandled(Collection<List<RecordFleakData>> inputs) {
+    DeliveryCheck written = markDelivery();
+    Set<List<RecordFleakData>> held = heldInputs();
+    if (!held.isEmpty() && inputs != null) {
+      Set<List<RecordFleakData>> heldOfInputs = Collections.newSetFromMap(new IdentityHashMap<>());
+      inputs.stream().filter(held::contains).forEach(heldOfInputs::add);
+      held = heldOfInputs;
+    }
+    return held.isEmpty() ? written : new HandledCheck(held, written);
+  }
+
+  private Set<List<RecordFleakData>> heldInputs() {
+    Set<List<RecordFleakData>> held = Collections.newSetFromMap(new IdentityHashMap<>());
+    if (!attributesWrites) {
+      return held;
+    }
+    pipelineLock.lock();
+    try {
+      for (RecordHolder holder : recordHolders) {
+        if (((OperatorCommand) holder).isInitialized()) {
+          holder.heldInputs().forEach(input -> held.add(asFetched(input)));
+        }
+      }
+    } finally {
+      pipelineLock.unlock();
+    }
+    return held;
+  }
+
+  /** Delivered once the held records were released and what the sinks got by then is delivered. */
+  private final class HandledCheck implements DeliveryCheck {
+    private final Set<List<RecordFleakData>> held;
+    private DeliveryCheck written;
+    private boolean released;
+
+    HandledCheck(Set<List<RecordFleakData>> held, DeliveryCheck written) {
+      this.held = held;
+      this.written = written;
+    }
+
+    @Override
+    public boolean isDelivered() {
+      if (!released) {
+        // Records are released under the lock, so none is on its way to a sink once it is free
+        if (heldInputs().stream().anyMatch(held::contains) || terminationDeadline.get() != null) {
+          return false;
+        }
+        written = markDelivery();
+        released = true;
+      }
+      return written.isDelivered();
+    }
+
+    @Override
+    public void awaitDelivered() throws Exception {
+      if (!isDelivered() && !released) {
+        throw new DeliveryNotConfirmedException(
+            "pipeline", new IllegalStateException("A node still holds records"));
+      }
+      written.awaitDelivered();
+    }
   }
 
   /**
@@ -635,13 +718,33 @@ public class NoSourceDagRunner {
   /** The record as the source handed it over, when the sink was given a released copy of it. */
   private RecordFleakData asHeld(RecordFleakData written) {
     RecordFleakData held = written;
-    for (int index = recordHolders.size() - 1; index >= 0; index--) {
-      RecordHolder.Origin origin = recordHolders.get(index).originOf(held);
-      if (origin != null) {
-        held = origin.held();
+    while (true) {
+      RecordFleakData earlier = madeFrom.get(held);
+      for (int index = 0; earlier == null && index < recordHolders.size(); index++) {
+        RecordHolder.Origin origin = recordHolders.get(index).originOf(held);
+        earlier = origin == null ? null : origin.held();
+      }
+      if (earlier == null) {
+        return held;
+      }
+      held = earlier;
+    }
+  }
+
+  private void noteOrigins(List<RecordFleakData> inputs, ScalarCommand.ProcessResult result) {
+    int[] counts = result.getOutputCountsByInput();
+    if (!tracesRecords || counts == null) {
+      return;
+    }
+    Iterator<RecordFleakData> outputs = result.getOutput().iterator();
+    for (int input = 0; input < inputs.size(); input++) {
+      for (int made = 0; made < counts[input]; made++) {
+        RecordFleakData output = outputs.next();
+        if (output != inputs.get(input)) {
+          madeFrom.put(output, inputs.get(input));
+        }
       }
     }
-    return held;
   }
 
   /** Compared by identity, so not a record. */
@@ -1046,6 +1149,7 @@ public class NoSourceDagRunner {
         // Process the event through a scalar command
         ScalarCommand.ProcessResult result =
             scalarCommand.process(events, runContext.callingUser, executionContext);
+        noteOrigins(events, result);
         runContext.dagResult.handleNodeResult(
             runContext.callingUserTag,
             currentNodeId,

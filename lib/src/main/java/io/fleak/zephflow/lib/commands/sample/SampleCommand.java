@@ -25,6 +25,7 @@ import io.fleak.zephflow.lib.commands.sample.SampleExecutionContext.RuleState;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Random;
 import java.util.random.RandomGenerator;
 
@@ -70,6 +71,12 @@ public class SampleCommand extends ScalarCommand implements RecordHolder, Random
   @Override
   public Origin originOf(RecordFleakData released) {
     return originByReleased.get(released);
+  }
+
+  @Override
+  public List<List<RecordFleakData>> heldInputs() {
+    return ((SampleExecutionContext) getExecutionContext())
+        .getRules().stream().map(rule -> rule.candidateInput).filter(Objects::nonNull).toList();
   }
 
   @Override

@@ -31,6 +31,9 @@ public interface RecordHolder extends EndOfInputFlushable {
   /** Where a released record came from; null for one that was passed through or is not traced. */
   Origin originOf(RecordFleakData released);
 
+  /** The inputs, as given to {@link #holdFor}, of the records held now. */
+  List<List<RecordFleakData>> heldInputs();
+
   /** The input a released record was held for, and the record as the command received it. */
   record Origin(List<RecordFleakData> input, RecordFleakData held) {}
 }

@@ -28,6 +28,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.fleak.zephflow.api.CommandConfig;
 import io.fleak.zephflow.api.CommitBarrierSink;
+import io.fleak.zephflow.api.DeliveryCheck;
+import io.fleak.zephflow.api.DeliveryNotConfirmedException;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.ExecutionContext;
 import io.fleak.zephflow.api.JobContext;
@@ -146,6 +148,44 @@ class SampledRecordRejectionTest {
     assertThrows(
         PipelineTerminatedException.class,
         () -> runner.run(List.of(event("completes")), USER, CONFIG));
+  }
+
+  @Test
+  void anInputIsHandledOnceItsHeldRecordIsReleased() throws Exception {
+    NoSourceDagRunner runner = runner(false, List.of(keepsFirst(2)));
+    runner.run(List.of(event("held")), USER, CONFIG);
+    DeliveryCheck handled = runner.markHandled();
+
+    assertTrue(runner.markDelivery().isDelivered());
+    assertFalse(handled.isDelivered());
+    assertThrows(DeliveryNotConfirmedException.class, handled::awaitDelivered);
+    runner.run(List.of(event("completes"), event("held next")), USER, CONFIG);
+    assertTrue(handled.isDelivered());
+    assertFalse(runner.markHandled().isDelivered());
+  }
+
+  @Test
+  void anInputWithoutAHeldRecordDoesNotWaitForAnotherInputs() {
+    NoSourceDagRunner runner = runner(false, List.of(keepsFirst(3)));
+    List<RecordFleakData> first = List.of(event("held"));
+    List<RecordFleakData> second = List.of(event("dropped"));
+    runner.run(first, USER, CONFIG);
+    runner.run(second, USER, CONFIG);
+
+    assertTrue(runner.markHandled(List.of(second)).isDelivered());
+    assertFalse(runner.markHandled(List.of(first, second)).isDelivered());
+  }
+
+  @Test
+  void anInputWhoseRecordIsHeldWhenTheTerminationStartsIsNeverHandled() {
+    NoSourceDagRunner runner = runner(false, List.of(keepsFirst(2)));
+    runner.run(List.of(event("held")), USER, CONFIG);
+    DeliveryCheck handled = runner.markHandled();
+
+    runner.prepareForTermination(Instant.now().plusSeconds(60));
+    runner.run(List.of(event("completes")), USER, CONFIG);
+
+    assertFalse(handled.isDelivered());
   }
 
   @Test
