@@ -26,7 +26,7 @@ public class AwsRoleException extends SdkClientException {
   public enum Reason {
     /** AWS refused the assume call, or it could not be made. */
     NOT_ASSUMED,
-    /** AWS lets the role be assumed without the external ID its entry says is required. */
+    /** AWS lets the role be assumed with an external ID that is not the one of its entry. */
     OPEN_WITHOUT_EXTERNAL_ID
   }
 

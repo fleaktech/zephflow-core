@@ -46,7 +46,7 @@ public sealed interface AwsCredential extends Serializable {
 
   /**
    * @param externalId null when the role's trust policy asks for none
-   * @param enforceExternalId refuse the role when AWS lets it be assumed without the external ID
+   * @param enforceExternalId refuse the role when AWS lets it be assumed with another external ID
    */
   record Role(
       String roleArn, @Nullable String externalId, String sessionName, boolean enforceExternalId)

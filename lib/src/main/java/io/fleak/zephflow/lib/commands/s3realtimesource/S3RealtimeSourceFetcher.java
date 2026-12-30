@@ -47,7 +47,6 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
 
   private final SqsClient sqsClient;
   private final S3RegionalClientProvider s3Clients;
-  // closed after the clients that sign with them; one source may appear twice
   private final List<AwsCredentialsSource> credentials;
   private final String queueUrl;
   private final int maxNumberOfMessages;

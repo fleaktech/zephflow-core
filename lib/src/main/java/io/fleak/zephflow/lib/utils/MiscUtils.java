@@ -365,7 +365,6 @@ public interface MiscUtils {
     return credential;
   }
 
-  /** Fails unless an AWS credential entry is stored under {@code credentialId} and is readable. */
   static void checkAwsCredential(JobContext jobContext, String credentialId) {
     Preconditions.checkNotNull(credentialId, "credentialId not provided");
     Object entry = MapUtils.getObject(jobContext.getOtherProperties(), credentialId);

@@ -375,12 +375,10 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
 
   @Override
   public void close() {
-    try {
+    try (credentials) {
       if (sqsClient != null) {
         sqsClient.close();
       }
-    } finally {
-      credentials.close();
     }
   }
 }

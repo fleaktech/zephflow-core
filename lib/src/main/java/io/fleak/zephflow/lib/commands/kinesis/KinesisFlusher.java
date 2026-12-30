@@ -320,10 +320,8 @@ public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData
 
   @Override
   public void close() {
-    try {
+    try (credentials) {
       kinesisClient.close();
-    } finally {
-      credentials.close();
     }
   }
 }

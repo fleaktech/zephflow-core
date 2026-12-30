@@ -450,18 +450,19 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
   @SneakyThrows
   @Override
   public void close() throws IOException {
-    releasing.set(true);
-    var scheduler = schedulerRef.get();
-    if (scheduler != null) {
-      scheduler.shutdown();
-    }
+    try (credentials) {
+      releasing.set(true);
+      var scheduler = schedulerRef.get();
+      if (scheduler != null) {
+        scheduler.shutdown();
+      }
 
-    EXECUTOR.shutdown();
-    if (!EXECUTOR.awaitTermination(5, TimeUnit.SECONDS)) {
-      EXECUTOR.shutdownNow();
+      EXECUTOR.shutdown();
+      if (!EXECUTOR.awaitTermination(5, TimeUnit.SECONDS)) {
+        EXECUTOR.shutdownNow();
+      }
+      started.set(false);
     }
-    started.set(false);
-    credentials.close();
   }
 
   public static class RecordProcessorFactory implements ShardRecordProcessorFactory {

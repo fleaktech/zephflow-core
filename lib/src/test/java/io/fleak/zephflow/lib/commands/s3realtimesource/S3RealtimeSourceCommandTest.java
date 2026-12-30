@@ -28,6 +28,7 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.TestUtils;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
 import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
+import io.fleak.zephflow.lib.aws.RoleTestSupport;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.commands.source.BatchEmittingConverter;
@@ -44,7 +45,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Function;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -120,9 +120,9 @@ class S3RealtimeSourceCommandTest {
     config.put("s3RegionStr", "ap-south-1");
     config.put("s3EndpointOverride", "http://localhost:4566");
     AwsClientFactory factory = mock(AwsClientFactory.class);
-    AwsCredentialsSource queueCredentials = credentialsSource();
+    AwsCredentialsSource queueCredentials = RoleTestSupport.credentialsSourceMock();
     AwsCredentialsSource objectCredentials =
-        mode.equals("override") ? credentialsSource() : queueCredentials;
+        mode.equals("override") ? RoleTestSupport.credentialsSourceMock() : queueCredentials;
     when(factory.credentialsSource(queueCredential)).thenReturn(queueCredentials);
     if (mode.equals("override")) {
       when(factory.credentialsSource(objectCredential)).thenReturn(objectCredentials);
@@ -184,16 +184,6 @@ class S3RealtimeSourceCommandTest {
     verify(west).close();
     verify(queueCredentials, atLeastOnce()).close();
     verify(objectCredentials, atLeastOnce()).close();
-  }
-
-  /** A source that hands itself to whatever is built to own it, as the real one does. */
-  private static AwsCredentialsSource credentialsSource() {
-    AwsCredentialsSource source = mock(AwsCredentialsSource.class);
-    when(source.ownedBy(any()))
-        .thenAnswer(
-            invocation ->
-                invocation.<Function<AwsCredentialsSource, Object>>getArgument(0).apply(source));
-    return source;
   }
 
   @Test

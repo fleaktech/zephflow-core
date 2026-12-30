@@ -19,7 +19,6 @@ import java.util.Optional;
 import java.util.stream.Stream;
 import org.apache.commons.lang3.StringUtils;
 
-/** The fields an AWS credential entry may carry; unknown ones make the entry unreadable. */
 record AwsCredentialEntry(
     String username,
     String password,
@@ -39,7 +38,8 @@ record AwsCredentialEntry(
     if (StringUtils.isNotBlank(fields.roleArn)) {
       return Optional.of(fields.role());
     }
-    if (fields.externalId != null
+    if (fields.roleArn != null
+        || fields.externalId != null
         || fields.sessionName != null
         || fields.enforceExternalId != null) {
       throw new IllegalArgumentException("has role fields but no roleArn");

@@ -114,10 +114,8 @@ public final class S3Lister implements FileLister {
 
   @Override
   public void close() {
-    try {
+    try (credentials) {
       client.close();
-    } finally {
-      credentials.close();
     }
   }
 }

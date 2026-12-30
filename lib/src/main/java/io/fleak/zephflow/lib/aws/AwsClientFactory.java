@@ -116,11 +116,6 @@ public class AwsClientFactory implements Serializable {
     return StsClient.builder().region(region).build();
   }
 
-  public KinesisClient createKinesisClient(
-      String regionStr, UsernamePasswordCredential usernamePasswordCredential) {
-    return kinesisClient(regionStr, accessKey(usernamePasswordCredential));
-  }
-
   public KinesisClient kinesisClient(String regionStr, AwsCredentialsSource credentials) {
     return setupClientBuilder(KinesisClient.builder(), regionStr, credentials).build();
   }
@@ -268,11 +263,9 @@ public class AwsClientFactory implements Serializable {
       implements AutoCloseable {
     @Override
     public void close() {
-      try {
+      try (credentials) {
         transferManager.close();
         asyncClient.close();
-      } finally {
-        credentials.close();
       }
     }
   }
