@@ -1653,6 +1653,7 @@ class NoSourceDagRunnerTest {
             mockMetricProvider,
             mockCounters,
             useDlq);
+    noSourceDagRunner.deferDeliveryConfirmation();
 
     noSourceDagRunner.run(input, "test_user", new NoSourceDagRunner.DagRunConfig(false, false));
 

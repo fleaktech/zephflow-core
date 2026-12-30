@@ -13,6 +13,8 @@
  */
 package io.fleak.zephflow.lib.commands.sink;
 
+import io.fleak.zephflow.api.structure.RecordFleakData;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,10 +25,12 @@ final class DeliveryTracker<E> {
   // Records are tracked by identity: two equal records written twice are two deliveries.
   private final Map<E, Long> writeByRecord = new IdentityHashMap<>();
   private final TreeMap<Long, Integer> undeliveredByWrite = new TreeMap<>();
+  private final Map<Long, List<RecordFleakData>> inputByWrite = new HashMap<>();
   private long lastWrite;
   private long firstUndeliverableWrite = Long.MAX_VALUE;
 
-  synchronized void accepted(List<E> records) {
+  /** {@code input} is the source input behind the write, or null when it need not be traced. */
+  synchronized void accepted(List<E> records, List<RecordFleakData> input) {
     if (records.isEmpty()) {
       return;
     }
@@ -35,16 +39,28 @@ final class DeliveryTracker<E> {
       writeByRecord.put(record, lastWrite);
     }
     undeliveredByWrite.put(lastWrite, records.size());
+    if (input != null) {
+      inputByWrite.put(lastWrite, input);
+    }
   }
 
   synchronized void finished(List<E> batch) {
     for (E record : batch) {
       Long write = writeByRecord.remove(record);
       if (write != null) {
-        undeliveredByWrite.computeIfPresent(write, (key, left) -> left == 1 ? null : left - 1);
+        Integer left =
+            undeliveredByWrite.computeIfPresent(write, (key, n) -> n == 1 ? null : n - 1);
+        if (left == null) {
+          inputByWrite.remove(write);
+        }
       }
     }
     notifyAll();
+  }
+
+  /** The input behind an unfinished record's write, or null. */
+  synchronized List<RecordFleakData> inputOf(E record) {
+    return inputByWrite.get(writeByRecord.get(record));
   }
 
   /** The batch will never be delivered: its records stay undelivered and waiters stop waiting. */

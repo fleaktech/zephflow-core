@@ -380,6 +380,22 @@ class SimpleSourceCommandBatchEmittingTest {
   }
 
   @Test
+  void aRecordRejectedWhileALaterFetchedRecordIsEmittedIsTracedToItsOwnFetchedRecord() {
+    fetchOneRecordWithAPositionCommitter();
+    when(fetcher.fetch()).thenReturn(List.of("a", "b"));
+    rejectOnTake(
+        batches -> List.of(),
+        batches -> List.of(),
+        batches -> List.of(rejected(batches.get(0), batches.get(0).getFirst())));
+
+    run(
+        converter(
+            (sourceRecord, emitter) -> emitter.accept(List.of(record("x".repeat(128 * 1024))))));
+
+    assertEquals(List.of("a"), dlq.stream().map(DlqEntry::value).toList());
+  }
+
+  @Test
   void aRejectedRecordTheDlqCannotTakeStopsTheCommitWithoutFailingTheNextBatch() {
     fetchOneRecordWithAPositionCommitter();
     rejectOnTake(batches -> List.of(rejected(batches.get(0), batches.get(0).getFirst())));

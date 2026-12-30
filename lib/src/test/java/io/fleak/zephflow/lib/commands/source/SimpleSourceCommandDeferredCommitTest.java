@@ -14,15 +14,28 @@
 package io.fleak.zephflow.lib.commands.source;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.DeliveryNotConfirmedException;
 import io.fleak.zephflow.api.PipelineTerminatedException;
+import io.fleak.zephflow.api.SourceCommand;
 import io.fleak.zephflow.api.SourceEventAcceptor;
+import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.dlq.DeadLetterNotStoredException;
+import io.fleak.zephflow.lib.dlq.DlqWriter;
+import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -47,6 +60,13 @@ class SimpleSourceCommandDeferredCommitTest {
   private volatile int terminatedAtRecord;
   private volatile boolean givesUpWrites;
   private volatile List<List<Integer>> fetches = List.of();
+  private volatile boolean deadLetterStoreDown;
+  private volatile int failedAtRecord;
+  private volatile Runnable beforeFailure = () -> {};
+  private volatile int rejectedWhenHeldRecordsAreSent;
+  private final List<List<RecordFleakData>> inputs = new CopyOnWriteArrayList<>();
+  private final Queue<SourceEventAcceptor.RejectedInput> rejections = new ConcurrentLinkedQueue<>();
+  private final DlqWriter dlqWriter = mock();
   private Thread loop;
   private volatile Throwable loopFailure;
 
@@ -101,6 +121,21 @@ class SimpleSourceCommandDeferredCommitTest {
           if (accepted.incrementAndGet() == terminatedAtRecord) {
             throw new PipelineTerminatedException("Pipeline terminated while processing records");
           }
+          inputs.add(records);
+          if (inputs.size() == failedAtRecord) {
+            beforeFailure.run();
+            throw new IllegalStateException("record failed");
+          }
+        }
+
+        @Override
+        public List<RejectedInput> takeRejectedInputs() {
+          List<RejectedInput> taken = new ArrayList<>();
+          RejectedInput rejected;
+          while ((rejected = rejections.poll()) != null) {
+            taken.add(rejected);
+          }
+          return taken;
         }
 
         @Override
@@ -122,6 +157,9 @@ class SimpleSourceCommandDeferredCommitTest {
               calls.add("send held records");
               if (givesUpWrites) {
                 throw new DeliveryNotConfirmedException("sink", new IllegalStateException("down"));
+              }
+              if (rejectedWhenHeldRecordsAreSent > 0) {
+                reject(rejectedWhenHeldRecordsAreSent);
               }
               delivered.set(true);
             }
@@ -253,8 +291,100 @@ class SimpleSourceCommandDeferredCommitTest {
     assertEquals(List.of(), committedPositions);
   }
 
+  @Test
+  void aRecordRejectedAfterItsPositionWasTakenIsDeadLetteredOnceBeforeTheCommit() throws Exception {
+    fetches = List.of(List.of(1, 2, 3));
+    SimpleSourceCommand<Integer> source = startWithDlq();
+    awaitTrue(() -> marks.get() == 2);
+
+    reject(2);
+    reject(2);
+    delivered.set(true);
+
+    awaitTrue(() -> committedPositions.size() == 2);
+    assertEquals(List.of("dead letter 2", "commit 2", "commit 3"), new ArrayList<>(calls));
+    source.requestStop();
+  }
+
+  @Test
+  void stoppingDeadLettersWhatTheLastWriteRejectedBeforeTheCommit() throws Exception {
+    fetches = List.of(List.of(1, 2, 3));
+    rejectedWhenHeldRecordsAreSent = 3;
+    SimpleSourceCommand<Integer> source = startWithDlq();
+    awaitTrue(() -> marks.get() == 2);
+
+    source.requestStop();
+    loop.join(TIMEOUT.toMillis());
+
+    assertEquals(
+        List.of("send held records", "dead letter 3", "commit 2", "commit 3", "close sinks"),
+        new ArrayList<>(calls));
+  }
+
+  @Test
+  void aRejectionIsStillDeadLetteredWhenEveryRecordOfALaterFetchFailed() throws Exception {
+    fetches = List.of(List.of(1, 2), List.of(3));
+    failedAtRecord = 3;
+    beforeFailure = () -> reject(1);
+    SimpleSourceCommand<Integer> source = startWithDlq();
+
+    awaitTrue(() -> calls.contains("dead letter 1"));
+    delivered.set(true);
+
+    awaitTrue(() -> committedPositions.size() == 1);
+    assertEquals(List.of("dead letter 3", "dead letter 1", "commit 2"), new ArrayList<>(calls));
+    source.requestStop();
+  }
+
+  @Test
+  void aRejectedRecordTheDlqCannotStoreIsNotCommitted() throws Exception {
+    fetches = List.of(List.of(1, 2, 3));
+    startWithDlq();
+    awaitTrue(() -> marks.get() == 2);
+
+    deadLetterStoreDown = true;
+    reject(1);
+    delivered.set(true);
+    loop.join(TIMEOUT.toMillis());
+
+    assertInstanceOf(DeadLetterNotStoredException.class, loopFailure);
+    assertEquals(List.of(), committedPositions);
+  }
+
+  private void reject(int record) {
+    rejections.add(
+        new SourceEventAcceptor.RejectedInput(inputs.get(record - 1), null, "sink", "refused"));
+  }
+
+  private SimpleSourceCommand<Integer> startWithDlq() {
+    RawDataEncoder<Integer> encoder =
+        record -> new SerializedEvent(null, record.toString().getBytes(), null);
+    doAnswer(
+            invocation -> {
+              if (deadLetterStoreDown) {
+                throw new DeadLetterNotStoredException("store down", null);
+              }
+              SerializedEvent raw = invocation.getArgument(1);
+              calls.add("dead letter " + new String(raw.value()));
+              return null;
+            })
+        .when(dlqWriter)
+        .writeToDlq(anyLong(), any(), anyString(), anyString());
+    RawDataConverter<Integer> ownInputs =
+        (record, context) ->
+            ConvertedResult.success(
+                List.of((RecordFleakData) FleakData.wrap(Map.of("id", record))), record);
+    SimpleSourceCommand<Integer> source =
+        SourceLoopHarness.source(
+            fetcher, ownInputs, encoder, dlqWriter, SourceCommand.SourceType.STREAMING);
+    return start(source);
+  }
+
   private SimpleSourceCommand<Integer> start() {
-    SimpleSourceCommand<Integer> source = SourceLoopHarness.source(fetcher, converter(), null);
+    return start(SourceLoopHarness.source(fetcher, converter(), null));
+  }
+
+  private SimpleSourceCommand<Integer> start(SimpleSourceCommand<Integer> source) {
     loop = new Thread(() -> source.execute("user", acceptor));
     loop.setUncaughtExceptionHandler((thread, thrown) -> loopFailure = thrown);
     loop.start();

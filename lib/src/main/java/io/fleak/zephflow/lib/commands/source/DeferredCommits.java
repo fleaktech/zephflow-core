@@ -26,14 +26,19 @@ final class DeferredCommits {
 
   private final Deque<Pending> pending = new ArrayDeque<>();
 
-  void add(DeliveryCheck delivery, Fetcher.Position position) {
+  /**
+   * @param deadLetterRejections stores what the sinks rejected; run once records are delivered and
+   *     before their position is committed, which it prevents by throwing
+   */
+  void add(DeliveryCheck delivery, Fetcher.Position position, Runnable deadLetterRejections) {
     pending.addLast(new Pending(delivery, position));
-    commitDelivered();
+    commitDelivered(deadLetterRejections);
   }
 
   // Each position covers only the partitions read since the one before, so every one is committed
-  void commitDelivered() {
+  void commitDelivered(Runnable deadLetterRejections) {
     while (!pending.isEmpty() && pending.peekFirst().delivery().isDelivered()) {
+      deadLetterRejections.run();
       commit(pending.pollFirst().position());
     }
   }
@@ -42,8 +47,10 @@ final class DeferredCommits {
     return pending.isEmpty();
   }
 
-  void commitAll(SourceEventAcceptor sourceEventAcceptor) throws Exception {
+  void commitAll(SourceEventAcceptor sourceEventAcceptor, Runnable deadLetterRejections)
+      throws Exception {
     sourceEventAcceptor.markDelivery().awaitDelivered();
+    deadLetterRejections.run();
     while (!pending.isEmpty()) {
       commit(pending.pollFirst().position());
     }

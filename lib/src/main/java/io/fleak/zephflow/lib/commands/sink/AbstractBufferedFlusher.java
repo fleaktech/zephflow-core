@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.commands.sink;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
+import io.fleak.zephflow.api.CommitBarrierSink.RejectedWrite;
 import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.DeliveryNotConfirmedException;
 import io.fleak.zephflow.api.ErrorOutput;
@@ -31,13 +32,17 @@ import java.io.InterruptedIOException;
 import java.nio.channels.ClosedByInterruptException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.tuple.Pair;
@@ -69,6 +74,9 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
 
   private BufferedWriter<Pair<RecordFleakData, T>> bufferedWriter;
   private final DeliveryTracker<Pair<RecordFleakData, T>> deliveryTracker = new DeliveryTracker<>();
+  private final Queue<RejectedWrite> rejectedWrites = new ConcurrentLinkedQueue<>();
+  private volatile List<RecordFleakData> writeInput;
+  private volatile boolean reportsRejectedWrites;
   private volatile SinkStoreForward storeForward = SinkStoreForward.noop();
   private volatile DestinationFailureClassifier destinationFailureClassifier;
   private volatile boolean closing;
@@ -191,7 +199,8 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   }
 
   /**
-   * Counts the failed records of an out-of-band flush and logs them as lost.
+   * Counts and logs the failed records of an out-of-band flush. Those with a known input are
+   * reported by {@link #takeRejectedWrites}; the others are lost.
    *
    * @param result The flush result
    */
@@ -309,7 +318,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     ensureBufferedWriterInitialized();
 
     // Tracked before buffering, so a commit barrier never sees a buffered record as delivered
-    deliveryTracker.accepted(preparedInputEvents.rawAndPreparedList());
+    deliveryTracker.accepted(preparedInputEvents.rawAndPreparedList(), writeInput);
     // Add to buffer without auto-flush (we control when to flush)
     bufferedWriter.write(preparedInputEvents.rawAndPreparedList(), false);
 
@@ -410,13 +419,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     if (pending.isEmpty()) {
       return;
     }
-    SimpleSinkCommand.FlushResult result = null;
-    try {
-      result = storeBatch(pending, List.of());
-    } finally {
-      settleDelivery(pending, result);
-    }
-    handleOutOfBandFlushErrors(result);
+    handleOutOfBandFlushErrors(settling(pending, null, () -> storeBatch(pending, List.of())));
   }
 
   @Override
@@ -443,6 +446,24 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
         }
       }
     };
+  }
+
+  @Override
+  public final void attributeWritesTo(List<RecordFleakData> input) {
+    writeInput = input;
+    if (input != null) {
+      reportsRejectedWrites = true;
+    }
+  }
+
+  @Override
+  public final List<RejectedWrite> takeRejectedWrites() {
+    List<RejectedWrite> taken = new ArrayList<>();
+    RejectedWrite write;
+    while ((write = rejectedWrites.poll()) != null) {
+      taken.add(write);
+    }
+    return taken;
   }
 
   @Override
@@ -596,31 +617,77 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
    */
   protected final SimpleSinkCommand.FlushResult executeFlush(
       List<Pair<RecordFleakData, T>> batch, Map<String, String> metricTags) {
+    return executeFlush(batch, writeInput);
+  }
+
+  private SimpleSinkCommand.FlushResult executeFlush(
+      List<Pair<RecordFleakData, T>> batch, List<RecordFleakData> callersInput) {
     if (batch.isEmpty()) {
       return new SimpleSinkCommand.FlushResult(0, 0, List.of());
     }
-    SimpleSinkCommand.FlushResult result = null;
+    return settling(batch, callersInput, () -> writeOrStore(batch));
+  }
+
+  private SimpleSinkCommand.FlushResult settling(
+      List<Pair<RecordFleakData, T>> batch,
+      List<RecordFleakData> callersInput,
+      Supplier<SimpleSinkCommand.FlushResult> write) {
+    SimpleSinkCommand.FlushResult result;
     try {
-      result = writeOrStore(batch);
-      return result;
-    } finally {
-      settleDelivery(batch, result);
+      result = write.get();
+    } catch (Throwable failure) {
+      settleDelivery(
+          batch, callersInput, createCompleteFailureResult(batch, describeFailure(failure)));
+      throw failure;
     }
+    settleDelivery(batch, callersInput, result);
+    return result;
   }
 
   /**
    * Records that fail once the flusher stops retrying, at termination or close, were given up on,
-   * not processed: they are never delivered, so the source reads them again. A null result means
-   * the write threw.
+   * not processed: they are never delivered, so the source reads them again.
    */
   private void settleDelivery(
-      List<Pair<RecordFleakData, T>> batch, SimpleSinkCommand.FlushResult result) {
-    boolean failed = result == null || !result.errorOutputList().isEmpty();
-    if (failed && (closing || terminationBound.terminationStarted())) {
-      deliveryTracker.undeliverable(batch);
-      return;
+      List<Pair<RecordFleakData, T>> batch,
+      List<RecordFleakData> callersInput,
+      SimpleSinkCommand.FlushResult result) {
+    List<ErrorOutput> errors = result.errorOutputList();
+    if (!errors.isEmpty()) {
+      if (givesUp()) {
+        deliveryTracker.undeliverable(batch);
+        return;
+      }
+      // Before the batch counts as delivered, which lets the source commit past its records
+      keepRejectedWrites(batch, callersInput, errors);
     }
     deliveryTracker.finished(batch);
+  }
+
+  private boolean givesUp() {
+    return closing || terminationBound.terminationStarted();
+  }
+
+  /** Failures of {@code callersInput} are left out: the write in progress returns those itself. */
+  private void keepRejectedWrites(
+      List<Pair<RecordFleakData, T>> batch,
+      List<RecordFleakData> callersInput,
+      List<ErrorOutput> errors) {
+    if (!reportsRejectedWrites) {
+      return;
+    }
+    Map<RecordFleakData, String> messageByRecord = new IdentityHashMap<>();
+    errors.forEach(error -> messageByRecord.put(error.inputEvent(), error.errorMessage()));
+    for (Pair<RecordFleakData, T> pair : batch) {
+      if (!messageByRecord.containsKey(pair.getLeft())) {
+        continue;
+      }
+      List<RecordFleakData> input = deliveryTracker.inputOf(pair);
+      if (input != null && input != callersInput) {
+        rejectedWrites.add(
+            new RejectedWrite(input, pair.getLeft(), messageByRecord.get(pair.getLeft())));
+      }
+    }
   }
 
   private SimpleSinkCommand.FlushResult writeOrStore(List<Pair<RecordFleakData, T>> batch) {
@@ -649,7 +716,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
    */
   protected final SimpleSinkCommand.FlushResult executeFlushOutOfBand(
       List<Pair<RecordFleakData, T>> batch, Map<String, String> metricTags) {
-    SimpleSinkCommand.FlushResult result = executeFlush(batch, metricTags);
+    SimpleSinkCommand.FlushResult result = executeFlush(batch, (List<RecordFleakData>) null);
     reportMetrics(result, metricTags);
     return result;
   }
@@ -947,21 +1014,23 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   // ===== HELPER METHODS =====
 
   /**
-   * Handles errors from out-of-band flushes by logging them as lost.
+   * Handles errors from out-of-band flushes by logging them.
    *
    * @param errors The errors to handle
    */
   protected void handleScheduledFlushErrors(List<ErrorOutput> errors) {
     log.error(
-        "Out-of-band flush on node {} failed for {} records. Records lost: {}",
+        "Out-of-band flush on node {} failed for {} records. {}: {}",
         nodeId,
         errors.size(),
+        reportsRejectedWrites && !givesUp()
+            ? "Reported to the source to dead-letter"
+            : "Records lost",
         errors.getFirst().errorMessage());
   }
 
   /**
-   * Handles errors from scheduled flushes by converting snapshot to errors and logging them as
-   * lost.
+   * Handles errors from scheduled flushes by converting snapshot to errors and logging them.
    *
    * @param snapshot The failed records
    * @param errorMessage The error message

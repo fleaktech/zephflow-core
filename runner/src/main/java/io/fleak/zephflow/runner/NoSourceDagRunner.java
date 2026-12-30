@@ -114,6 +114,7 @@ public class NoSourceDagRunner {
   private final MetricClientProvider metricClientProvider;
   private final DagRunCounters counters;
   private final boolean useDlq;
+  private boolean attributesWrites;
   private final DagProgram program;
   private final BoundedDefinition boundedDefinition;
   private BoundedExecution boundedExecution;
@@ -431,6 +432,7 @@ public class NoSourceDagRunner {
 
   /** Lets sinks return before delivery is confirmed; the source must call the barrier below. */
   public void deferDeliveryConfirmation() {
+    attributesWrites = useDlq;
     for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
       if (node.getNodeContent() instanceof CommitBarrierSink sink) {
         sink.deferDeliveryConfirmation();
@@ -450,8 +452,9 @@ public class NoSourceDagRunner {
 
   /**
    * The inputs of {@link #run} a sink rejected a record of after the run returned. Complete for
-   * every run so far once {@link #awaitDeliveryConfirmation} or {@link #markDelivery} has returned.
-   * Fails once the commands are closed, since a closed sink no longer reports what it rejected.
+   * every run so far once {@link #awaitDeliveryConfirmation} has returned or the check from {@link
+   * #markDelivery} reports them delivered. Fails once the commands are closed, since a closed sink
+   * no longer reports what it rejected.
    */
   public List<SourceEventAcceptor.RejectedInput> takeRejectedInputs() {
     List<SourceEventAcceptor.RejectedInput> rejected = new ArrayList<>();
@@ -834,8 +837,8 @@ public class NoSourceDagRunner {
     ScalarSinkCommand.SinkResult result = null;
     RuntimeException failure = null;
     try {
-      // Without a DLQ nobody takes the rejected writes, so none are kept
-      if (useDlq && sinkCommand instanceof CommitBarrierSink barrierSink) {
+      // Without a DLQ and a commit that waits, nobody takes the rejected writes
+      if (attributesWrites && sinkCommand instanceof CommitBarrierSink barrierSink) {
         barrierSink.attributeWritesTo(runContext.input);
       }
       result = sinkCommand.writeToSink(events, runContext.callingUser, executionContext);
@@ -859,7 +862,8 @@ public class NoSourceDagRunner {
   /**
    * A buffered sink's flush also sends records of earlier writes. Those handed over earlier in this
    * run, by another branch of the same input, fail this run. The rest came from inputs that were
-   * already handled and committed, so they are lost like an out-of-band flush's.
+   * already handled; the sink reports them through {@link #takeRejectedInputs} when writes are
+   * attributed, and they are lost otherwise.
    */
   private void claimFailuresOfThisRun(
       String nodeId,
@@ -874,23 +878,24 @@ public class NoSourceDagRunner {
       return;
     }
     List<ErrorOutput> failuresOfThisRun = new ArrayList<>(result.getFailureEvents());
-    List<ErrorOutput> lostFailures = new ArrayList<>();
+    List<ErrorOutput> earlierFailures = new ArrayList<>();
     for (ErrorOutput failure : result.getEarlierWriteFailureEvents()) {
       if (writtenThisRun.contains(failure.inputEvent())) {
         failuresOfThisRun.add(failure);
       } else {
-        lostFailures.add(failure);
+        earlierFailures.add(failure);
       }
     }
     writtenThisRun.addAll(events);
     result.setFailureEvents(failuresOfThisRun);
     result.setEarlierWriteFailureEvents(new ArrayList<>());
-    if (!lostFailures.isEmpty()) {
+    if (!earlierFailures.isEmpty()) {
       log.error(
-          "Flush on node {} failed for {} records of earlier inputs. Records lost: {}",
+          "Flush on node {} failed for {} records of earlier inputs. {}: {}",
           nodeId,
-          lostFailures.size(),
-          lostFailures.getFirst().errorMessage());
+          earlierFailures.size(),
+          attributesWrites ? "Reported to the source to dead-letter" : "Records lost",
+          earlierFailures.getFirst().errorMessage());
     }
   }
 
