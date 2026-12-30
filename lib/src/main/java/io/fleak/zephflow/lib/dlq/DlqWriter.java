@@ -72,9 +72,10 @@ public abstract class DlqWriter implements Closeable {
   /**
    * Uploads these dead letters past the buffer and returns once they are stored. After {@link
    * #limitRetries} it waits for the storage up to that limit, or until {@link #stopRetrying};
-   * without a limit it fails after a few attempts.
+   * without a limit it fails with the storage's own exception after a few attempts.
    *
-   * @throws DeadLetterNotStoredException when the wait ended without storing them
+   * @throws DeadLetterNotStoredException only with a limit, when the wait ended without storing
+   *     them
    */
   public void writeNow(List<DeadLetter> deadLetters) throws IOException {
     throw new UnsupportedOperationException(getClass().getSimpleName() + " cannot write now");

@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntConsumer;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import software.amazon.awssdk.core.exception.SdkClientException;
@@ -62,6 +63,7 @@ class WriteNowWaitsForStorageTest {
 
   private final AtomicInteger failuresLeft = new AtomicInteger();
   private final AtomicInteger attempts = new AtomicInteger();
+  private volatile IntConsumer onAttempt = attempt -> {};
   private final CountDownLatch attempted = new CountDownLatch(1);
   private final FleakCounter failedWrites = mock(FleakCounter.class);
 
@@ -83,7 +85,13 @@ class WriteNowWaitsForStorageTest {
   void aLimitedWriterFailsWithTheStorageOnceTheLimitPasses(Store store) {
     failuresLeft.set(Integer.MAX_VALUE);
     DlqWriter writer = writer(store);
-    writer.limitRetries(Duration.ofSeconds(2));
+    writer.limitRetries(Duration.ofHours(1));
+    onAttempt =
+        attempt -> {
+          if (attempt == 2) {
+            writer.limitRetries(Duration.ZERO);
+          }
+        };
 
     DeadLetterNotStoredException failure =
         assertThrows(DeadLetterNotStoredException.class, () -> writer.writeNow(DEAD_LETTERS));
@@ -127,6 +135,23 @@ class WriteNowWaitsForStorageTest {
 
   @ParameterizedTest
   @EnumSource(Store.class)
+  void anInterruptEndsTheWaitAndStaysSet(Store store) {
+    failuresLeft.set(Integer.MAX_VALUE);
+    DlqWriter writer = writer(store);
+    writer.limitRetries(Duration.ofHours(1));
+    Thread caller = Thread.currentThread();
+    onAttempt = attempt -> caller.interrupt();
+
+    DeadLetterNotStoredException failure =
+        assertThrows(DeadLetterNotStoredException.class, () -> writer.writeNow(DEAD_LETTERS));
+
+    assertTrue(Thread.interrupted());
+    assertTrue(
+        failure.getMessage().contains("before the thread was interrupted"), failure.getMessage());
+  }
+
+  @ParameterizedTest
+  @EnumSource(Store.class)
   void aWriterWithoutALimitGivesUpAfterAFewAttempts(Store store) {
     failuresLeft.set(Integer.MAX_VALUE);
 
@@ -142,7 +167,7 @@ class WriteNowWaitsForStorageTest {
   }
 
   private Object put(Store store) {
-    attempts.incrementAndGet();
+    onAttempt.accept(attempts.incrementAndGet());
     attempted.countDown();
     if (failuresLeft.getAndDecrement() > 0) {
       throw outage(store);
