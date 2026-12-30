@@ -53,6 +53,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Records on disk are replayed by the real sink, store and classifier to a fake container. */
 @Timeout(60)
@@ -84,7 +85,7 @@ class AzureBlobParkedRecordsTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"0,", "403, AuthorizationFailure", "404, ContainerNotFound", "503, ServerBusy"})
+  @CsvSource({"0,", "403, AuthorizationFailure"})
   void recordsStayParkedAndTheReasonIsShownWhileTheContainerCannotBeWritten(int status, String code)
       throws Exception {
     failure =
@@ -98,9 +99,11 @@ class AzureBlobParkedRecordsTest {
 
       assertEquals(2, storeOf(sink).pendingRecords());
       assertTrue(parked.count(METRIC_NAME_SINK_WRITE_FAILURE_COUNT) >= GIVEN_UP_AFTER);
-      String reason = status == 0 ? "Connection refused" : "Status code " + status;
-      assertFalse(logs.linesContaining("keeping 2 records and retrying: ").isEmpty());
-      assertFalse(logs.linesContaining(reason).isEmpty());
+      String reason = status == 0 ? "" : " (" + code + ", HTTP " + status + ")";
+      assertFalse(
+          logs.linesContaining("keeping 2 records and retrying: Azure Blob upload failed" + reason)
+              .isEmpty());
+      assertEquals(List.of(), logs.linesContaining("account.blob"));
     }
     failure = null;
     awaitDrained(sink);
@@ -113,7 +116,7 @@ class AzureBlobParkedRecordsTest {
     failure = refusal(503, "ServerBusy");
     parked.park(List.of(raw("a"), raw("b")));
     start(TEXT_LINES);
-    await(() -> failedUploads.get() > GIVEN_UP_AFTER || !storeOf(sink).isBuffering());
+    await(() -> failedUploads.get() > 0);
     sink.terminate();
 
     failure = null;
@@ -159,8 +162,10 @@ class AzureBlobParkedRecordsTest {
   }
 
   /** The check of a single record accepts a decimal that only writing the file refuses. */
-  @Test
-  void aRecordOnlyTheFileWriterRefusesDoesNotTakeItsNeighboursWithIt() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aRecordOnlyTheFileWriterRefusesDoesNotTakeItsNeighboursWithIt(boolean withInvalidRecord)
+      throws Exception {
     Map<String, Object> decimal =
         Map.of("type", "bytes", "logicalType", "decimal", "precision", 9, "scale", 2);
     Map<String, Object> schema =
@@ -171,11 +176,14 @@ class AzureBlobParkedRecordsTest {
             "Event",
             "fields",
             List.of(Map.of("name", "id", "type", "int"), Map.of("name", "value", "type", decimal)));
-    parked.park(List.of(priced(1, "1.00"), priced(2, "1e2147483647"), priced(3, "3.00")));
+    List<RecordFleakData> records =
+        new ArrayList<>(List.of(priced(1, "1.00"), priced(2, "1e2147483647"), priced(3, "3.00")));
+    if (withInvalidRecord) records.add(priced("not a number", "4.00"));
+    parked.park(records);
     start(Map.of("format", Map.of("type", "parquet", "schema", schema)));
     awaitDrained(sink);
 
-    assertDelivered(List.of("1,3"), 2, 1);
+    assertDelivered(List.of("1,3"), 2, withInvalidRecord ? 2 : 1);
   }
 
   @Test
@@ -259,14 +267,15 @@ class AzureBlobParkedRecordsTest {
     HttpResponse response = mock(HttpResponse.class);
     when(response.getStatusCode()).thenReturn(status);
     when(response.getHeaders()).thenReturn(new HttpHeaders().set("x-ms-error-code", code));
-    return new BlobStorageException("Status code " + status + ", " + code, response, null);
+    return new BlobStorageException(
+        "https://account.blob.core.windows.net refused: " + code, response, null);
   }
 
   private static RecordFleakData raw(String text) {
     return (RecordFleakData) FleakData.wrap(Map.of("__raw__", text));
   }
 
-  private static RecordFleakData priced(int id, String value) {
+  private static RecordFleakData priced(Object id, String value) {
     return (RecordFleakData) FleakData.wrap(Map.of("id", id, "value", value));
   }
 }

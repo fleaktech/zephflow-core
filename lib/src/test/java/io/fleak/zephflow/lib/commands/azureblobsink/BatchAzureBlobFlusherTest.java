@@ -51,6 +51,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** The flusher against a mocked container: blob naming, partial rejects, retries, bounded runs. */
 class BatchAzureBlobFlusherTest {
@@ -264,6 +266,19 @@ class BatchAzureBlobFlusherTest {
     verify(blob, times(2)).uploadFromFile(anyString(), eq(true));
   }
 
+  @ParameterizedTest
+  @ValueSource(ints = {0, 400, 401, 403, 404, 408, 409, 412, 413, 429, 500, 503})
+  void aReplayThatCannotUploadKeepsItsRecordsWhateverTheReason(int status) {
+    uploadsFailWith(
+        status == 0 ? new IllegalStateException("connection refused") : serviceFailure(status));
+    BatchAzureBlobFlusher sink = unbounded(TEXT_LINE, 1);
+
+    Exception thrown =
+        assertThrows(Exception.class, () -> sink.flushNow(events(List.of(raw("a"))), Map.of()));
+
+    assertTrue(sink.keepsForReplay(thrown));
+  }
+
   @Test
   void anUploadFailureWithARejectedRecordCarriesItInTheDestinationFailure() {
     IllegalStateException down = new IllegalStateException("upload down");
@@ -340,8 +355,12 @@ class BatchAzureBlobFlusherTest {
   }
 
   private static BlobStorageException containerNotFound() {
+    return serviceFailure(404);
+  }
+
+  private static BlobStorageException serviceFailure(int status) {
     HttpResponse response = mock(HttpResponse.class);
-    when(response.getStatusCode()).thenReturn(404);
+    when(response.getStatusCode()).thenReturn(status);
     when(response.getHeaders())
         .thenReturn(
             new HttpHeaders()

@@ -166,15 +166,22 @@ public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakDa
       return new Prepared(batch, rejected, writeTempFiles(batch));
     } catch (Exception e) {
       List<Pair<RecordFleakData, RecordFleakData>> valid = validRecords(batch, rejected);
-      if (rejected.isEmpty()
-          && isReplaying()
-          && TempFileWriteException.storageFailure(e).isEmpty()) {
-        valid = writableRecords(batch, rejected);
+      Exception unwritable = e;
+      if (!rejected.isEmpty()) {
+        try {
+          return new Prepared(valid, rejected, valid.isEmpty() ? null : writeTempFiles(valid));
+        } catch (TempFileWriteException stillUnwritable) {
+          unwritable = stillUnwritable;
+        }
       }
-      if (rejected.isEmpty()) {
-        throw e;
+      if (!isReplaying() || TempFileWriteException.storageFailure(unwritable).isPresent()) {
+        throw unwritable;
       }
-      return new Prepared(valid, rejected, valid.isEmpty() ? null : writeTempFiles(valid));
+      List<Pair<RecordFleakData, RecordFleakData>> writable = writableRecords(valid, rejected);
+      if (writable.size() == valid.size()) {
+        throw unwritable;
+      }
+      return new Prepared(writable, rejected, writable.isEmpty() ? null : writeTempFiles(writable));
     }
   }
 
@@ -192,7 +199,7 @@ public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakDa
       }
       throw new BoundedFlushException(unsent(validCount, rejected), stopped);
     } catch (RuntimeException failure) {
-      if (rejected.isEmpty()) {
+      if (rejected.isEmpty() && !isReplaying()) {
         throw failure;
       }
       String message = uploadFailed(failure);

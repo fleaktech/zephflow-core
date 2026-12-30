@@ -771,7 +771,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
    * The exception's own message for logs, falling back to the cause's message or the class name.
    * Users see {@link #describeFailure} instead, which never carries a client's text.
    */
-  private static String getExceptionMessage(Throwable e) {
+  static String getExceptionMessage(Throwable e) {
     if (e instanceof TempFileWriteException tempFile && tempFile.storageFailure().isPresent()) {
       return e.getMessage() + ": " + ExceptionUtils.getMessage(tempFile.storageFailure().get());
     }
