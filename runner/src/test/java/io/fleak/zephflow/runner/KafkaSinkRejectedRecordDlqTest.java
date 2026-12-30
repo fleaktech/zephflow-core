@@ -34,13 +34,13 @@ import org.junit.jupiter.api.Test;
 /** A record the sink's broker rejects after the send returned reaches the DLQ before the commit. */
 class KafkaSinkRejectedRecordDlqTest extends RejectedRecordDlqTestSupport {
 
-  private static final String OUTPUT_TOPIC = "rejected_output";
-  private static final TopicPartition OUTPUT = new TopicPartition(OUTPUT_TOPIC, 0);
+  private final String outputTopic = "output-" + testId;
+  private final TopicPartition output = new TopicPartition(outputTopic, 0);
 
   @BeforeEach
   void createOutput() throws Exception {
     createTopic(
-        new NewTopic(OUTPUT_TOPIC, 1, (short) 1).configs(Map.of("max.message.bytes", "1024")));
+        new NewTopic(outputTopic, 1, (short) 1).configs(Map.of("max.message.bytes", "1024")));
   }
 
   @Test
@@ -103,10 +103,10 @@ class KafkaSinkRejectedRecordDlqTest extends RejectedRecordDlqTestSupport {
                 "false"),
             new StringDeserializer(),
             new StringDeserializer())) {
-      consumer.assign(List.of(OUTPUT));
-      consumer.seekToBeginning(List.of(OUTPUT));
-      long end = consumer.endOffsets(List.of(OUTPUT), Duration.ofSeconds(30)).get(OUTPUT);
-      while (consumer.position(OUTPUT, Duration.ofSeconds(10)) < end) {
+      consumer.assign(List.of(output));
+      consumer.seekToBeginning(List.of(output));
+      long end = consumer.endOffsets(List.of(output), Duration.ofSeconds(30)).get(output);
+      while (consumer.position(output, Duration.ofSeconds(10)) < end) {
         consumer.poll(Duration.ofMillis(200)).forEach(record -> keys.add(record.key()));
       }
     }
@@ -122,7 +122,7 @@ class KafkaSinkRejectedRecordDlqTest extends RejectedRecordDlqTestSupport {
                 "broker",
                 broker.getBootstrapServers(),
                 "topic",
-                OUTPUT_TOPIC,
+                outputTopic,
                 "partitionKeyFieldExpressionStr",
                 "$.key",
                 "encoding",

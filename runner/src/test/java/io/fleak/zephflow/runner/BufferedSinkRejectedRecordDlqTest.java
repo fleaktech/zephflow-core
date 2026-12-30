@@ -45,7 +45,7 @@ class BufferedSinkRejectedRecordDlqTest extends RejectedRecordDlqTestSupport {
 
   @Test
   void s3Sink() throws Exception {
-    String output = "output";
+    String output = "output-" + testId;
     try (S3Client s3 = s3()) {
       s3.createBucket(b -> b.bucket(output));
       run(
