@@ -27,6 +27,7 @@ import io.fleak.zephflow.api.ExecutionContext;
 import io.fleak.zephflow.api.KeyedStatefulCommand;
 import io.fleak.zephflow.api.OperatorCommand;
 import io.fleak.zephflow.api.PipelineTerminatedException;
+import io.fleak.zephflow.api.RecordHolder;
 import io.fleak.zephflow.api.ScalarCommand;
 import io.fleak.zephflow.api.ScalarSinkCommand;
 import io.fleak.zephflow.api.SourceEventAcceptor;
@@ -46,6 +47,7 @@ import io.fleak.zephflow.runner.dag.Node;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -115,6 +117,9 @@ public class NoSourceDagRunner {
   private final DagRunCounters counters;
   private final boolean useDlq;
   private boolean attributesWrites;
+  // Records released from an earlier input that failed in the run of a later one
+  private final Queue<SourceEventAcceptor.RejectedInput> rejectedReleases =
+      new ConcurrentLinkedQueue<>();
   private final DagProgram program;
   private final BoundedDefinition boundedDefinition;
   private BoundedExecution boundedExecution;
@@ -131,6 +136,8 @@ public class NoSourceDagRunner {
   private final boolean hasWindowedNodes;
   private final List<Node<OperatorCommand>> endOfInputNodes;
   private final Map<String, String> endOfInputUpstreams;
+  // In topological order
+  private final List<RecordHolder> recordHolders;
   private final boolean hasKeyedStatefulNodes;
   private final ReentrantLock pipelineLock;
   private final AtomicBoolean terminated = new AtomicBoolean(false);
@@ -249,6 +256,12 @@ public class NoSourceDagRunner {
     this.endOfInputNodes =
         topologicalOrder(compiledDagWithoutSource).stream()
             .filter(n -> n.getNodeContent() instanceof EndOfInputFlushable)
+            .toList();
+    this.recordHolders =
+        endOfInputNodes.stream()
+            .map(Node::getNodeContent)
+            .filter(RecordHolder.class::isInstance)
+            .map(RecordHolder.class::cast)
             .toList();
     this.endOfInputUpstreams = new HashMap<>();
     for (Node<OperatorCommand> node : endOfInputNodes) {
@@ -458,13 +471,17 @@ public class NoSourceDagRunner {
    */
   public List<SourceEventAcceptor.RejectedInput> takeRejectedInputs() {
     List<SourceEventAcceptor.RejectedInput> rejected = new ArrayList<>();
+    SourceEventAcceptor.RejectedInput rejectedRelease;
+    while ((rejectedRelease = rejectedReleases.poll()) != null) {
+      rejected.add(rejectedRelease);
+    }
     for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
       OperatorCommand command = node.getNodeContent();
       if (command instanceof CommitBarrierSink sink && command.isInitialized()) {
         for (CommitBarrierSink.RejectedWrite write : sink.takeRejectedWrites()) {
           rejected.add(
               new SourceEventAcceptor.RejectedInput(
-                  write.input(), write.written(), node.getId(), write.errorMessage()));
+                  write.input(), asHeld(write.written()), node.getId(), write.errorMessage()));
         }
       }
       if (command instanceof CommitBarrierSink && commandsClosed) {
@@ -473,6 +490,43 @@ public class NoSourceDagRunner {
       }
     }
     return rejected;
+  }
+
+  /** The record as the source handed it over, when the sink was given a released copy of it. */
+  private RecordFleakData asHeld(RecordFleakData written) {
+    RecordFleakData held = written;
+    for (int index = recordHolders.size() - 1; index >= 0; index--) {
+      RecordHolder.Origin origin = recordHolders.get(index).originOf(held);
+      if (origin != null) {
+        held = origin.held();
+      }
+    }
+    return held;
+  }
+
+  /**
+   * Releases what the nodes still hold at the end of the input. {@link #terminate} would too, but
+   * too late for a record its sink rejects to be dead-lettered.
+   *
+   * @return whether a node released a record
+   */
+  public boolean releaseHeldRecords(String callingUser) {
+    if (!attributesWrites || recordHolders.isEmpty()) {
+      return false;
+    }
+    pipelineLock.lock();
+    try {
+      if (commandsClosed || abandonedSinkWriter != null) {
+        return false;
+      }
+      flushCallingUser = callingUser;
+      return flushEachReportingLoss(endOfInputNodes, END_OF_INPUT_FLUSH, "Flush at end of input");
+    } catch (PipelineTerminatedException e) {
+      log.debug("pipeline terminated while its held records were released", e);
+      return false;
+    } finally {
+      pipelineLock.unlock();
+    }
   }
 
   private interface BarrierSinkAction {
@@ -616,6 +670,54 @@ public class NoSourceDagRunner {
     return dagResult;
   }
 
+  /**
+   * Routes a node's output downstream. A record released from an earlier input is routed on its own
+   * and in that input's name, so its failure is not this input's.
+   */
+  private void routeOutput(
+      String nodeId,
+      OperatorCommand command,
+      List<RecordFleakData> output,
+      List<Edge> outgoingEdges,
+      RunContext runContext) {
+    if (!attributesWrites || !(command instanceof RecordHolder holder)) {
+      routeToDownstream(nodeId, command.commandName(), output, outgoingEdges, runContext);
+      return;
+    }
+    List<RecordFleakData> ofThisInput = new ArrayList<>();
+    for (RecordFleakData released : output) {
+      RecordHolder.Origin origin = holder.originOf(released);
+      if (origin == null || origin.input() == runContext.input) {
+        ofThisInput.add(released);
+        continue;
+      }
+      RunContext originContext =
+          runContext.toBuilder()
+              .input(origin.input())
+              .dagResult(new DagResult())
+              .sinkInputsByNodeId(new HashMap<>())
+              .build();
+      routeToDownstream(
+          nodeId, command.commandName(), List.of(released), outgoingEdges, originContext);
+      DagResult.NodeFailure failure = originContext.dagResult.getFirstFailure();
+      if (failure == null) {
+        continue;
+      }
+      if (terminationDeadline.get() != null) {
+        // Not necessarily the record's fault, so handled as any failure during termination
+        runContext.dagResult.recordUnidentifiedFailure(
+            failure.nodeId(), failure.commandName(), failure.errorMessage(), 1);
+      } else {
+        rejectedReleases.add(
+            new SourceEventAcceptor.RejectedInput(
+                origin.input(), asHeld(released), failure.nodeId(), failure.errorMessage()));
+      }
+    }
+    if (!ofThisInput.isEmpty() || output.isEmpty()) {
+      routeToDownstream(nodeId, command.commandName(), ofThisInput, outgoingEdges, runContext);
+    }
+  }
+
   void routeToDownstream(
       String currentNodeId,
       String commandName,
@@ -751,6 +853,9 @@ public class NoSourceDagRunner {
         if (command instanceof KeyedStatefulCommand) {
           RunObserver.observe(runObserver, RunObserver::gap);
         }
+        if (attributesWrites && command instanceof RecordHolder holder) {
+          holder.holdFor(runContext.input);
+        }
         // Process the event through a scalar command
         ScalarCommand.ProcessResult result =
             scalarCommand.process(events, runContext.callingUser, executionContext);
@@ -775,8 +880,7 @@ public class NoSourceDagRunner {
           counters.recordProcessingErrorSample(result.getFailureEvents().getFirst().errorMessage());
         }
 
-        routeToDownstream(
-            currentNodeId, command.commandName(), result.getOutput(), downstreamEdges, runContext);
+        routeOutput(currentNodeId, command, result.getOutput(), downstreamEdges, runContext);
         return keptOrFailed(result.getOutput(), result.getFailureEvents());
       }
       if (command instanceof ScalarSinkCommand sinkCommand) {
@@ -1218,12 +1322,8 @@ public class NoSourceDagRunner {
       // downstream can still name them as sources.
       runContext.sourceTracker.record(nodeId, endOfInputUpstreams.get(nodeId), output, null, null);
     }
-    routeToDownstream(
-        nodeId,
-        command.commandName(),
-        output,
-        compiledDagWithoutSource.downstreamEdges(nodeId),
-        runContext);
+    routeOutput(
+        nodeId, command, output, compiledDagWithoutSource.downstreamEdges(nodeId), runContext);
     return output;
   }
 
@@ -1492,11 +1592,14 @@ public class NoSourceDagRunner {
    * source has committed the inputs behind this output, and it is not a source record the DLQ could
    * replay, so output that does not reach its sinks is lost: the traversal counts it as errors, and
    * it is logged here.
+   *
+   * @return whether a node had output
    */
-  private void flushEachReportingLoss(
+  private boolean flushEachReportingLoss(
       List<Node<OperatorCommand>> nodes, NodeFlush flush, String occasion) {
     String callingUser = Objects.requireNonNullElse(flushCallingUser, "");
     Map<String, String> tags = getCallingUserTagAndEventTags(callingUser, null);
+    boolean flushed = false;
     for (Node<OperatorCommand> node : nodes) {
       RunContext runContext =
           RunContext.builder()
@@ -1508,6 +1611,7 @@ public class NoSourceDagRunner {
               .build();
       try {
         List<RecordFleakData> output = flushNode(node, runContext, flush);
+        flushed |= !output.isEmpty();
         logLostOutput(occasion, node.getId(), output.size(), runContext.dagResult);
       } catch (PipelineTerminatedException e) {
         throw e;
@@ -1515,6 +1619,7 @@ public class NoSourceDagRunner {
         log.error("{} lost output of node {}", occasion, node.getId(), e);
       }
     }
+    return flushed;
   }
 
   private static void logLostOutput(
@@ -1561,7 +1666,7 @@ public class NoSourceDagRunner {
 
   public record DagRunConfig(boolean includeErrorByStep, boolean includeOutputByStep) {}
 
-  @Builder
+  @Builder(toBuilder = true)
   private static class RunContext {
     String callingUser;
     Map<String, String> callingUserTag;

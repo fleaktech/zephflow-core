@@ -56,6 +56,8 @@ public class SampleExecutionContext extends DefaultExecutionContext {
     final CompiledExpression condition;
     final int sampleRate;
     RecordFleakData candidate;
+    // The input the candidate came from, when rejected records are traced
+    List<RecordFleakData> candidateInput;
     int count;
 
     RuleState(CompiledExpression condition, int sampleRate) {

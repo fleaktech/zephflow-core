@@ -68,8 +68,7 @@ class SimpleSourceCommandLateRejectionTest {
 
     source(true, dlq(), "a", "b", "c").execute("user", sink);
 
-    assertEquals(
-        List.of("confirm", "dlq b too large", "dlq flush"), beforeTerminate().subList(0, 3));
+    assertEquals(List.of("release", "confirm", "dlq b too large"), beforeTerminate().subList(0, 3));
   }
 
   @Test
@@ -99,6 +98,38 @@ class SimpleSourceCommandLateRejectionTest {
   }
 
   @Test
+  void aRejectedRecordReleasedAtTheEndIsDeadLettered() throws Exception {
+    sink.rejectsOnRelease = true;
+
+    source(true, dlq(), "a", "b").execute("user", sink);
+
+    assertEquals(
+        List.of("release", "confirm", "dlq a too large", "dlq flush"),
+        beforeTerminate().subList(0, 4));
+  }
+
+  @Test
+  void aRejectedRecordReleasedAtTheEndIsDeadLetteredForASourceThatHasCommittedToo()
+      throws Exception {
+    sink.rejectsOnRelease = true;
+
+    source(true, true, dlq(), "a", "b").execute("user", sink);
+
+    assertEquals(
+        List.of("confirm", "commit", "release", "confirm", "dlq a too large"),
+        beforeTerminate().stream().filter(call -> !call.equals("dlq flush")).toList());
+  }
+
+  @Test
+  void aSourceThatCommitsDoesNotWaitAgainWhenNothingWasReleased() throws Exception {
+    source(true, true, dlq(), "a").execute("user", sink);
+
+    assertEquals(
+        List.of("confirm", "commit", "release"),
+        beforeTerminate().stream().filter(call -> !call.equals("dlq flush")).toList());
+  }
+
+  @Test
   void withoutADlqTheEndWaitsForNothing() throws Exception {
     source(true, null, "a").execute("user", sink);
 
@@ -124,8 +155,13 @@ class SimpleSourceCommandLateRejectionTest {
   }
 
   /** Fetches the records together, then finds no more. */
-  private static SimpleSourceCommand<String> source(
-      boolean finite, DlqWriter dlqWriter, String... records) throws Exception {
+  private SimpleSourceCommand<String> source(boolean finite, DlqWriter dlqWriter, String... records)
+      throws Exception {
+    return source(finite, false, dlqWriter, records);
+  }
+
+  private SimpleSourceCommand<String> source(
+      boolean finite, boolean commits, DlqWriter dlqWriter, String... records) throws Exception {
     Fetcher<String> fetcher =
         new Fetcher<>() {
           private boolean fetched;
@@ -144,7 +180,12 @@ class SimpleSourceCommandLateRejectionTest {
 
           @Override
           public CommitStrategy commitStrategy() {
-            return NoCommitStrategy.INSTANCE;
+            return commits ? BatchCommitStrategy.ofBatchSize(100) : NoCommitStrategy.INSTANCE;
+          }
+
+          @Override
+          public Committer committer() {
+            return commits ? () -> calls.add("commit") : null;
           }
 
           @Override
@@ -176,6 +217,7 @@ class SimpleSourceCommandLateRejectionTest {
     private final List<RejectedInput> rejected = new ArrayList<>();
     volatile List<Integer> rejectOnConfirmation = List.of();
     volatile boolean neverConfirms;
+    volatile boolean rejectsOnRelease;
     volatile Consumer<List<RecordFleakData>> accepts = records -> {};
 
     synchronized void reject(int index) {
@@ -201,6 +243,15 @@ class SimpleSourceCommandLateRejectionTest {
       }
       rejectOnConfirmation.forEach(this::reject);
       rejectOnConfirmation = List.of();
+    }
+
+    @Override
+    public boolean releaseHeldRecords() {
+      calls.add("release");
+      if (rejectsOnRelease) {
+        rejectOnConfirmation = List.of(0);
+      }
+      return rejectsOnRelease;
     }
 
     @Override

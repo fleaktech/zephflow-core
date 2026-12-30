@@ -214,6 +214,11 @@ public record DagExecutor(
             }
 
             @Override
+            public boolean releaseHeldRecords() {
+              return noSourceDagRunner.releaseHeldRecords(jobConfig.getJobId());
+            }
+
+            @Override
             public void accept(List<RecordFleakData> recordFleakData) {
               try {
                 noSourceDagRunner.run(

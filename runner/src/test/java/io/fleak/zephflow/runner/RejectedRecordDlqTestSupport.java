@@ -108,9 +108,17 @@ abstract class RejectedRecordDlqTestSupport {
   void runUntilCommitted(
       DagNode sink, Map<String, String> sinkCredential, Map<String, String> valueByKey)
       throws Exception {
+    runUntilCommitted(List.of(sink), sinkCredential, valueByKey);
+  }
+
+  /** The nodes after the source, the one it feeds first. */
+  void runUntilCommitted(
+      List<DagNode> downstream, Map<String, String> sinkCredential, Map<String, String> valueByKey)
+      throws Exception {
+    List<DagNode> nodes = new ArrayList<>(downstream);
+    nodes.addFirst(kafkaSource(downstream.getFirst().getId()));
     CompletableFuture<Boolean> run =
-        CompletableFuture.supplyAsync(
-            () -> runPipeline(List.of(kafkaSource(), sink), sinkCredential), pipeline);
+        CompletableFuture.supplyAsync(() -> runPipeline(nodes, sinkCredential), pipeline);
     try (KafkaProducer<String, String> producer =
         new KafkaProducer<>(
             Map.of(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, broker.getBootstrapServers()),
@@ -229,7 +237,7 @@ abstract class RejectedRecordDlqTestSupport {
         .build();
   }
 
-  private DagNode kafkaSource() {
+  private DagNode kafkaSource(String output) {
     return DagNode.builder()
         .id("source")
         .commandName("kafkasource")
@@ -243,7 +251,7 @@ abstract class RejectedRecordDlqTestSupport {
                 GROUP,
                 "decoding",
                 Map.of("format", Map.of("type", "json", "mode", "object"))))
-        .outputs(List.of("sink"))
+        .outputs(List.of(output))
         .build();
   }
 

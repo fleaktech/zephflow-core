@@ -53,6 +53,16 @@ public interface SourceEventAcceptor extends Consumer<List<RecordFleakData>> {
   }
 
   /**
+   * Called once the source hands over no more records, while rejected ones can still be
+   * dead-lettered. Nodes that hold records release them now.
+   *
+   * @return whether records were released, whose rejections {@link #beforeCommit} then waits for
+   */
+  default boolean releaseHeldRecords() {
+    return false;
+  }
+
+  /**
    * The list given to {@link #accept}, by identity, the record the sink was handed for it, which is
    * one of the list's unless a node before the sink made it, and the sink that rejected it.
    */

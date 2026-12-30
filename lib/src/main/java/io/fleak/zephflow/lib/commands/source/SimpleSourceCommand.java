@@ -156,11 +156,12 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         processFetchedData(
             convertedResults, sourceEventAcceptor, committer, dlqWriter, encoder, commitStrategy);
       }
+      boolean released = dlqWriter != null && sourceEventAcceptor.releaseHeldRecords();
       if (!deferredCommits.isEmpty()) {
         // Before the sinks close, so the next run does not read again what they still hold
         deferredCommits.commitAll(sourceEventAcceptor, deadLetterRejections);
       }
-      if (dlqWriter != null && neverCommits) {
+      if (dlqWriter != null && (neverCommits || released)) {
         // Before the sinks close, which discards what they rejected
         awaitLastWrites(sourceEventAcceptor);
         deadLetterKnownRejections(deadLetterRejections);

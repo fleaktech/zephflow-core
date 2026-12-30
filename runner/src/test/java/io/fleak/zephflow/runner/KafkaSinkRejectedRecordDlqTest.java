@@ -119,6 +119,41 @@ class KafkaSinkRejectedRecordDlqTest extends RejectedRecordDlqTestSupport {
         List.of(deadLetters.getFirst().nodeId(), deadLetters.getFirst().errorMessage()));
   }
 
+  /** Each pair is one group, of which the sample keeps either record, picked at random. */
+  @Test
+  void onlyTheRejectedRecordsASampleKeptAreDeadLettered() throws Exception {
+    Map<String, String> messages = new LinkedHashMap<>();
+    for (int pair = 10; pair < 40; pair++) {
+      messages.put("large-" + pair, message("large-" + pair, incompressible(8192)));
+      messages.put("small-" + pair, message("small-" + pair, "x"));
+    }
+    // An incomplete group, released only at the end of the input
+    messages.put("large-last", message("large-last", incompressible(8192)));
+
+    DagNode sample =
+        DagNode.builder()
+            .id("sample")
+            .commandName("sample")
+            .config(Map.of("rules", List.of(Map.of("sampleRate", 2))))
+            .outputs(List.of("sink"))
+            .build();
+    runUntilCommitted(List.of(sample, sink()), Map.of(), messages);
+
+    List<String> deadLettered = deadLetters().stream().map(StoredDeadLetter::key).toList();
+    List<String> delivered = deliveredKeys();
+    assertEquals(
+        List.of(),
+        deadLettered.stream().filter(key -> !key.startsWith("large-")).toList(),
+        "dead-lettered instead of the record the sample kept");
+    assertTrue(deadLettered.contains("large-last"), deadLettered::toString);
+    assertEquals(
+        messages.keySet().stream().map(key -> key.substring(6)).distinct().toList(),
+        Stream.concat(deadLettered.stream(), delivered.stream())
+            .map(key -> key.substring(6))
+            .sorted()
+            .toList());
+  }
+
   /** The sink's producer may compress, so a payload over the limit must stay over it. */
   private static String incompressible(int length) {
     return new Random(1)
