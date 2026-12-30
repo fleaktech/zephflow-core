@@ -45,6 +45,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.commons.lang3.tuple.Pair;
 
 /**
@@ -381,7 +382,9 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   /**
    * Whether a failure of {@link #flushNow} must leave the replayed records in the store: a
    * destination problem, a full local disk, a shutdown interrupt, or a failure the subclass retries
-   * on replay.
+   * on replay. Only failures {@link #flushNow} throws get here: a subclass that returns them as
+   * failed records, as the Databricks one does, drops the records, and a store that got no
+   * destination classifier, as the Azure Blob one, gives up after its own retries.
    */
   public final boolean keepsForReplay(Throwable failure) {
     return isDestinationFailure(failure)
@@ -759,6 +762,9 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
    * Users see {@link #describeFailure} instead, which never carries a client's text.
    */
   private static String getExceptionMessage(Throwable e) {
+    if (e instanceof TempFileWriteException tempFile && tempFile.storageFailure().isPresent()) {
+      return e.getMessage() + ": " + ExceptionUtils.getMessage(tempFile.storageFailure().get());
+    }
     if (e.getMessage() != null) {
       return e.getMessage();
     }
@@ -924,13 +930,16 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     if (boundedHooks != null || testMode || replaying.get()) {
       return false;
     }
+    if (failure instanceof TempFileWriteException) {
+      return isStorageFailure(failure);
+    }
     DestinationFailureClassifier classifier = destinationFailureClassifier;
-    return isStorageFailure(failure)
-        || !storesFailures() && classifier != null && classifier.isDestinationFailure(failure);
+    return !storesFailures() && classifier != null && classifier.isDestinationFailure(failure);
   }
 
   private static boolean isStorageFailure(Throwable failure) {
-    return failure instanceof TempFileWriteException tempFile && tempFile.isStorageFailure();
+    return failure instanceof TempFileWriteException tempFile
+        && tempFile.storageFailure().isPresent();
   }
 
   /** Writes a batch's temporary files, trying again for as long as the disk refuses them. */
@@ -962,7 +971,9 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     if (writeFailures == null
         || boundedHooks != null
         || isInterrupt(failure)
-        || !isDestinationFailure(failure) && !isStorageFailure(failure)) {
+        || !(failure instanceof TempFileWriteException
+            ? isStorageFailure(failure)
+            : isDestinationFailure(failure))) {
       return;
     }
     writeFailures.increase(1, Map.of());

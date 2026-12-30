@@ -50,6 +50,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 /** The flusher against a mocked container: blob naming, partial rejects, retries, bounded runs. */
 class BatchAzureBlobFlusherTest {
@@ -401,6 +402,7 @@ class BatchAzureBlobFlusherTest {
   }
 
   @Test
+  @Timeout(30)
   void aTemporaryDirectoryThatCannotBeWrittenHoldsTheBatchUntilItCan() throws Exception {
     uploadsSucceed();
     BatchAzureBlobFlusher sink = unbounded(TEXT_LINE, 100);

@@ -47,6 +47,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import org.apache.parquet.example.data.Group;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullSource;
@@ -367,16 +368,18 @@ class BatchDatabricksRecoveryTest {
   }
 
   @Test
+  @Timeout(30)
   void doesNotBisectUnclassifiedFailures() throws Exception {
-    InvalidRecordException dataWithIo = new InvalidRecordException("data");
-    dataWithIo.addSuppressed(new IOException("cleanup failed"));
     List<Exception> failures =
         List.of(
             new UnsupportedOperationException("getter implementation"),
             new IllegalArgumentException("unclassified"),
-            dataWithIo);
+            new IllegalStateException("converter"));
     for (Exception failure : failures) {
       try (Fixture fixture = new Fixture(3, true)) {
+        fixture.retryDestinationFailuresUntilDelivered();
+        FleakCounter writeFailures = mock(FleakCounter.class);
+        fixture.flusher.countWriteFailuresOn(writeFailures);
         doAnswer(
                 invocation -> {
                   Path directory = invocation.getArgument(1);
@@ -390,15 +393,46 @@ class BatchDatabricksRecoveryTest {
         assertEquals(3, result.errorOutputList().size());
         assertEquals(0, result.successCount());
         verify(fixture.writer).writeParquetFiles(anyList(), any());
-        verifyNoInteractions(fixture.uploader, fixture.sql);
+        verifyNoInteractions(fixture.uploader, fixture.sql, writeFailures);
         assertTrue(fixture.attemptDirectories.stream().noneMatch(Files::exists));
       }
     }
   }
 
   @Test
+  @Timeout(30)
+  void aBadRecordWhoseFileCannotBeClosedOnAFullDiskIsRejectedAloneOnceThereIsSpace()
+      throws Exception {
+    try (Fixture fixture = new Fixture(2, true)) {
+      fixture.retryDestinationFailuresUntilDelivered();
+      FleakCounter writeFailures = mock(FleakCounter.class);
+      fixture.flusher.countWriteFailuresOn(writeFailures);
+      AtomicInteger refused = new AtomicInteger();
+      doAnswer(
+              invocation -> {
+                if (refused.incrementAndGet() <= 4) {
+                  InvalidRecordException failure = new InvalidRecordException("data");
+                  failure.addSuppressed(new IOException("No space left on device"));
+                  throw failure;
+                }
+                return invocation.callRealMethod();
+              })
+          .when(fixture.writer)
+          .writeParquetFiles(anyList(), any());
+
+      var result = fixture.flush(List.of(record(1, "bad"), record(2, 2)));
+
+      assertEquals(List.of(2), fixture.committed);
+      assertEquals(1, result.errorOutputList().size());
+      verify(writeFailures, times(4)).increase(1, Map.of());
+    }
+  }
+
+  @Test
+  @Timeout(30)
   void aFullDiskIsRetriedWithoutBisectingAndKeepsEarlierRejections() throws Exception {
     try (Fixture fixture = new Fixture(3, true)) {
+      fixture.retryDestinationFailuresUntilDelivered();
       AtomicInteger refused = new AtomicInteger();
       doAnswer(
               invocation -> {

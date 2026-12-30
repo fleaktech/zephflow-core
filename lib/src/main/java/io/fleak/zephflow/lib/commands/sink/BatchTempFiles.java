@@ -14,15 +14,18 @@
 package io.fleak.zephflow.lib.commands.sink;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.io.FileUtils;
 
 /**
  * The temporary files of one batch, in a directory of their own: a failed write leaves a partial
  * file its writer does not name, and retries on a full disk must not add up.
  */
+@Slf4j
 public record BatchTempFiles(Path directory, List<File> files) implements AutoCloseable {
 
   public static <T> BatchTempFiles write(BlobFileWriter<T> writer, List<T> records, Path parent)
@@ -44,6 +47,14 @@ public record BatchTempFiles(Path directory, List<File> files) implements AutoCl
   }
 
   private static void delete(Path directory) {
-    FileUtils.deleteQuietly(directory.toFile());
+    try {
+      FileUtils.deleteDirectory(directory.toFile());
+    } catch (IOException | RuntimeException failure) {
+      // The failure names the full path, which a bounded run must not log
+      log.warn(
+          "Failed to delete temporary files in {}: {}",
+          directory.getFileName(),
+          failure.getClass().getSimpleName());
+    }
   }
 }

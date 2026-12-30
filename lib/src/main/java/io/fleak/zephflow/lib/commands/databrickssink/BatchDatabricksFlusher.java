@@ -291,7 +291,10 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
       try {
         if (attemptDirectory != null) deleteLocalDirectory(attemptDirectory);
       } catch (Exception cleanupFailure) {
-        failure.addSuppressed(cleanupFailure);
+        // Not suppressed in the failure, where it would read as a disk that refused the write
+        if (boundedHooks != null) log.warn("Bounded Databricks local cleanup failed");
+        else
+          log.warn("Failed to clean local attempt directory {}", attemptDirectory, cleanupFailure);
       }
       throw isRecordFailure(failure)
           ? failure
@@ -300,25 +303,8 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
   }
 
   private static boolean isRecordFailure(Throwable failure) {
-    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-    Deque<Throwable> pending = new ArrayDeque<>();
-    pending.add(failure);
-    boolean invalidRecord = false;
-    while (!pending.isEmpty()) {
-      Throwable current = pending.removeFirst();
-      if (!seen.add(current)) {
-        continue;
-      }
-      if (current instanceof IOException || current instanceof java.io.UncheckedIOException) {
-        return false;
-      }
-      invalidRecord |= current instanceof InvalidRecordException;
-      if (current.getCause() != null) {
-        pending.add(current.getCause());
-      }
-      Collections.addAll(pending, current.getSuppressed());
-    }
-    return invalidRecord;
+    return ExceptionUtils.indexOfType(failure, InvalidRecordException.class) >= 0
+        && TempFileWriteException.storageFailure(failure).isEmpty();
   }
 
   private boolean deliverPrepared(

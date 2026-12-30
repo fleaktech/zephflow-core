@@ -15,7 +15,13 @@ package io.fleak.zephflow.lib.commands.sink;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import java.io.IOException;
-import org.apache.commons.lang3.exception.ExceptionUtils;
+import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 
 /**
  * A local write of a batch's temporary file failed. The cause names the local path, so the message
@@ -27,11 +33,35 @@ public final class TempFileWriteException extends Exception {
   }
 
   /**
-   * Whether the disk refused the write, as a full one does, rather than the encoder the records.
+   * The I/O error of a disk that refused the write, as a full one does; empty when the encoder
+   * refused the records.
    */
-  boolean isStorageFailure() {
-    // Jackson reports records it cannot encode as an IOException
-    return ExceptionUtils.getThrowableList(getCause()).stream()
-        .anyMatch(t -> t instanceof IOException && !(t instanceof JsonProcessingException));
+  Optional<IOException> storageFailure() {
+    return storageFailure(getCause());
+  }
+
+  /**
+   * As {@link #storageFailure()}, for any failure of a local write. Suppressed failures count: a
+   * writer that fails on a record can also fail to close its file on a full disk.
+   */
+  public static Optional<IOException> storageFailure(Throwable failure) {
+    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    Deque<Throwable> pending = new ArrayDeque<>(List.of(failure));
+    IOException found = null;
+    while (!pending.isEmpty()) {
+      Throwable current = pending.removeFirst();
+      if (!seen.add(current)) {
+        continue;
+      }
+      // Jackson reports records it cannot encode as an IOException
+      if (current instanceof IOException io && !(io instanceof JsonProcessingException)) {
+        found = io;
+      }
+      if (current.getCause() != null) {
+        pending.add(current.getCause());
+      }
+      Collections.addAll(pending, current.getSuppressed());
+    }
+    return Optional.ofNullable(found);
   }
 }

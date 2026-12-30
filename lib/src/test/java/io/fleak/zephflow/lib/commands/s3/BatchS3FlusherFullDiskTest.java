@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyMap;
@@ -35,12 +36,17 @@ import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
 import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
+import io.fleak.zephflow.lib.commands.sink.AbstractBufferedFlusher;
 import io.fleak.zephflow.lib.commands.sink.BlobFileWriter;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
+import io.fleak.zephflow.lib.parquet.InvalidRecordException;
 import io.fleak.zephflow.lib.serdes.encode.EncodingCompiler;
+import io.fleak.zephflow.lib.utils.BoundedLogCapture;
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -52,10 +58,13 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.transfer.s3.S3TransferManager;
@@ -74,6 +83,7 @@ class BatchS3FlusherFullDiskTest {
   private final FleakCounter sinkErrors = mock(FleakCounter.class);
   private final S3TransferManager manager = mock(S3TransferManager.class);
   private volatile boolean diskFull = true;
+  private volatile Exception refusal = new IOException("No space left on device");
   private BatchS3Flusher sink;
 
   @AfterEach
@@ -138,6 +148,35 @@ class BatchS3FlusherFullDiskTest {
     assertThrows(DeliveryNotConfirmedException.class, delivery::awaitDelivered);
   }
 
+  static Stream<Arguments> refusals() {
+    UncheckedIOException wrapped = new UncheckedIOException(new IOException("Disk quota exceeded"));
+    InvalidRecordException onClose = new InvalidRecordException("value");
+    onClose.addSuppressed(new IOException("No space left on device"));
+    return Stream.of(
+        arguments(new IOException("No space left on device"), "No space left on device"),
+        arguments(new AccessDeniedException("/tmp/x"), "AccessDeniedException: /tmp/x"),
+        arguments(wrapped, "Disk quota exceeded"),
+        arguments(onClose, "No space left on device"));
+  }
+
+  @ParameterizedTest
+  @MethodSource("refusals")
+  void theRetryLogNamesWhyTheFileCannotBeWritten(Exception failure, String cause) throws Exception {
+    refusal = failure;
+    sink = flusher(SinkStoreForward.noop());
+    sink.flush(events(raw("a")), Map.of());
+    try (BoundedLogCapture logs = new BoundedLogCapture(AbstractBufferedFlusher.class)) {
+      CompletableFuture<Void> flush = CompletableFuture.runAsync(sink::executeScheduledFlush);
+      await(() -> refusedWrites.get() > 3);
+      diskFull = false;
+      flush.get(10, TimeUnit.SECONDS);
+
+      assertTrue(
+          logs.linesContaining("retrying in").stream().allMatch(line -> line.contains(cause)));
+      assertFalse(logs.linesContaining("retrying in").isEmpty());
+    }
+  }
+
   private BatchS3Flusher flusher(SinkStoreForward store) {
     FileUpload upload = mock(FileUpload.class);
     when(upload.completionFuture())
@@ -188,7 +227,7 @@ class BatchS3FlusherFullDiskTest {
       if (diskFull) {
         partialFiles.add(Files.createTempFile(dir, "partial", ".txt"));
         refusedWrites.incrementAndGet();
-        throw new IOException("No space left on device");
+        throw refusal;
       }
       return text.writeToTempFiles(records, dir);
     }
