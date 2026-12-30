@@ -24,11 +24,13 @@ import com.azure.core.http.HttpResponse;
 import com.azure.storage.blob.BlobClient;
 import com.azure.storage.blob.BlobContainerClient;
 import com.azure.storage.blob.models.BlobStorageException;
+import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.execution.EffectOutcome;
 import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.execution.ExecutionStoppedException;
+import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
@@ -43,6 +45,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -394,5 +398,28 @@ class BatchAzureBlobFlusherTest {
             List.of(
                 new ErrorOutput(records.get(0), failed), new ErrorOutput(records.get(1), failed))),
         result);
+  }
+
+  @Test
+  void aTemporaryDirectoryThatCannotBeWrittenHoldsTheBatchUntilItCan() throws Exception {
+    uploadsSucceed();
+    BatchAzureBlobFlusher sink = unbounded(TEXT_LINE, 100);
+    sink.flush(events(List.of(raw("a"))), Map.of());
+    DeliveryCheck delivery = sink.markDelivery();
+    AtomicInteger refused = new AtomicInteger();
+    FleakCounter failures = mock(FleakCounter.class);
+    doAnswer(call -> refused.incrementAndGet()).when(failures).increase(anyLong(), anyMap());
+    sink.countWriteFailuresOn(failures);
+    Files.delete(sink.tempDirectory());
+    Files.createFile(sink.tempDirectory());
+
+    CompletableFuture<Void> flush = CompletableFuture.runAsync(sink::executeScheduledFlush);
+    while (refused.get() < 10 && !flush.isDone()) Thread.sleep(5);
+    assertFalse(delivery.isDelivered());
+    Files.delete(sink.tempDirectory());
+    flush.get(10, TimeUnit.SECONDS);
+
+    assertTrue(delivery.isDelivered());
+    assertEquals(List.of("a\n"), List.copyOf(uploaded.values()));
   }
 }

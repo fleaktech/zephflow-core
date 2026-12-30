@@ -30,6 +30,7 @@ import io.fleak.zephflow.lib.commands.sink.AbstractBufferedFlusher;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
 import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import io.fleak.zephflow.lib.commands.sink.TempFileWriteException;
 import io.fleak.zephflow.lib.commands.sink.TerminationBound.TerminationDeadlineException;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.parquet.ColumnarBatchConverter;
@@ -253,27 +254,10 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
   private void generateParquet(
       List<IndexedRecord> records, List<PreparedFiles> prepared, FlushAccumulator accumulator)
       throws Exception {
-    Files.createDirectories(tempDirectory);
-    Path attemptDirectory = Files.createTempDirectory(tempDirectory, "attempt-");
     try {
-      List<Map<String, Object>> values =
-          records.stream().map(record -> record.pair().getRight()).toList();
-      List<File> files = List.copyOf(parquetWriter.writeParquetFiles(values, attemptDirectory));
-      if (files.isEmpty()) {
-        throw new IOException("Parquet writer produced no files for a nonempty group");
-      }
-      long bytes = 0;
-      for (File file : files) {
-        bytes += Files.size(file.toPath());
-      }
-      prepared.add(new PreparedFiles(attemptDirectory, files, records, bytes));
+      prepared.add(writeTempFilesWithRetry(() -> writeParquet(records)));
       return;
     } catch (Exception failure) {
-      try {
-        deleteLocalDirectory(attemptDirectory);
-      } catch (Exception cleanupFailure) {
-        failure.addSuppressed(cleanupFailure);
-      }
       if (!isRecordFailure(failure)) {
         throw failure;
       }
@@ -285,6 +269,34 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     int midpoint = records.size() / 2;
     generateParquet(records.subList(0, midpoint), prepared, accumulator);
     generateParquet(records.subList(midpoint, records.size()), prepared, accumulator);
+  }
+
+  private PreparedFiles writeParquet(List<IndexedRecord> records) throws Exception {
+    Path attemptDirectory = null;
+    try {
+      Files.createDirectories(tempDirectory);
+      attemptDirectory = Files.createTempDirectory(tempDirectory, "attempt-");
+      List<Map<String, Object>> values =
+          records.stream().map(record -> record.pair().getRight()).toList();
+      List<File> files = List.copyOf(parquetWriter.writeParquetFiles(values, attemptDirectory));
+      if (files.isEmpty()) {
+        throw new IllegalStateException("Parquet writer produced no files for a nonempty group");
+      }
+      long bytes = 0;
+      for (File file : files) {
+        bytes += Files.size(file.toPath());
+      }
+      return new PreparedFiles(attemptDirectory, files, records, bytes);
+    } catch (Exception failure) {
+      try {
+        if (attemptDirectory != null) deleteLocalDirectory(attemptDirectory);
+      } catch (Exception cleanupFailure) {
+        failure.addSuppressed(cleanupFailure);
+      }
+      throw isRecordFailure(failure)
+          ? failure
+          : new TempFileWriteException("Parquet generation failed", failure);
+    }
   }
 
   private static boolean isRecordFailure(Throwable failure) {

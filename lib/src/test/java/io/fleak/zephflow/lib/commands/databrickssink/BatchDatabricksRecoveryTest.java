@@ -367,13 +367,11 @@ class BatchDatabricksRecoveryTest {
   }
 
   @Test
-  void doesNotBisectIoOrUnclassifiedFailures() throws Exception {
+  void doesNotBisectUnclassifiedFailures() throws Exception {
     InvalidRecordException dataWithIo = new InvalidRecordException("data");
     dataWithIo.addSuppressed(new IOException("cleanup failed"));
     List<Exception> failures =
         List.of(
-            new IOException("disk full"),
-            new UncheckedIOException(new IOException("disk full")),
             new UnsupportedOperationException("getter implementation"),
             new IllegalArgumentException("unclassified"),
             dataWithIo);
@@ -399,22 +397,32 @@ class BatchDatabricksRecoveryTest {
   }
 
   @Test
-  void preservesEarlierLocalErrorWhenALaterAttemptHasAnIoFailure() throws Exception {
+  void aFullDiskIsRetriedWithoutBisectingAndKeepsEarlierRejections() throws Exception {
     try (Fixture fixture = new Fixture(3, true)) {
+      AtomicInteger refused = new AtomicInteger();
       doAnswer(
               invocation -> {
                 List<Map<String, Object>> values = invocation.getArgument(0);
-                if (values.size() == 2) throw new IOException("disk full");
+                Path directory = invocation.getArgument(1);
+                fixture.attemptDirectories.add(directory);
+                if (values.size() == 2 && refused.incrementAndGet() <= 4) {
+                  Files.writeString(directory.resolve("partial.parquet"), "partial");
+                  throw new IOException("No space left on device");
+                }
                 return invocation.callRealMethod();
               })
           .when(fixture.writer)
           .writeParquetFiles(anyList(), any());
+
       var result = fixture.flush(List.of(record(1, "bad"), record(2, 2), record(3, 3)));
-      assertEquals(3, result.errorOutputList().size());
+
+      assertEquals(5, refused.get());
+      assertEquals(List.of(2, 3), fixture.committed);
+      assertEquals(2, result.successCount());
+      assertEquals(1, result.errorOutputList().size());
       assertTrue(
-          result.errorOutputList().get(0).errorMessage().contains("Parquet conversion failed"));
-      assertEquals("Parquet generation failed", result.errorOutputList().get(1).errorMessage());
-      verifyNoInteractions(fixture.uploader, fixture.sql);
+          result.errorOutputList().getFirst().errorMessage().contains("Parquet conversion failed"));
+      assertTrue(fixture.attemptDirectories.stream().noneMatch(Files::exists));
     }
   }
 
@@ -1095,7 +1103,12 @@ class BatchDatabricksRecoveryTest {
               outputCounter,
               mock(FleakCounter.class),
               errorCounter,
-              "sink");
+              "sink") {
+            @Override
+            protected long retryDelayMillis(int attempt) {
+              return 1;
+            }
+          };
       doAnswer(
               invocation -> {
                 attemptDirectories.add(invocation.getArgument(1));
