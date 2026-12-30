@@ -46,12 +46,13 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
   private static final int SLEEP_INC = 100;
   private static final int SLEEP_MAX = 2000;
   private static final Duration LAST_WRITES_TIMEOUT = Duration.ofSeconds(10);
-  // The shutdown hook closes the sinks 8 seconds after the stop
+  // Counted from the stop: the shutdown hook closes the sinks 8 seconds after it
   private static final Duration LAST_WRITES_TIMEOUT_AT_STOP = Duration.ofSeconds(3);
 
   private final AtomicBoolean finished = new AtomicBoolean();
   // Set only by requestStop() and terminate(); finished is also set when the fetcher is exhausted.
   private final AtomicBoolean stopping = new AtomicBoolean();
+  private volatile long stoppedNanos;
   private final SourcePause pause = new SourcePause();
   private volatile DlqWriter runningDlqWriter;
   private final DeferredCommits deferredCommits = new DeferredCommits();
@@ -129,15 +130,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
           continue;
         }
         // 1. Fetch source-specific records
-        List<T> fetchedData;
-        try {
-          fetchedData = doFetch(fetcher);
-        } catch (Exception failure) {
-          if (finishesWrites) {
-            finishWritesAfter(failure, sourceEventAcceptor, dlqWriter, deadLetterKnownRejections);
-          }
-          throw failure;
-        }
+        List<T> fetchedData = doFetch(fetcher);
 
         // Check if source is exhausted
         if (fetcher.isExhausted()) {
@@ -181,22 +174,34 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
             convertedResults, sourceEventAcceptor, committer, dlqWriter, encoder, commitStrategy);
       }
       if (!deferredCommits.isEmpty()) {
+        if (finishesWrites) {
+          // Of inputs committed already, so not read again when the commit below fails
+          deadLetterKnownRejections.run();
+          dlqWriter.flush();
+        }
         // Before the sinks close, so the next run does not read again what they still hold
         deferredCommits.commitAll(sourceEventAcceptor, deadLetterRejections);
       }
       if (finishesWrites) {
+        finishesWrites = false;
         finishWrites(sourceEventAcceptor, dlqWriter, deadLetterKnownRejections);
       }
       flushDeadLetters(dlqWriter);
     } catch (DeliveryNotConfirmedException
         | DeadLetterNotStoredException
         | SourceFailedException e) {
+      if (finishesWrites) {
+        finishWritesAfter(e, sourceEventAcceptor, dlqWriter, deadLetterKnownRejections);
+      }
       if (!stopping.get()) {
         throw e;
       }
       log.warn(
           "Source {} stopped without committing the records in hand: {}", nodeId, e.getMessage());
     } catch (Exception e) {
+      if (finishesWrites) {
+        finishWritesAfter(e, sourceEventAcceptor, dlqWriter, deadLetterKnownRejections);
+      }
       if (!stopping.get()) {
         throw e;
       }
@@ -502,6 +507,9 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       SourceEventAcceptor sourceEventAcceptor,
       DlqWriter dlqWriter,
       Runnable deadLetterRejections) {
+    if (failure instanceof DeadLetterNotStoredException) {
+      return;
+    }
     try {
       // A dead-letter store that is down must not keep the run from failing
       dlqWriter.limitRetries(DlqWriter.BATCH_RUN_RETRY_LIMIT);
@@ -520,8 +528,12 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     long started = System.nanoTime();
     try {
       while (true) {
-        Duration limit = stopping.get() ? LAST_WRITES_TIMEOUT_AT_STOP : lastWritesTimeout();
-        long leftMillis = limit.minusNanos(System.nanoTime() - started).toMillis();
+        long leftMillis =
+            stopping.get()
+                ? LAST_WRITES_TIMEOUT_AT_STOP
+                    .minusNanos(System.nanoTime() - stoppedNanos)
+                    .toMillis()
+                : lastWritesTimeout().minusNanos(System.nanoTime() - started).toMillis();
         try {
           writes.get(Math.clamp(leftMillis, 0, SLEEP_INIT), TimeUnit.MILLISECONDS);
           return;
@@ -632,7 +644,10 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
   /** The fetch loop exits after the batch in hand; the thread running it releases resources. */
   @Override
   public boolean requestStop() {
-    stopping.set(true);
+    if (!stopping.get()) {
+      stoppedNanos = System.nanoTime();
+      stopping.set(true);
+    }
     finished.set(true);
     pause.wake();
     DlqWriter dlqWriter = runningDlqWriter;

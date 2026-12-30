@@ -414,6 +414,13 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     }
   }
 
+  /** A buffered sink's close does not wait for a flush made to confirm delivery. */
+  @Override
+  public boolean closeCutsOffWrites() {
+    return getExecutionContext() instanceof SinkExecutionContext<?> sinkContext
+        && sinkContext.flusher() instanceof AbstractBufferedFlusher<?>;
+  }
+
   @Override
   public void attributeWritesTo(List<RecordFleakData> input) {
     if (getExecutionContext() instanceof SinkExecutionContext<?> sinkContext) {

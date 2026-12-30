@@ -75,8 +75,9 @@ public interface SourceEventAcceptor extends Consumer<List<RecordFleakData>> {
   }
 
   /**
-   * Whether nodes hold records of earlier inputs. A source can have committed those already, so it
-   * calls {@link #finishWrites} then even when it has nothing left to commit.
+   * Whether the pipeline has nodes that can hold records of earlier inputs, holding any now or not.
+   * A source can have committed those inputs already, so it calls {@link #finishWrites} then even
+   * when it has nothing left to commit.
    */
   default boolean holdsRecords() {
     return false;
