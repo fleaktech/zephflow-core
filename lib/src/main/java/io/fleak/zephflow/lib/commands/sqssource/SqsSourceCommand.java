@@ -21,14 +21,11 @@ import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
 import io.fleak.zephflow.lib.commands.filedecode.SourceDecoding;
 import io.fleak.zephflow.lib.commands.source.*;
-import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import io.fleak.zephflow.lib.serdes.decode.config.DecodingConfig;
 import java.util.Map;
 import java.util.Optional;
-import org.apache.commons.lang3.StringUtils;
-import software.amazon.awssdk.services.sqs.SqsClient;
 
 public class SqsSourceCommand extends SimpleSourceCommand<SqsReceivedMessage> {
 
@@ -53,6 +50,20 @@ public class SqsSourceCommand extends SimpleSourceCommand<SqsReceivedMessage> {
     SqsSourceDto.Config config = (SqsSourceDto.Config) commandConfig;
 
     Fetcher<SqsReceivedMessage> fetcher = createSqsFetcher(config, jobContext);
+    try {
+      return createExecutionContext(metricClientProvider, jobContext, config, nodeId, fetcher);
+    } catch (RuntimeException | Error failure) {
+      closeAfterFailure(fetcher, failure);
+      throw failure;
+    }
+  }
+
+  private ExecutionContext createExecutionContext(
+      MetricClientProvider metricClientProvider,
+      JobContext jobContext,
+      SqsSourceDto.Config config,
+      String nodeId,
+      Fetcher<SqsReceivedMessage> fetcher) {
     RawDataEncoder<SqsReceivedMessage> encoder = new SqsRawDataEncoder();
     RawDataConverter<SqsReceivedMessage> converter = createRawDataConverter(config, encoder);
 
@@ -90,15 +101,6 @@ public class SqsSourceCommand extends SimpleSourceCommand<SqsReceivedMessage> {
 
   private Fetcher<SqsReceivedMessage> createSqsFetcher(
       SqsSourceDto.Config config, JobContext jobContext) {
-    UsernamePasswordCredential credential = null;
-    if (StringUtils.trimToNull(config.getCredentialId()) != null) {
-      Optional<UsernamePasswordCredential> credentialOpt =
-          lookupUsernamePasswordCredentialOpt(jobContext, config.getCredentialId());
-      credential = credentialOpt.orElse(null);
-    }
-
-    SqsClient sqsClient = awsClientFactory.createSqsClient(config.getRegionStr(), credential);
-
     int maxMessages =
         config.getMaxNumberOfMessages() != null
             ? config.getMaxNumberOfMessages()
@@ -112,8 +114,20 @@ public class SqsSourceCommand extends SimpleSourceCommand<SqsReceivedMessage> {
             ? config.getVisibilityTimeoutSeconds()
             : SqsSourceDto.DEFAULT_VISIBILITY_TIMEOUT_SECONDS;
 
-    return new SqsSourceFetcher(
-        sqsClient, config.getQueueUrl(), maxMessages, waitTime, visibilityTimeout);
+    return awsClientFactory
+        .credentialsSource(
+            lookupAwsCredentialOpt(
+                    jobContext, config.getCredentialId(), config.getCredentialRequired())
+                .orElse(null))
+        .ownedBy(
+            credentials ->
+                new SqsSourceFetcher(
+                    awsClientFactory.sqsClient(config.getRegionStr(), credentials),
+                    credentials,
+                    config.getQueueUrl(),
+                    maxMessages,
+                    waitTime,
+                    visibilityTimeout));
   }
 
   private static RawDataConverter<SqsReceivedMessage> createRawDataConverter(

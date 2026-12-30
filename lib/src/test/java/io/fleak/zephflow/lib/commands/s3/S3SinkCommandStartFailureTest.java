@@ -30,6 +30,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
@@ -45,7 +46,9 @@ class S3SinkCommandStartFailureTest {
   @Test
   void flusherInitializeFailure_closesTheFlusherWhichOwnsTheDlqWriter() throws Exception {
     AwsClientFactory awsClientFactory = mock(AwsClientFactory.class);
-    when(awsClientFactory.createS3TransferResources(any(), any(), any()))
+    when(awsClientFactory.credentialsSource(any()))
+        .thenReturn(AwsCredentialsSource.processIdentity());
+    when(awsClientFactory.s3TransferResources(any(), any(AwsCredentialsSource.class), any()))
         .thenReturn(mock(AwsClientFactory.S3TransferResources.class));
     DlqWriter dlqWriter = mock(DlqWriter.class);
     IllegalStateException initFailure = new IllegalStateException("no temp directory");

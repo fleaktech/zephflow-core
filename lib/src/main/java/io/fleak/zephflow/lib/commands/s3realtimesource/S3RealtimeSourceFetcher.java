@@ -14,6 +14,7 @@
 package io.fleak.zephflow.lib.commands.s3realtimesource;
 
 import io.fleak.zephflow.api.metric.FleakCounter;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.source.CommitStrategy;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.PerRecordCommitStrategy;
@@ -46,6 +47,7 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
 
   private final SqsClient sqsClient;
   private final S3RegionalClientProvider s3Clients;
+  private final List<AwsCredentialsSource> credentials;
   private final String queueUrl;
   private final int maxNumberOfMessages;
   private final int waitTimeSeconds;
@@ -65,6 +67,7 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
   public S3RealtimeSourceFetcher(
       SqsClient sqsClient,
       S3RegionalClientProvider s3Clients,
+      List<AwsCredentialsSource> credentials,
       String queueUrl,
       int maxNumberOfMessages,
       int waitTimeSeconds,
@@ -77,6 +80,7 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
     this(
         sqsClient,
         s3Clients,
+        credentials,
         queueUrl,
         maxNumberOfMessages,
         waitTimeSeconds,
@@ -92,6 +96,7 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
   S3RealtimeSourceFetcher(
       SqsClient sqsClient,
       S3RegionalClientProvider s3Clients,
+      List<AwsCredentialsSource> credentials,
       String queueUrl,
       int maxNumberOfMessages,
       int waitTimeSeconds,
@@ -104,6 +109,7 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
       LongSupplier nanoClock) {
     this.sqsClient = sqsClient;
     this.s3Clients = s3Clients;
+    this.credentials = credentials;
     this.queueUrl = queueUrl;
     this.maxNumberOfMessages = maxNumberOfMessages;
     this.waitTimeSeconds = waitTimeSeconds;
@@ -276,6 +282,7 @@ public class S3RealtimeSourceFetcher implements Fetcher<S3EventMessage> {
         failure.addSuppressed(s3Failure);
       }
     }
+    credentials.forEach(AwsCredentialsSource::close);
     if (failure != null) {
       throw failure;
     }

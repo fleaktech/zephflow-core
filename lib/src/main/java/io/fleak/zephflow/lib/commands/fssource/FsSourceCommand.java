@@ -35,6 +35,7 @@ import io.fleak.zephflow.lib.commands.fssource.util.PendingFileSelector;
 import io.fleak.zephflow.lib.commands.fssource.util.SourceIdHasher;
 import io.fleak.zephflow.lib.commands.source.BatchEmittingConverter.Emitter;
 import io.fleak.zephflow.lib.commands.source.SourcePause;
+import io.fleak.zephflow.lib.credentials.AwsCredential;
 import io.fleak.zephflow.lib.dlq.DeadLetterNotStoredException;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
@@ -82,6 +83,21 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
       String nodeId) {
     FsSourceDto.Config config = (FsSourceDto.Config) commandConfig;
     FsSourceExecutionContext executionContext = new FsSourceExecutionContext();
+    try {
+      open(executionContext, metricClientProvider, jobContext, config, nodeId);
+    } catch (RuntimeException | Error failure) {
+      closeAfterFailure(executionContext, failure);
+      throw failure;
+    }
+    return executionContext;
+  }
+
+  private void open(
+      FsSourceExecutionContext executionContext,
+      MetricClientProvider metricClientProvider,
+      JobContext jobContext,
+      FsSourceDto.Config config,
+      String nodeId) {
     executionContext.backend = FsBackendRegistry.get(config.getBackend());
     FsBackendConfig backendConfig = buildBackendConfig(config, jobContext);
     executionContext.backendConfig = backendConfig;
@@ -107,7 +123,6 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
             ? FsFileAccess.DEFAULT_LOCAL_SPOOL_MAX_BYTES
             : config.getLocalSpoolMaxBytes();
     executionContext.heapBytes = HeapDecodeLimits.nominalHeapBytes();
-    return executionContext;
   }
 
   /**
@@ -209,24 +224,24 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
   }
 
   private static S3BackendConfig s3BackendConfig(
-      java.util.Map<String, Object> backendConfigMap, JobContext jobContext) {
-    if (backendConfigMap == null) backendConfigMap = java.util.Map.of();
+      Map<String, Object> backendConfigMap, JobContext jobContext) {
+    if (backendConfigMap == null) backendConfigMap = Map.of();
     String region = (String) backendConfigMap.getOrDefault("region", "us-east-1");
     String credentialId = (String) backendConfigMap.get("credentialId");
     String endpoint = (String) backendConfigMap.get("s3EndpointOverride");
-    io.fleak.zephflow.lib.credentials.UsernamePasswordCredential credential =
-        io.fleak.zephflow.lib.utils.MiscUtils.lookupUsernamePasswordCredentialOpt(
-                jobContext, credentialId)
-            .orElse(null);
+    Object credentialRequired = backendConfigMap.get("credentialRequired");
+    if (credentialRequired != null && !(credentialRequired instanceof Boolean)) {
+      throw new IllegalArgumentException("backendConfig.credentialRequired must be true or false");
+    }
+    AwsCredential credential =
+        lookupAwsCredentialOpt(jobContext, credentialId, (Boolean) credentialRequired).orElse(null);
     if (credentialId != null && !credentialId.isBlank() && credential == null) {
       throw new IllegalStateException(
           "S3 credentialId '"
               + credentialId
               + "' was configured but could not be resolved in JobContext");
     }
-    String accessKeyId = credential != null ? credential.getUsername() : null;
-    String secretAccessKey = credential != null ? credential.getPassword() : null;
-    return new S3BackendConfig(region, accessKeyId, secretAccessKey, endpoint);
+    return new S3BackendConfig(region, credential, endpoint);
   }
 
   private static GcsBackendConfig gcsBackendConfig(java.util.Map<String, Object> backendConfigMap) {

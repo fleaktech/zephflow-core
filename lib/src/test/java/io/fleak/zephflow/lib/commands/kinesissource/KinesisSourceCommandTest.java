@@ -16,10 +16,24 @@ package io.fleak.zephflow.lib.commands.kinesissource;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import io.fleak.zephflow.api.JobContext;
+import io.fleak.zephflow.api.metric.MetricClientProvider.NoopMetricClientProvider;
 import io.fleak.zephflow.api.metric.MetricClientProvider.NoopMetricClientProvider.NoopFleakCounter;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.TestUtils;
+import io.fleak.zephflow.lib.aws.AwsClientFactory;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
+import io.fleak.zephflow.lib.aws.RoleTestSupport;
+import io.fleak.zephflow.lib.commands.JsonConfigParser;
+import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.commands.source.SourceExecutionContext;
 import io.fleak.zephflow.lib.serdes.decode.config.DecodingConfig;
 import io.fleak.zephflow.lib.serdes.decode.config.FramingConfig;
@@ -27,11 +41,14 @@ import io.fleak.zephflow.lib.serdes.decode.config.TextFormatConfig;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.IntStream;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 import software.amazon.kinesis.lifecycle.events.InitializationInput;
 import software.amazon.kinesis.lifecycle.events.ProcessRecordsInput;
 import software.amazon.kinesis.retrieval.KinesisClientRecord;
@@ -40,6 +57,60 @@ class KinesisSourceCommandTest {
   static final int RECORD_COUNT = 100;
   static final DecodingConfig DECODING =
       new DecodingConfig(List.of(), new TextFormatConfig(null, new FramingConfig.Whole()));
+
+  @Test
+  void deadLetterWriterThatCannotBeBuilt_closesTheStartedFetcher() throws IOException {
+    KinesisSourceFetcher fetcher = mock(KinesisSourceFetcher.class);
+    JobContext jobContext = TestUtils.buildJobContext(new HashMap<>());
+    jobContext.setDlqConfig(new JobContext.DlqConfig() {});
+
+    assertThrows(RuntimeException.class, () -> start(jobContext, fetcher));
+
+    InOrder calls = inOrder(fetcher);
+    calls.verify(fetcher).start();
+    calls.verify(fetcher).close();
+  }
+
+  @Test
+  void fetcherThatCannotStart_isClosed() throws IOException {
+    KinesisSourceFetcher fetcher = mock(KinesisSourceFetcher.class);
+    IllegalStateException notStarted = new IllegalStateException("the scheduler did not start");
+    doThrow(notStarted).when(fetcher).start();
+
+    Throwable startFailure =
+        assertThrows(
+            RuntimeException.class,
+            () -> start(TestUtils.buildJobContext(new HashMap<>()), fetcher));
+
+    assertSame(notStarted, ExceptionUtils.getRootCause(startFailure));
+    verify(fetcher).close();
+  }
+
+  private static void start(JobContext jobContext, KinesisSourceFetcher fetcher) {
+    AwsClientFactory factory = mock(AwsClientFactory.class);
+    AwsCredentialsSource credentials = RoleTestSupport.credentialsSourceMock();
+    when(factory.credentialsSource(null)).thenReturn(credentials);
+    KinesisSourceCommand command =
+        new KinesisSourceCommand(
+            "node",
+            jobContext,
+            new JsonConfigParser<>(KinesisSourceDto.Config.class),
+            new KinesisSourceConfigValidator(),
+            factory) {
+          @Override
+          KinesisSourceFetcher newFetcher(
+              KinesisSourceDto.Config config, AwsCredentialsSource fetcherCredentials) {
+            return fetcher;
+          }
+        };
+    command.parseAndValidateArg(
+        Map.of(
+            "regionStr", "us-east-1",
+            "streamName", "stream",
+            "applicationName", "application",
+            "decoding", Decodings.autoCompressionConfig(Decodings.JSON_LINES)));
+    command.initialize(new NoopMetricClientProvider());
+  }
 
   @Test
   void testFetcher() throws IOException {

@@ -29,6 +29,7 @@ import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.TestUtils;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.commands.source.ConvertedResult;
@@ -106,7 +107,8 @@ class SqsSourceDecodingTest {
     jobContext.setDlqConfig(JobContext.S3DlqConfig.builder().build());
     AwsClientFactory clients = mock();
     SqsClient sqs = mock();
-    when(clients.createSqsClient(any(), any())).thenReturn(sqs);
+    when(clients.credentialsSource(any())).thenReturn(AwsCredentialsSource.processIdentity());
+    when(clients.sqsClient(any(), any(AwsCredentialsSource.class))).thenReturn(sqs);
     SqsSourceCommand command =
         new SqsSourceCommand(
             "node",
@@ -194,7 +196,9 @@ class SqsSourceDecodingTest {
             .parseConfig(OBJECT_MAPPER.convertValue(built, new TypeReference<>() {}));
     new SqsSourceConfigValidator().validateConfig(config, "node", TestUtils.JOB_CONTEXT);
     AwsClientFactory clients = mock();
-    when(clients.createSqsClient(any(), any())).thenReturn(mock(SqsClient.class));
+    when(clients.credentialsSource(any())).thenReturn(AwsCredentialsSource.processIdentity());
+    when(clients.sqsClient(any(), any(AwsCredentialsSource.class)))
+        .thenReturn(mock(SqsClient.class));
     SqsSourceCommand command =
         new SqsSourceCommand(
             "node",

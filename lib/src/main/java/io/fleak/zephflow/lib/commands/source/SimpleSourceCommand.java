@@ -25,13 +25,7 @@ import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import java.io.IOException;
-import java.lang.ref.WeakReference;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.extern.slf4j.Slf4j;
@@ -51,8 +45,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
   private final SourcePause pause = new SourcePause();
   private volatile DlqWriter runningDlqWriter;
   private final DeferredCommits deferredCommits = new DeferredCommits();
-  // Source records by the list handed downstream, until a commit confirms or rejects their output
-  private final Map<List<RecordFleakData>, T> unconfirmedInputs = new IdentityHashMap<>();
+  private final UnconfirmedInputs<T> unconfirmedInputs = new UnconfirmedInputs<>();
 
   protected SimpleSourceCommand(
       String nodeId,
@@ -92,15 +85,20 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         batchEmitting
             ? createRawDataSampler(new RecordJsonEncoder(UnitRun.MAX_RECORD_ENTRY_BYTES))
             : RawDataSampler.noOp();
+    EmittedBatches<T> emittedBatches = new EmittedBatches<>(dlqWriter, encoder);
+    Runnable deadLetterRejections =
+        batchEmitting
+            ? () -> finishEmittedBatches(emittedBatches, sourceEventAcceptor, dlqWriter)
+            : () -> deadLetterRejectedInputs(sourceEventAcceptor, dlqWriter, encoder);
     try {
       rawDataSampler.open();
       recordSampler.open();
       int sleep = SLEEP_INIT;
       while (!finished.get()) {
         // Also runs while input is idle, so delivered positions do not wait for the next record
-        deferredCommits.commitDelivered();
+        deferredCommits.commitDelivered(deadLetterRejections);
         if (pause.requested()) {
-          pauseFetching(fetcher, committer, sourceEventAcceptor);
+          pauseFetching(fetcher, committer, sourceEventAcceptor, deadLetterRejections);
           continue;
         }
         // 1. Fetch source-specific records
@@ -115,7 +113,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         }
 
         if (CollectionUtils.isEmpty(fetchedData)) {
-          commitWhileIdle(committer, sourceEventAcceptor, dlqWriter, encoder);
+          commitWhileIdle(committer, sourceEventAcceptor, dlqWriter, deadLetterRejections);
           log.trace("No fetched data found, sleeping for {} ms", sleep);
           threadSleep(sleep);
           sleep = Math.min(sleep + SLEEP_INC, SLEEP_MAX);
@@ -126,7 +124,13 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
 
         if (converter instanceof BatchEmittingConverter<T> batching) {
           emitEach(
-              fetchedData, batching, sourceInitializedConfig, sourceEventAcceptor, recordSampler);
+              fetchedData,
+              batching,
+              sourceInitializedConfig,
+              sourceEventAcceptor,
+              recordSampler,
+              emittedBatches,
+              deadLetterRejections);
           continue;
         }
 
@@ -140,11 +144,13 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       }
       if (!deferredCommits.isEmpty()) {
         // Before the sinks close, so the next run does not read again what they still hold
-        deferredCommits.commitAll(sourceEventAcceptor);
+        deferredCommits.commitAll(sourceEventAcceptor, deadLetterRejections);
       }
       // A source without commits has not waited for its dead letters yet
       flushDeadLetters(dlqWriter);
-    } catch (DeliveryNotConfirmedException | DeadLetterNotStoredException e) {
+    } catch (DeliveryNotConfirmedException
+        | DeadLetterNotStoredException
+        | SourceFailedException e) {
       if (!stopping.get()) {
         throw e;
       }
@@ -177,10 +183,13 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
 
   /** Every handled record is committed by the time a fetch has been processed. */
   private void pauseFetching(
-      Fetcher<T> fetcher, Fetcher.Committer committer, SourceEventAcceptor sourceEventAcceptor)
+      Fetcher<T> fetcher,
+      Fetcher.Committer committer,
+      SourceEventAcceptor sourceEventAcceptor,
+      Runnable deadLetterRejections)
       throws Exception {
     if (committer instanceof Fetcher.PositionCommitter) {
-      deferredCommits.commitAll(sourceEventAcceptor);
+      deferredCommits.commitAll(sourceEventAcceptor, deadLetterRejections);
     } else {
       sourceEventAcceptor.beforeCommit();
     }
@@ -224,14 +233,18 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       BatchEmittingConverter<T> converter,
       SourceExecutionContext<T> context,
       SourceEventAcceptor sourceEventAcceptor,
-      RawDataSampler<RecordFleakData> recordSampler) {
+      RawDataSampler<RecordFleakData> recordSampler,
+      EmittedBatches<T> emittedBatches,
+      Runnable deadLetterRejections) {
     Fetcher.Committer committer = context.fetcher().committer();
-    AtomicReference<EmittedRejections> rejections = new AtomicReference<>();
+    AtomicReference<T> emitting = new AtomicReference<>();
     BatchEmittingConverter.Emitter emitter =
         new BatchEmittingConverter.Emitter() {
           @Override
           public void accept(List<RecordFleakData> batch) {
             recordSampler.maybeSample(batch);
+            // Also traced when it fails: the converter may dead-letter only the records that failed
+            emittedBatches.add(batch, emitting.get());
             try {
               sourceEventAcceptor.accept(batch);
             } catch (PipelineTerminatedException e) {
@@ -239,7 +252,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
               throw e;
             }
             // Taken now, so the batches behind them are not held until the record is done
-            rejections.get().deadLetter(takeRejectedInputsBeforeCommit(sourceEventAcceptor));
+            emittedBatches.deadLetter(takeRejectedInputsBeforeCommit(sourceEventAcceptor));
           }
 
           @Override
@@ -252,7 +265,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       if (stopping.get()) {
         return;
       }
-      rejections.set(new EmittedRejections(sourceRecord, context));
+      emitting.set(sourceRecord);
       try {
         converter.emit(sourceRecord, context, emitter);
       } catch (Exception e) {
@@ -269,81 +282,17 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       converter.acknowledge(sourceRecord);
       if (committer != null) {
         commitOrDefer(
-            committer,
-            sourceEventAcceptor,
-            context.dlqWriter(),
-            () -> rejections.get().finish(sourceEventAcceptor.takeRejectedInputs()),
-            index + 1);
+            committer, sourceEventAcceptor, context.dlqWriter(), deadLetterRejections, index + 1);
       }
     }
   }
 
-  /**
-   * Dead-letters, as their JSON, the records of one fetched record's batches that the sinks
-   * rejected after the batch was handed over. A rejected record a node made from the batch cannot
-   * be traced to one of the batch's, so every record of the batch is dead-lettered then, once.
-   */
-  private final class EmittedRejections {
-    private final T sourceRecord;
-    private final SourceExecutionContext<T> context;
-    // Weak, so a batch is not held in memory until the fetched record is done
-    private final List<WeakReference<List<RecordFleakData>>> wholeBatches = new ArrayList<>();
-    private RuntimeException failure;
-
-    EmittedRejections(T sourceRecord, SourceExecutionContext<T> context) {
-      this.sourceRecord = sourceRecord;
-      this.context = context;
-    }
-
-    /** A failed DLQ write is kept for {@link #finish}: thrown here it would fail the next batch. */
-    void deadLetter(List<SourceEventAcceptor.RejectedInput> rejected) {
-      if (context.dlqWriter() == null || failure != null) {
-        return;
-      }
-      try {
-        for (SourceEventAcceptor.RejectedInput rejection : rejected) {
-          if (rejection.input().stream().anyMatch(r -> r == rejection.written())) {
-            write(rejection.written(), rejection);
-          } else if (firstOfItsBatch(rejection.input())) {
-            rejection.input().forEach(r -> write(r, rejection));
-          }
-        }
-      } catch (RuntimeException e) {
-        failure = e;
-      }
-    }
-
-    void finish(List<SourceEventAcceptor.RejectedInput> rejected) {
-      deadLetter(rejected);
-      if (failure != null) {
-        throw failure;
-      }
-      if (!rejected.isEmpty()) {
-        flushDeadLetters(context.dlqWriter());
-      }
-    }
-
-    private boolean firstOfItsBatch(List<RecordFleakData> batch) {
-      wholeBatches.removeIf(seen -> seen.get() == null);
-      if (wholeBatches.stream().anyMatch(seen -> seen.get() == batch)) {
-        return false;
-      }
-      wholeBatches.add(new WeakReference<>(batch));
-      return true;
-    }
-
-    private void write(RecordFleakData rejected, SourceEventAcceptor.RejectedInput rejection) {
-      SerializedEvent fetched = context.encoder().serialize(sourceRecord);
-      byte[] json = RecordJsonEncoder.encodeWithin(rejected, UnitRun.MAX_RECORD_ENTRY_BYTES);
-      context
-          .dlqWriter()
-          .writeToDlq(
-              System.currentTimeMillis(),
-              json == null ? fetched : new SerializedEvent(fetched.key(), json, null),
-              json == null
-                  ? rejection.errorMessage() + UnitRun.RECORD_OVER_CAP
-                  : rejection.errorMessage(),
-              rejection.nodeId());
+  private static <T> void finishEmittedBatches(
+      EmittedBatches<T> emittedBatches,
+      SourceEventAcceptor sourceEventAcceptor,
+      DlqWriter dlqWriter) {
+    if (dlqWriter != null) {
+      emittedBatches.finish(sourceEventAcceptor.takeRejectedInputs());
     }
   }
 
@@ -445,12 +394,8 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       }
       recordCount++;
       anySucceeded = true;
-      // Kept only when a commit follows to release it
-      if (dlqWriter != null
-          && committer != null
-          && commitStrategy.getCommitMode() != CommitStrategy.CommitMode.NONE
-          && !convertedResult.transformedData().isEmpty()) {
-        unconfirmedInputs.put(convertedResult.transformedData(), convertedResult.sourceRecord());
+      if (dlqWriter != null && !convertedResult.transformedData().isEmpty()) {
+        unconfirmedInputs.add(convertedResult.transformedData(), convertedResult.sourceRecord());
       }
 
       long currentTime = System.currentTimeMillis();
@@ -489,9 +434,10 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         && (!anySucceeded
             || committer == null
             || commitStrategy.getCommitMode() == CommitStrategy.CommitMode.NONE)) {
-      // No commit takes them, so they must not pile up in the sinks. After a fetch in which every
-      // record failed, their source records are already in the DLQ.
-      takeRejectedInputsBeforeCommit(sourceEventAcceptor);
+      // No commit takes them, so they must not pile up in the sinks. They can belong to earlier
+      // fetches whose commit still waits for delivery.
+      unconfirmedInputs.deadLetter(
+          takeRejectedInputsBeforeCommit(sourceEventAcceptor), dlqWriter, rawDataEncoder);
     }
   }
 
@@ -499,14 +445,9 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       Fetcher.Committer committer,
       SourceEventAcceptor sourceEventAcceptor,
       DlqWriter dlqWriter,
-      RawDataEncoder<T> rawDataEncoder) {
+      Runnable deadLetterRejections) {
     if (committer instanceof Fetcher.PositionCommitter positions && positions.awaitsIdleCommit()) {
-      commitOrDefer(
-          committer,
-          sourceEventAcceptor,
-          dlqWriter,
-          () -> deadLetterRejectedInputs(sourceEventAcceptor, dlqWriter, rawDataEncoder),
-          0);
+      commitOrDefer(committer, sourceEventAcceptor, dlqWriter, deadLetterRejections, 0);
     }
   }
 
@@ -519,8 +460,8 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     flushDeadLetters(dlqWriter);
     if (committer instanceof Fetcher.PositionCommitter positions) {
       DeliveryCheck delivery = sourceEventAcceptor.markDelivery();
-      deadLetterRejections.run();
-      deferredCommits.add(delivery, positions.positionThrough(handledRecords));
+      deferredCommits.add(
+          delivery, positions.positionThrough(handledRecords), deadLetterRejections);
       return true;
     }
     sourceEventAcceptor.beforeCommit();
@@ -536,38 +477,16 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
 
   /**
    * Dead-letters the source records whose output a sink rejected only after it was handed over,
-   * which the delivery wait before this call has brought to light. A failed write propagates, so
-   * the source does not commit past them.
+   * known in full for the records delivered so far. A failed write propagates, so the source does
+   * not commit past them.
    */
   private void deadLetterRejectedInputs(
       SourceEventAcceptor sourceEventAcceptor,
       DlqWriter dlqWriter,
       RawDataEncoder<T> rawDataEncoder) {
-    if (dlqWriter == null) {
-      return;
-    }
-    Set<T> deadLettered = Collections.newSetFromMap(new IdentityHashMap<>());
-    for (SourceEventAcceptor.RejectedInput rejected : sourceEventAcceptor.takeRejectedInputs()) {
-      T sourceRecord = unconfirmedInputs.get(rejected.input());
-      if (sourceRecord == null) {
-        // Inputs that failed during the handover are not held: they are in the DLQ already
-        log.warn(
-            "Node {} rejected a record of an input that had already failed: {}",
-            rejected.nodeId(),
-            rejected.errorMessage());
-        continue;
-      }
-      if (deadLettered.add(sourceRecord)) {
-        dlqWriter.writeToDlq(
-            System.currentTimeMillis(),
-            rawDataEncoder.serialize(sourceRecord),
-            rejected.errorMessage(),
-            rejected.nodeId());
-      }
-    }
-    unconfirmedInputs.clear();
-    if (!deadLettered.isEmpty()) {
-      dlqWriter.flush();
+    if (dlqWriter != null) {
+      unconfirmedInputs.deadLetter(
+          sourceEventAcceptor.takeRejectedInputs(), dlqWriter, rawDataEncoder);
     }
   }
 

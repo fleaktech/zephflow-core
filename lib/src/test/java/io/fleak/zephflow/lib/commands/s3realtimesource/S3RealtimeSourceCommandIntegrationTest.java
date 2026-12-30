@@ -23,6 +23,7 @@ import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.TestUtils;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.deadletter.DeadLetter;
@@ -250,7 +251,9 @@ class S3RealtimeSourceCommandIntegrationTest {
                     "username", LOCALSTACK.getAccessKey(), "password", LOCALSTACK.getSecretKey())));
     job.setDlqConfig(JobContext.S3DlqConfig.builder().build());
     AwsClientFactory factory = spy(new AwsClientFactory());
-    doAnswer(invocation -> newSqsClient()).when(factory).createSqsClient(any(), any());
+    doAnswer(invocation -> newSqsClient())
+        .when(factory)
+        .sqsClient(any(), any(AwsCredentialsSource.class));
     S3RealtimeSourceCommand command =
         new S3RealtimeSourceCommand(
             "node",

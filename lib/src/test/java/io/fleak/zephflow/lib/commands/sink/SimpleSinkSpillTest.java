@@ -31,6 +31,7 @@ import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.sqssink.SqsOutboundMessage;
 import io.fleak.zephflow.lib.commands.sqssink.SqsSinkFlusher;
 import java.io.IOException;
@@ -787,7 +788,8 @@ class SimpleSinkSpillTest {
     }
 
     SimpleSinkCommand.Flusher<RecordFleakData> flusher() {
-      SqsSinkFlusher sqsFlusher = new SqsSinkFlusher(client, "queue");
+      SqsSinkFlusher sqsFlusher =
+          new SqsSinkFlusher(client, AwsCredentialsSource.processIdentity(), "queue");
       return new SimpleSinkCommand.Flusher<>() {
         @Override
         public SimpleSinkCommand.FlushResult flush(
