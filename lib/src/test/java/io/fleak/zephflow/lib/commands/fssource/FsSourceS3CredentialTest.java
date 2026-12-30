@@ -15,6 +15,8 @@ package io.fleak.zephflow.lib.commands.fssource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
@@ -136,6 +138,39 @@ class FsSourceS3CredentialTest {
         "backendConfig.credentialRequired must be true or false",
         ExceptionUtils.getRootCause(startFailure).getMessage());
     assertEquals(List.of(), handedToTheBackend);
+  }
+
+  @Test
+  void readerThatCannotBeBuilt_closesTheLister() throws Exception {
+    FileLister lister = mock(FileLister.class);
+    FsBackendRegistry.unregister("s3");
+    FsBackendRegistry.register(
+        new FsBackend() {
+          @Override
+          public String scheme() {
+            return "s3";
+          }
+
+          @Override
+          public FileLister createLister(FsBackendConfig config) {
+            return lister;
+          }
+
+          @Override
+          public FileReader createReader(FsBackendConfig config) {
+            throw STOP_BEFORE_ANY_CLIENT;
+          }
+
+          @Override
+          public Set<Capability> capabilities() {
+            return Set.of();
+          }
+        });
+
+    Throwable startFailure = startFailure(Map.of(), null);
+
+    assertEquals(STOP_BEFORE_ANY_CLIENT, ExceptionUtils.getRootCause(startFailure));
+    verify(lister).close();
   }
 
   private static Throwable startFailure(

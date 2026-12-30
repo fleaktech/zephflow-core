@@ -24,6 +24,7 @@ import io.fleak.zephflow.lib.commands.source.*;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
@@ -104,7 +105,30 @@ public class S3RealtimeSourceCommand extends SimpleSourceCommand<S3EventMessage>
         new S3RegionalClientProvider(
             region ->
                 awsClientFactory.s3Client(region, s3Credentials, config.getS3EndpointOverride()));
+    try {
+      return createExecutionContext(
+          metricClientProvider,
+          jobContext,
+          config,
+          nodeId,
+          Stream.of(sqsCredentials, s3Credentials).distinct().toList(),
+          sqsClient,
+          s3Clients);
+    } catch (RuntimeException | Error failure) {
+      closeAfterFailure(s3Clients, failure);
+      closeAfterFailure(sqsClient, failure);
+      throw failure;
+    }
+  }
 
+  private ExecutionContext createExecutionContext(
+      MetricClientProvider metricClientProvider,
+      JobContext jobContext,
+      S3RealtimeSourceDto.Config config,
+      String nodeId,
+      List<AwsCredentialsSource> credentials,
+      SqsClient sqsClient,
+      S3RegionalClientProvider s3Clients) {
     Map<String, String> metricTags =
         basicCommandMetricTags(jobContext.getMetricTags(), commandName(), nodeId);
     FleakCounter dataSizeCounter =
@@ -153,7 +177,7 @@ public class S3RealtimeSourceCommand extends SimpleSourceCommand<S3EventMessage>
         new S3RealtimeSourceFetcher(
             sqsClient,
             s3Clients,
-            Stream.of(sqsCredentials, s3Credentials).distinct().toList(),
+            credentials,
             config.getQueueUrl(),
             orDefault(
                 config.getMaxNumberOfMessages(),

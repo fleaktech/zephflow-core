@@ -72,7 +72,7 @@ public final class RoleTestSupport {
     return source;
   }
 
-  static AssumeRoleResponse session(String name, Duration lifetime) {
+  public static AssumeRoleResponse session(String name, Duration lifetime) {
     return AssumeRoleResponse.builder()
         .credentials(
             Credentials.builder()
