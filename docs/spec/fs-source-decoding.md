@@ -484,7 +484,11 @@ The first plan is the version of this design that was agreed before implementati
   sink gives up on while the pipeline stops is not delivered either, so the file is read again.
 - With a DLQ and a Sample node, a file is checkpointed only once no Sample node holds one of its
   records. A held record that a sink rejects after its release gets a DLQ entry with its JSON, and
-  the file that released it is not held for it.
+  the file that released it is not held for it. Other files do not wait: the watermark stays behind
+  the waiting file and later files are listed as read next to it, as after a read error. A stop
+  leaves only the files with a held record to be read again.
+- A record that no Sample node held and that a sink rejects while its own batch is being written
+  fails its file, with or without a Sample node. The file is read again on every run.
 - Several replicas on one machine each use up to `localSpoolMaxBytes` of its disk.
 - The memory limits of the S3 realtime spec 9 (tree documents near the limit, the DLQ writer's
   buffer) apply here too.

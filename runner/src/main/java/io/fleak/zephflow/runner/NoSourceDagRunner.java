@@ -46,6 +46,7 @@ import io.fleak.zephflow.lib.commands.assertion.AssertionCommand;
 import io.fleak.zephflow.runner.dag.Dag;
 import io.fleak.zephflow.runner.dag.Edge;
 import io.fleak.zephflow.runner.dag.Node;
+import java.lang.ref.WeakReference;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
@@ -65,6 +66,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import lombok.Builder;
 import lombok.NonNull;
@@ -129,7 +131,7 @@ public class NoSourceDagRunner {
   private boolean attributesWrites;
   private boolean tracesRecords;
   // Weak keys compare by identity and hold a record only while a sink may still reject its output
-  private final Map<RecordFleakData, RecordFleakData> madeFrom =
+  private final Map<RecordFleakData, MadeFrom> madeFromByRecord =
       new MapMaker().weakKeys().makeMap();
   // Not from a sink: records released from an earlier input that failed in the run of a later one,
   // and rejections taken while the sinks closed
@@ -493,21 +495,15 @@ public class NoSourceDagRunner {
     return DeliveryCheck.allOf(checks);
   }
 
-  /** As {@link #markDelivery}, but not delivered while a node holds a record of the runs so far. */
-  public DeliveryCheck markHandled() {
-    return markHandled(null);
-  }
-
-  /** As {@link #markHandled()}, for the held records of {@code inputs}, or of all when null. */
+  /** As {@link #markDelivery}, but not delivered while a node holds a record of {@code inputs}. */
   public DeliveryCheck markHandled(Collection<List<RecordFleakData>> inputs) {
     DeliveryCheck written = markDelivery();
     Set<List<RecordFleakData>> held = heldInputs();
-    if (!held.isEmpty() && inputs != null) {
-      Set<List<RecordFleakData>> heldOfInputs = Collections.newSetFromMap(new IdentityHashMap<>());
-      inputs.stream().filter(held::contains).forEach(heldOfInputs::add);
-      held = heldOfInputs;
-    }
-    return held.isEmpty() ? written : new HandledCheck(held, written);
+    // Weak keys compare by identity, and the nodes keep what they hold
+    Set<List<RecordFleakData>> heldOfInputs =
+        Collections.newSetFromMap(new MapMaker().weakKeys().makeMap());
+    inputs.stream().filter(held::contains).forEach(heldOfInputs::add);
+    return heldOfInputs.isEmpty() ? written : new HandledCheck(heldOfInputs, written);
   }
 
   private Set<List<RecordFleakData>> heldInputs() {
@@ -619,7 +615,10 @@ public class NoSourceDagRunner {
     for (CommitBarrierSink.RejectedWrite write : writes) {
       rejected.add(
           new SourceEventAcceptor.RejectedInput(
-              asFetched(write.input()), asHeld(write.written()), nodeId, write.errorMessage()));
+              asFetched(write.input()),
+              originOf(write.written()).fetched(),
+              nodeId,
+              write.errorMessage()));
     }
   }
 
@@ -716,36 +715,110 @@ public class NoSourceDagRunner {
     return input instanceof ReleasedInput released ? released.fetched : input;
   }
 
-  /** The record as the source handed it over, when the sink was given a released copy of it. */
-  private RecordFleakData asHeld(RecordFleakData written) {
-    RecordFleakData held = written;
+  /** The record the source handed over that another was made from, and whether a node held it. */
+  private record Origin(RecordFleakData fetched, boolean wasHeld) {}
+
+  /** As {@link Origin}. Weak, as a record can be a part of the one it was made from. */
+  private record MadeFrom(WeakReference<RecordFleakData> fetched, boolean wasHeld) {
+    MadeFrom mergedWith(MadeFrom other) {
+      // A record made from two, such as a constant, is traced to neither
+      return new MadeFrom(
+          fetched.get() == other.fetched.get() ? fetched : new WeakReference<>(null),
+          wasHeld || other.wasHeld);
+    }
+  }
+
+  /** Itself for a record that is not traced. */
+  private Origin originOf(RecordFleakData written) {
+    RecordFleakData earlier = written;
+    boolean wasHeld = false;
     while (true) {
-      RecordFleakData earlier = madeFrom.get(held);
-      for (int index = 0; earlier == null && index < recordHolders.size(); index++) {
-        RecordHolder.Origin origin = recordHolders.get(index).originOf(held);
-        earlier = origin == null ? null : origin.held();
+      MadeFrom madeFrom = madeFromByRecord.get(earlier);
+      if (madeFrom != null) {
+        return new Origin(
+            Objects.requireNonNullElse(madeFrom.fetched().get(), written),
+            wasHeld || madeFrom.wasHeld());
       }
-      if (earlier == null) {
-        return held;
+      RecordHolder.Origin released = null;
+      for (int index = 0; released == null && index < recordHolders.size(); index++) {
+        released = recordHolders.get(index).originOf(earlier);
       }
-      held = earlier;
+      if (released == null) {
+        return new Origin(earlier, wasHeld);
+      }
+      // Always older than the record released for it, so this ends
+      earlier = released.held();
+      wasHeld = true;
     }
   }
 
   private void noteOrigins(List<RecordFleakData> inputs, ScalarCommand.ProcessResult result) {
     int[] counts = result.getOutputCountsByInput();
-    if (!tracesRecords || counts == null) {
+    if (!tracesRecords
+        || counts == null
+        || counts.length != inputs.size()
+        || IntStream.of(counts).sum() != result.getOutput().size()) {
       return;
     }
     Iterator<RecordFleakData> outputs = result.getOutput().iterator();
-    for (int input = 0; input < inputs.size(); input++) {
-      for (int made = 0; made < counts[input]; made++) {
+    for (int index = 0; index < counts.length; index++) {
+      RecordFleakData input = inputs.get(index);
+      MadeFrom madeFrom = null;
+      for (int made = 0; made < counts[index]; made++) {
         RecordFleakData output = outputs.next();
-        if (output != inputs.get(input)) {
-          madeFrom.put(output, inputs.get(input));
+        if (output == input) {
+          continue;
         }
+        if (madeFrom == null) {
+          Origin origin = originOf(input);
+          madeFrom = new MadeFrom(new WeakReference<>(origin.fetched()), origin.wasHeld());
+        }
+        madeFromByRecord.merge(output, madeFrom, MadeFrom::mergedWith);
       }
     }
+  }
+
+  /**
+   * Reports to the source the records that a node held and that then failed for what they hold, so
+   * that they do not fail the input that released them. Returns the other failures.
+   */
+  private List<ErrorOutput> reportHeldFailures(
+      String nodeId,
+      String upstreamNodeId,
+      String commandName,
+      List<ErrorOutput> failures,
+      RunContext runContext) {
+    if (!tracesRecords
+        || failures.isEmpty()
+        || runContext.input == null
+        || terminationDeadline.get() != null) {
+      return failures;
+    }
+    List<ErrorOutput> held = new ArrayList<>();
+    List<ErrorOutput> others = new ArrayList<>();
+    for (ErrorOutput failure : failures) {
+      Origin origin = originOf(failure.inputEvent());
+      if (failure.destinationFailure() || !origin.wasHeld()) {
+        others.add(failure);
+        continue;
+      }
+      held.add(failure);
+      earlierRejections.add(
+          new SourceEventAcceptor.RejectedInput(
+              asFetched(runContext.input), origin.fetched(), nodeId, failure.errorMessage()));
+    }
+    // Counted as any failure, but not as one of this run
+    new DagResult()
+        .handleNodeResult(
+            runContext.callingUserTag,
+            nodeId,
+            upstreamNodeId,
+            commandName,
+            runContext.runConfig,
+            List.of(),
+            held,
+            counters);
+    return others;
   }
 
   /** Compared by identity, so not a record. */
@@ -985,7 +1058,7 @@ public class NoSourceDagRunner {
       SourceEventAcceptor.RejectedInput rejected =
           new SourceEventAcceptor.RejectedInput(
               asFetched(origin.input()),
-              asHeld(released),
+              originOf(released).fetched(),
               failure.nodeId(),
               failure.errorMessage());
       if (terminationDeadline.get() == null) {
@@ -1158,7 +1231,12 @@ public class NoSourceDagRunner {
             command.commandName(),
             runContext.runConfig,
             result.getOutput(),
-            result.getFailureEvents(),
+            reportHeldFailures(
+                currentNodeId,
+                upstreamNodeId,
+                command.commandName(),
+                result.getFailureEvents(),
+                runContext),
             counters);
         if (runContext.sourceTracker != null) {
           runContext.sourceTracker.record(
@@ -1188,7 +1266,12 @@ public class NoSourceDagRunner {
             command.commandName(),
             runContext.runConfig,
             List.of(sinkOutputEvent),
-            result.getFailureEvents(),
+            reportHeldFailures(
+                currentNodeId,
+                upstreamNodeId,
+                command.commandName(),
+                result.getFailureEvents(),
+                runContext),
             counters);
         Map<String, String> tags = new HashMap<>(runContext.callingUserTag);
         tags.put(METRIC_TAG_NODE_ID, currentNodeId);

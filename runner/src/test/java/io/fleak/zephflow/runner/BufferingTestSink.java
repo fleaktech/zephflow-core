@@ -27,11 +27,15 @@ import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
 import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.net.ConnectException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -49,6 +53,10 @@ class BufferingTestSink extends SimpleSinkCommand<RecordFleakData> {
   volatile CountDownLatch destinationAnswers = new CountDownLatch(0);
   volatile boolean destinationDown;
   volatile Consumer<List<String>> beforeSending = hosts -> {};
+
+  /** The records taken so far, for a test that counts those still in memory. */
+  final Queue<WeakReference<RecordFleakData>> taken = new ConcurrentLinkedQueue<>();
+
   private volatile boolean closed;
   private final int batchSize;
   private final Set<String> rejects;
@@ -81,7 +89,27 @@ class BufferingTestSink extends SimpleSinkCommand<RecordFleakData> {
       String nodeId) {
     NoopFleakCounter counter = new NoopFleakCounter();
     return new SinkExecutionContext<>(
-        new Flusher(), (event, ts) -> event, counter, counter, counter, counter, counter);
+        new Flusher(),
+        (event, ts) -> {
+          taken.add(new WeakReference<>(event));
+          return event;
+        },
+        counter,
+        counter,
+        counter,
+        counter,
+        counter);
+  }
+
+  /** How many of the records are still in memory, once no more than {@code expected} are. */
+  static long inMemory(Collection<WeakReference<RecordFleakData>> records, long expected) {
+    long alive;
+    int attempts = 0;
+    do {
+      System.gc();
+      alive = records.stream().filter(record -> record.get() != null).count();
+    } while (alive > expected && ++attempts < 20);
+    return alive;
   }
 
   private static String host(RecordFleakData event) {

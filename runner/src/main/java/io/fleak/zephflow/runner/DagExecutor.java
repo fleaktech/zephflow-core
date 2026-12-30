@@ -217,11 +217,6 @@ public record DagExecutor(
             }
 
             @Override
-            public DeliveryCheck markHandled() {
-              return noSourceDagRunner.markHandled();
-            }
-
-            @Override
             public DeliveryCheck markHandled(Collection<List<RecordFleakData>> inputs) {
               return noSourceDagRunner.markHandled(inputs);
             }

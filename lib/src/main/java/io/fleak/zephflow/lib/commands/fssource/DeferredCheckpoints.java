@@ -31,19 +31,9 @@ final class DeferredCheckpoints {
 
   private final Deque<Pending> pending = new ArrayDeque<>();
   private final CheckpointClient checkpointClient;
-  private final Runnable deadLetterRejections;
 
-  /**
-   * @param deadLetterRejections runs before each save, so that a file is not passed before its
-   *     rejected records are stored
-   */
-  DeferredCheckpoints(CheckpointClient checkpointClient, Runnable deadLetterRejections) {
+  DeferredCheckpoints(CheckpointClient checkpointClient) {
     this.checkpointClient = checkpointClient;
-    this.deadLetterRejections = deadLetterRejections;
-  }
-
-  boolean isEmpty() {
-    return pending.isEmpty();
   }
 
   void add(DeliveryCheck delivery, String sourceId, FsCheckpoint checkpoint) {
@@ -54,7 +44,6 @@ final class DeferredCheckpoints {
   // In the order taken: each checkpoint of a bucket extends the one saved before it
   void saveDelivered() {
     while (!pending.isEmpty() && pending.peekFirst().delivery().isDelivered()) {
-      deadLetterRejections.run();
       save(pending.pollFirst());
     }
   }

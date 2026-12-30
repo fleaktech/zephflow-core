@@ -38,8 +38,11 @@ import io.fleak.zephflow.api.PipelineTerminatedException;
 import io.fleak.zephflow.api.ScalarSinkCommand;
 import io.fleak.zephflow.api.SourceEventAcceptor.RejectedInput;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
+import io.fleak.zephflow.api.structure.ArrayFleakData;
+import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.NodeExecutionException;
+import io.fleak.zephflow.lib.commands.eval.EvalCommandFactory;
 import io.fleak.zephflow.lib.commands.noop.NoopConfigParser;
 import io.fleak.zephflow.lib.commands.noop.NoopConfigValidator;
 import io.fleak.zephflow.lib.commands.sample.SampleCommand;
@@ -47,6 +50,7 @@ import io.fleak.zephflow.lib.commands.sample.SampleCommandFactory;
 import io.fleak.zephflow.runner.dag.Dag;
 import io.fleak.zephflow.runner.dag.Edge;
 import io.fleak.zephflow.runner.dag.Node;
+import java.lang.ref.WeakReference;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -153,15 +157,17 @@ class SampledRecordRejectionTest {
   @Test
   void anInputIsHandledOnceItsHeldRecordIsReleased() throws Exception {
     NoSourceDagRunner runner = runner(false, List.of(keepsFirst(2)));
-    runner.run(List.of(event("held")), USER, CONFIG);
-    DeliveryCheck handled = runner.markHandled();
+    List<RecordFleakData> input = List.of(event("held"));
+    runner.run(input, USER, CONFIG);
+    DeliveryCheck handled = runner.markHandled(List.of(input));
 
     assertTrue(runner.markDelivery().isDelivered());
     assertFalse(handled.isDelivered());
     assertThrows(DeliveryNotConfirmedException.class, handled::awaitDelivered);
-    runner.run(List.of(event("completes"), event("held next")), USER, CONFIG);
+    List<RecordFleakData> next = List.of(event("completes"), event("held next"));
+    runner.run(next, USER, CONFIG);
     assertTrue(handled.isDelivered());
-    assertFalse(runner.markHandled().isDelivered());
+    assertFalse(runner.markHandled(List.of(next)).isDelivered());
   }
 
   @Test
@@ -179,8 +185,9 @@ class SampledRecordRejectionTest {
   @Test
   void anInputWhoseRecordIsHeldWhenTheTerminationStartsIsNeverHandled() {
     NoSourceDagRunner runner = runner(false, List.of(keepsFirst(2)));
-    runner.run(List.of(event("held")), USER, CONFIG);
-    DeliveryCheck handled = runner.markHandled();
+    List<RecordFleakData> input = List.of(event("held"));
+    runner.run(input, USER, CONFIG);
+    DeliveryCheck handled = runner.markHandled(List.of(input));
 
     runner.prepareForTermination(Instant.now().plusSeconds(60));
     runner.run(List.of(event("completes")), USER, CONFIG);
@@ -246,6 +253,77 @@ class SampledRecordRejectionTest {
     assertTrue(terminate.join(Duration.ofSeconds(5)), "termination waits for the blocked write");
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"$.event", "$.events", "dict(host='a', kept=$)"})
+  void recordsMadeByANodeKeepNoneOfTheSourcesInMemory(String expression) {
+    NoSourceDagRunner runner =
+        fileSourceRunner(
+            true, List.of(sample(2, "none"), eval(expression)), new BufferingTestSink(50));
+    List<WeakReference<RecordFleakData>> read = new ArrayList<>();
+    for (int i = 0; i < 300; i++) {
+      List<RecordFleakData> input = new ArrayList<>();
+      for (int j = 0; j < 10; j++) {
+        Map<String, FleakData> payload =
+            Map.of(
+                "event", event("a"), "events", new ArrayFleakData(List.of(event("a"), event("b"))));
+        input.add(new RecordFleakData(payload));
+        read.add(new WeakReference<>(input.getLast()));
+      }
+      runner.run(input, USER, CONFIG);
+    }
+
+    long inMemory = BufferingTestSink.inMemory(read, 100);
+
+    assertTrue(inMemory <= 100, () -> inMemory + " records in memory");
+  }
+
+  @Test
+  void aCheckDoesNotKeepAReleasedInputInMemory() {
+    NoSourceDagRunner runner =
+        fileSourceRunner(true, List.of(keepsFirst(2)), new BufferingTestSink(1));
+    List<WeakReference<RecordFleakData>> held = new ArrayList<>();
+    List<DeliveryCheck> checks = new ArrayList<>();
+    for (int i = 0; i < 20; i++) {
+      checks.add(holdAndRelease(runner, held));
+    }
+    System.gc();
+    // The nodes' maps let go of collected records when they are used again
+    for (int i = 0; i < 100; i++) {
+      holdAndRelease(runner, new ArrayList<>());
+    }
+
+    assertEquals(0, BufferingTestSink.inMemory(held, 0));
+    assertTrue(checks.stream().allMatch(DeliveryCheck::isDelivered));
+  }
+
+  private static DeliveryCheck holdAndRelease(
+      NoSourceDagRunner runner, List<WeakReference<RecordFleakData>> held) {
+    List<RecordFleakData> input = List.of(event("held"));
+    held.add(new WeakReference<>(input.getFirst()));
+    runner.run(input, USER, CONFIG);
+    DeliveryCheck check = runner.markHandled(List.of(input));
+    assertFalse(check.isDelivered());
+    runner.run(List.of(event("completes")), USER, CONFIG);
+    return check;
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true,true,1", "false,true,0", "true,false,0"})
+  void aFileSourceHearsOfRejectionsWithADlqAndANodeThatHoldsRecords(
+      boolean useDlq, boolean samples, int reported) throws Exception {
+    NoSourceDagRunner runner =
+        fileSourceRunner(
+            useDlq,
+            samples ? List.of(keepsFirst(1)) : List.of(),
+            new BufferingTestSink(100, TOO_LARGE));
+
+    runner.run(List.of(event(TOO_LARGE)), USER, CONFIG);
+    runner.finishWrites(USER).get(10, TimeUnit.SECONDS);
+
+    assertEquals(reported, runner.takeRejectedInputs().size());
+    assertEquals(useDlq && samples, runner.holdsRecords());
+  }
+
   private static void assertRejected(
       List<RecordFleakData> input, RecordFleakData written, List<RejectedInput> rejected) {
     assertEquals(1, rejected.size(), rejected::toString);
@@ -295,28 +373,54 @@ class SampledRecordRejectionTest {
 
   private static NoSourceDagRunner runner(
       boolean compiled, List<SampleCommand> samples, OperatorCommand sink) {
+    NoSourceDagRunner runner = runner(compiled, true, samples, sink);
+    runner.deferDeliveryConfirmation();
+    return runner;
+  }
+
+  private static NoSourceDagRunner fileSourceRunner(
+      boolean useDlq, List<? extends OperatorCommand> commands, OperatorCommand sink) {
+    NoSourceDagRunner runner = runner(false, useDlq, commands, sink);
+    runner.reportRejectionsOfHeldRecords();
+    return runner;
+  }
+
+  private static OperatorCommand eval(String expression) {
+    OperatorCommand eval =
+        new EvalCommandFactory()
+            .createCommand(
+                "eval",
+                JobContext.builder()
+                    .metricTags(Map.of(METRIC_TAG_SERVICE, "t", METRIC_TAG_ENV, "t"))
+                    .build());
+    eval.parseAndValidateArg(Map.of("expression", expression));
+    return eval;
+  }
+
+  private static NoSourceDagRunner runner(
+      boolean compiled,
+      boolean useDlq,
+      List<? extends OperatorCommand> commands,
+      OperatorCommand sink) {
     List<Node<OperatorCommand>> nodes = new ArrayList<>();
     List<Edge> edges = new ArrayList<>();
     String previous = SOURCE;
-    for (int index = 0; index < samples.size(); index++) {
-      String id = "sample-" + index;
-      nodes.add(node(id, samples.get(index)));
+    for (int index = 0; index < commands.size(); index++) {
+      String id = "node-" + index;
+      nodes.add(node(id, commands.get(index)));
       edges.add(edge(previous, id));
       previous = id;
     }
     nodes.add(node("sink", sink));
     edges.add(edge(previous, "sink"));
     MetricClientProvider metrics = new MetricClientProvider.NoopMetricClientProvider();
-    NoSourceDagRunner runner =
-        GeneratedCodeProbe.runner(
-            compiled,
-            List.of(edges.removeFirst()),
-            new Dag<>(nodes, edges),
-            metrics,
-            DagRunCounters.createPipelineCounters(metrics, Map.of()),
-            true);
-    runner.deferDeliveryConfirmation();
-    return runner;
+    return GeneratedCodeProbe.runner(
+        compiled,
+        List.of(edges.removeFirst()),
+        new Dag<>(nodes, edges),
+        metrics,
+        DagRunCounters.createPipelineCounters(metrics, Map.of()),
+        useDlq);
   }
 
   /** Rejects the too large records, while it writes them or later. */
