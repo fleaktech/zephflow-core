@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
@@ -62,6 +63,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
   }
 
   @Override
+  @SneakyThrows
   public void execute(String callingUser, SourceEventAcceptor sourceEventAcceptor) {
     ExecutionContext context = getExecutionContext();
     //noinspection unchecked
@@ -176,7 +178,10 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       log.warn(
           "Source {} stopped without committing the records in hand: {}", nodeId, e.getMessage());
     } catch (Exception e) {
-      log.error("Fleak Source unexpected exception", e);
+      if (!stopping.get()) {
+        throw e;
+      }
+      log.warn("Source {} failed while stopping", nodeId, e);
     } finally {
       try {
         sourceEventAcceptor.terminate();

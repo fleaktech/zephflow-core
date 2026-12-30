@@ -156,6 +156,54 @@ class KafkaSinkDeliveryModeTest {
   }
 
   @Test
+  void deferredConfirmation_neverGivesUpOnARecord() {
+    buildDeferredCommand(baseConfig().build());
+
+    assertEquals(
+        List.of(Integer.toString(Integer.MAX_VALUE), Long.toString(Long.MAX_VALUE)),
+        List.of(
+            capturedProducerProperties.get(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG),
+            capturedProducerProperties.get(ProducerConfig.MAX_BLOCK_MS_CONFIG)));
+  }
+
+  @Test
+  void deferredConfirmation_keepsTheLimitsSetOnTheNode() {
+    buildDeferredCommand(
+        baseConfig()
+            .properties(
+                Map.of(
+                    ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG,
+                    "60000",
+                    ProducerConfig.MAX_BLOCK_MS_CONFIG,
+                    "7000"))
+            .build());
+
+    assertEquals(
+        List.of("60000", "7000"),
+        List.of(
+            capturedProducerProperties.get(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG),
+            capturedProducerProperties.get(ProducerConfig.MAX_BLOCK_MS_CONFIG)));
+  }
+
+  @Test
+  void deferredConfirmation_aDeliveryTimeoutOnTheNodeKeepsKafkasOtherLimit() {
+    buildDeferredCommand(
+        baseConfig()
+            .properties(Map.of(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, "60000"))
+            .build());
+
+    assertNull(capturedProducerProperties.get(ProducerConfig.MAX_BLOCK_MS_CONFIG));
+  }
+
+  @Test
+  void withoutDeferredConfirmation_kafkasOwnLimitsApply() {
+    buildCommand(baseConfig().build());
+
+    assertNull(capturedProducerProperties.get(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG));
+    assertNull(capturedProducerProperties.get(ProducerConfig.MAX_BLOCK_MS_CONFIG));
+  }
+
+  @Test
   void fireAndForgetOptIn_usesAsyncSendPath() {
     KafkaSinkCommand command =
         buildCommand(baseConfig().deliveryMode(KafkaSinkDto.DeliveryMode.FIRE_AND_FORGET).build());
