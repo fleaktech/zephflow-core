@@ -120,7 +120,13 @@ class FsSourceSampledRejectionTest {
               new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
           String bucket = exchange.getRequestURI().getPath();
           if (exchange.getRequestMethod().equals("GET")) {
-            byte[] saved = saves.getOrDefault(bucket, " ").getBytes(StandardCharsets.UTF_8);
+            if (!saves.containsKey(bucket)) {
+              // Without a body: a second write can take 40 ms on Linux, for each of 64 checkpoints
+              exchange.sendResponseHeaders(200, -1);
+              exchange.close();
+              return;
+            }
+            byte[] saved = saves.get(bucket).getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(200, saved.length);
             exchange.getResponseBody().write(saved);
             exchange.close();
