@@ -471,6 +471,11 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     return deliveryTracker.undeliveredRecords();
   }
 
+  @Override
+  public final long undeliveredWrites() {
+    return deliveryTracker.neverDelivered() + rejectedWrites.size();
+  }
+
   public final SinkStoreForward.ReplayTarget replayTarget(
       SimpleSinkCommand.SinkMessagePreProcessor<T> preprocessor,
       FleakCounter sinkOutputCounter,
@@ -655,7 +660,7 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     List<ErrorOutput> errors = result.errorOutputList();
     if (!errors.isEmpty()) {
       if (givesUp()) {
-        deliveryTracker.undeliverable(batch);
+        deliveryTracker.undeliverable(batch, errors.size());
         return;
       }
       // Before the batch counts as delivered, which lets the source commit past its records

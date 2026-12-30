@@ -36,6 +36,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -89,6 +90,8 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
   private final ConnectionFailureClassifier connectionFailureClassifier;
   private final AtomicReference<Exception> undeliveredFailure = new AtomicReference<>();
   private final Queue<RejectedWrite> rejectedWrites = new ConcurrentLinkedQueue<>();
+  // Neither acknowledged, returned as failed nor rejected for what they hold
+  private final AtomicLong unsettledSends = new AtomicLong();
   private volatile List<RecordFleakData> writeInput;
 
   // Mid-batch connectivity failures are rethrown only when store-and-forward can buffer and
@@ -229,10 +232,12 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
       }
       PendingAck ack = new PendingAck(event, eventValue.length, metricTags, writeInput);
       stalledSends.started();
+      unsettledSends.incrementAndGet();
       try {
         producer.send(new ProducerRecord<>(topic, eventKey, eventValue), ack);
         Exception rejection = ack.rejectionDuringSend();
         if (rejection != null) {
+          unsettledSends.decrementAndGet();
           holdCommitUnlessPermanent(rejection);
           errorOutputs.add(new ErrorOutput(event, sendFailed(rejection)));
           continue;
@@ -240,6 +245,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         sentCount++;
       } catch (Exception e) {
         ack.endWait();
+        unsettledSends.decrementAndGet();
         holdCommitUnlessPermanent(e);
         errorOutputs.add(new ErrorOutput(event, sendFailed(e)));
       }
@@ -330,6 +336,11 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
       taken.add(write);
     }
     return taken;
+  }
+
+  @Override
+  public long undeliveredWrites() {
+    return unsettledSends.get() + rejectedWrites.size();
   }
 
   private SimpleSinkCommand.FlushResult flushFireAndForget(
@@ -693,6 +704,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         if (waiting.compareAndSet(true, false)) {
           stalledSends.acknowledged();
         }
+        unsettledSends.decrementAndGet();
         asyncDeliveredCountCounter.increase(metricTags);
         asyncDeliveredSizeCounter.increase(size, metricTags);
         return;
@@ -706,8 +718,11 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
       asyncErrorCounter.increase(metricTags);
       asyncErrorCounter.recordErrorSample(sendFailed(exception));
       holdCommitUnlessPermanent(exception);
-      if (input != null && isPermanentRecordFailure(exception)) {
-        rejectedWrites.add(new RejectedWrite(input, event, sendFailed(exception)));
+      if (isPermanentRecordFailure(exception)) {
+        if (input != null) {
+          rejectedWrites.add(new RejectedWrite(input, event, sendFailed(exception)));
+        }
+        unsettledSends.decrementAndGet();
       }
     }
 

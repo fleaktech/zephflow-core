@@ -28,6 +28,7 @@ import io.fleak.zephflow.api.KeyedStatefulCommand;
 import io.fleak.zephflow.api.OperatorCommand;
 import io.fleak.zephflow.api.PipelineTerminatedException;
 import io.fleak.zephflow.api.RecordHolder;
+import io.fleak.zephflow.api.RecordsNotDeliveredException;
 import io.fleak.zephflow.api.ScalarCommand;
 import io.fleak.zephflow.api.ScalarSinkCommand;
 import io.fleak.zephflow.api.SourceEventAcceptor;
@@ -47,6 +48,7 @@ import io.fleak.zephflow.runner.dag.Node;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -64,6 +66,7 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import lombok.Builder;
 import lombok.NonNull;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
@@ -156,11 +159,12 @@ public class NoSourceDagRunner {
   // Set once, when termination starts; a sink initialized from then on is prepared at once.
   private final AtomicReference<Instant> terminationDeadline = new AtomicReference<>();
   private final CountDownLatch terminationFinished = new CountDownLatch(1);
-  // The thread inside a sink write. A keyed-stateful DAG has at most one, the pipeline lock's
-  // holder.
-  private volatile Thread sinkWriter;
-  // The sink writer termination stopped waiting for: it ends its run as soon as its write returns.
-  private volatile Thread abandonedSinkWriter;
+  // The sink write under way. A keyed-stateful DAG has at most one, by the pipeline lock's holder.
+  private volatile SinkWrite sinkWrite;
+  // The sink write termination stopped waiting for: its run ends as soon as it returns.
+  private volatile SinkWrite abandonedSinkWrite;
+  // By sink: records of the final flush, which no source hears about
+  private final Map<String, Long> failedAtTermination = new ConcurrentHashMap<>();
 
   private volatile ScheduledExecutorService flushScheduler;
   private volatile ScheduledFuture<?> flushTask;
@@ -617,6 +621,13 @@ public class NoSourceDagRunner {
     return held;
   }
 
+  /** Compared by identity, so not a record. */
+  @RequiredArgsConstructor
+  private static final class SinkWrite {
+    final String nodeId;
+    final long records;
+  }
+
   /** Whether a node can hold records whose rejection is traced to the input they came from. */
   public boolean holdsRecords() {
     return attributesWrites && !recordHolders.isEmpty();
@@ -627,7 +638,7 @@ public class NoSourceDagRunner {
    * too late for a record its sink rejects to be dead-lettered.
    */
   private void releaseHeldRecords(String callingUser) {
-    if (!holdsRecords()) {
+    if (endOfInputNodes.isEmpty()) {
       return;
     }
     pipelineLock.lock();
@@ -642,6 +653,31 @@ public class NoSourceDagRunner {
       log.debug("pipeline terminated while its held records were released", e);
     } finally {
       pipelineLock.unlock();
+    }
+  }
+
+  /**
+   * Fails when the sinks took records they neither delivered nor reported to the source. Called
+   * once the commands are closed, which ends every write.
+   */
+  public void checkLastWrites() {
+    Map<String, Long> undelivered = new LinkedHashMap<>();
+    for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
+      long records = failedAtTermination.getOrDefault(node.getId(), 0L);
+      if (node.getNodeContent() instanceof CommitBarrierSink sink) {
+        // The final flush can have reported some of them as well
+        records = Math.max(records, sink.undeliveredWrites());
+      }
+      records +=
+          earlierRejections.stream()
+              .filter(rejected -> rejected.nodeId().equals(node.getId()))
+              .count();
+      if (records > 0) {
+        undelivered.put(node.getId() + " (" + node.getNodeContent().commandName() + ")", records);
+      }
+    }
+    if (!undelivered.isEmpty()) {
+      throw new RecordsNotDeliveredException(undelivered);
     }
   }
 
@@ -691,7 +727,7 @@ public class NoSourceDagRunner {
     pipelineLock.lock();
     try {
       // The abandoned writer released the lock while termination works without it
-      if (abandonedSinkWriter != null) {
+      if (abandonedSinkWrite != null) {
         throw new PipelineTerminatedException("Pipeline is terminated");
       }
       return doRun(events, callingUser, runConfig, routeInput, endOfInput);
@@ -1055,8 +1091,8 @@ public class NoSourceDagRunner {
       List<RecordFleakData> events,
       RunContext runContext,
       ExecutionContext executionContext) {
-    Thread writer = Thread.currentThread();
-    sinkWriter = writer;
+    SinkWrite write = new SinkWrite(nodeId, events.size());
+    sinkWrite = write;
     ScalarSinkCommand.SinkResult result = null;
     RuntimeException failure = null;
     try {
@@ -1068,10 +1104,10 @@ public class NoSourceDagRunner {
     } catch (RuntimeException e) {
       failure = e;
     } finally {
-      sinkWriter = null;
+      sinkWrite = null;
     }
-    // Read after clearing sinkWriter, so termination either saw this write end or is seen here
-    if (abandonedSinkWriter == writer) {
+    // Read after clearing sinkWrite, so termination either saw this write end or is seen here
+    if (abandonedSinkWrite == write) {
       PipelineTerminatedException terminated =
           new PipelineTerminatedException(
               "Pipeline terminated while node " + nodeId + " was writing records");
@@ -1377,7 +1413,7 @@ public class NoSourceDagRunner {
     pipelineLock.lock();
     try {
       // The abandoned writer released the lock while termination works without it
-      if (abandonedSinkWriter != null) {
+      if (abandonedSinkWrite != null) {
         return;
       }
       flushEachReportingLoss(windowedNodes, WINDOW_TIMER_FLUSH, "Window flush");
@@ -1585,7 +1621,7 @@ public class NoSourceDagRunner {
 
   private void finishObservation() {
     if (runObserver == null) return;
-    if (sinkWriter != null || abandonedSinkWriter != null)
+    if (sinkWrite != null || abandonedSinkWrite != null)
       RunObserver.observe(runObserver, RunObserver::gap);
     try {
       runObserver.finish();
@@ -1608,18 +1644,19 @@ public class NoSourceDagRunner {
         stepMillis -> pipelineLock.tryLock(stepMillis, TimeUnit.MILLISECONDS))) {
       return true;
     }
-    Thread writer = sinkWriter;
-    if (writer == null) {
+    SinkWrite write = sinkWrite;
+    if (write == null) {
       pipelineLock.lock();
       return true;
     }
-    abandonedSinkWriter = writer;
-    // Read after publishing abandonedSinkWriter, so the writer either is still writing or sees it
-    if (sinkWriter != writer) {
-      abandonedSinkWriter = null;
+    abandonedSinkWrite = write;
+    // Read after publishing abandonedSinkWrite, so the writer either is still writing or sees it
+    if (sinkWrite != write) {
+      abandonedSinkWrite = null;
       pipelineLock.lock();
       return true;
     }
+    failedAtTermination.merge(write.nodeId, write.records, Long::sum);
     log.warn(
         "A sink write did not end by the termination deadline; terminating without waiting for it");
     return false;
@@ -1756,12 +1793,26 @@ public class NoSourceDagRunner {
       try {
         List<RecordFleakData> output = flushNode(node, runContext, flush);
         logLostOutput(occasion, node.getId(), output.size(), runContext.dagResult);
+        if (terminationDeadline.get() != null) {
+          noteFailedAtTermination(runContext.dagResult);
+        }
       } catch (PipelineTerminatedException e) {
         throw e;
       } catch (Exception e) {
         log.error("{} lost output of node {}", occasion, node.getId(), e);
       }
     }
+  }
+
+  private void noteFailedAtTermination(DagResult dagResult) {
+    dagResult
+        .getFailedRecordsByNode()
+        .forEach(
+            (nodeId, records) -> {
+              if (lookupCommand(nodeId) instanceof ScalarSinkCommand) {
+                failedAtTermination.merge(nodeId, records, Long::sum);
+              }
+            });
   }
 
   private static void logLostOutput(

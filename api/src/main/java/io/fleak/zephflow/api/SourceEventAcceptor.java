@@ -75,6 +75,13 @@ public interface SourceEventAcceptor extends Consumer<List<RecordFleakData>> {
   }
 
   /**
+   * Called after {@link #terminate} by a source that does not read its records again and that
+   * nobody stopped. Throws {@link RecordsNotDeliveredException} if a sink took records that it
+   * neither delivered nor reported as rejected.
+   */
+  default void checkLastWrites() {}
+
+  /**
    * Whether the pipeline has nodes that can hold records of earlier inputs, holding any now or not.
    * A source can have committed those inputs already, so it calls {@link #finishWrites} then even
    * when it has nothing left to commit.

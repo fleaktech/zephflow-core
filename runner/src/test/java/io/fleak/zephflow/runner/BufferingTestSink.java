@@ -25,7 +25,9 @@ import io.fleak.zephflow.lib.commands.noop.NoopConfigValidator;
 import io.fleak.zephflow.lib.commands.sink.AbstractBufferedFlusher;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
+import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
 import java.io.IOException;
+import java.net.ConnectException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +46,7 @@ class BufferingTestSink extends SimpleSinkCommand<RecordFleakData> {
   final CountDownLatch sending = new CountDownLatch(1);
   final AtomicBoolean closedWhileSending = new AtomicBoolean();
   volatile CountDownLatch destinationAnswers = new CountDownLatch(0);
+  volatile boolean destinationDown;
   private volatile boolean closed;
   private final int batchSize;
   private final Set<String> rejects;
@@ -92,6 +95,7 @@ class BufferingTestSink extends SimpleSinkCommand<RecordFleakData> {
           new NoopFleakCounter(),
           new NoopFleakCounter(),
           new NoopFleakCounter());
+      enableStoreForward(SinkStoreForward.noop(), ConnectException.class::isInstance);
     }
 
     @Override
@@ -104,6 +108,9 @@ class BufferingTestSink extends SimpleSinkCommand<RecordFleakData> {
         throws Exception {
       sending.countDown();
       destinationAnswers.await();
+      if (destinationDown) {
+        throw new ConnectException("refused");
+      }
       closedWhileSending.compareAndSet(false, closed);
       sent.add(batch.stream().map(pair -> host(pair.getRight())).toList());
       List<ErrorOutput> errors = new ArrayList<>();

@@ -118,6 +118,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
           if (batchEmitting) emittedBatches.finish(rejected);
           else unconfirmedInputs.deadLetter(rejected, dlqWriter, encoder);
         };
+    boolean stopped;
     try {
       rawDataSampler.open();
       recordSampler.open();
@@ -182,7 +183,9 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         // Before the sinks close, so the next run does not read again what they still hold
         deferredCommits.commitAll(sourceEventAcceptor, deadLetterRejections);
       }
-      if (finishesWrites) {
+      // Nothing reads the records of a source without commits again, so it ends once they are
+      // delivered, unless it was stopped
+      if (finishesWrites || neverCommits && !stopping.get()) {
         finishesWrites = false;
         finishWrites(sourceEventAcceptor, dlqWriter, deadLetterKnownRejections);
       }
@@ -212,6 +215,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       } catch (Exception e) {
         log.error("failed to terminate sourceEventAcceptor", e);
       }
+      stopped = stopping.get();
 
       try {
         terminate();
@@ -226,6 +230,9 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       } catch (Exception e) {
         log.debug("failed to close raw data sampler", e);
       }
+    }
+    if (neverCommits && !stopped) {
+      sourceEventAcceptor.checkLastWrites();
     }
   }
 
@@ -494,11 +501,11 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       SourceEventAcceptor sourceEventAcceptor, DlqWriter dlqWriter, Runnable deadLetterRejections) {
     try {
       deadLetterRejections.run();
-      dlqWriter.flush();
+      flushDeadLetters(dlqWriter);
     } finally {
       awaitLastWrites(sourceEventAcceptor);
       deadLetterRejections.run();
-      dlqWriter.flush();
+      flushDeadLetters(dlqWriter);
     }
   }
 

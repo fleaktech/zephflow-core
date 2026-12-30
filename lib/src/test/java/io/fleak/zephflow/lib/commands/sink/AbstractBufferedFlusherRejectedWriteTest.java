@@ -132,6 +132,28 @@ class AbstractBufferedFlusherRejectedWriteTest {
   }
 
   @Test
+  void onlyTheRecordsOfAGivenUpBatchThatFailedCountAsUndelivered() throws Exception {
+    write(List.of(record("bad"), record("good")));
+    flusher.prepareForTermination(Instant.now().plusSeconds(5));
+
+    flusher.executeScheduledFlush();
+
+    assertEquals(1, flusher.undeliveredWrites());
+  }
+
+  @Test
+  void aRejectionCountsAsUndeliveredUntilTheSourceTakesIt() throws Exception {
+    write(List.of(record("bad"), record("good")));
+    assertEquals(2, flusher.undeliveredWrites());
+    flusher.executeScheduledFlush();
+    assertEquals(1, flusher.undeliveredWrites());
+
+    flusher.takeRejectedWrites();
+
+    assertEquals(0, flusher.undeliveredWrites());
+  }
+
+  @Test
   void writesWithoutAnInputAreNotKept() throws Exception {
     flusher.flush(events(List.of(record("bad"))), Map.of());
 

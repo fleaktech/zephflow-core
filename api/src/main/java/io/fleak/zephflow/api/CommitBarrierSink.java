@@ -68,6 +68,14 @@ public interface CommitBarrierSink {
   }
 
   /**
+   * How many records the sink took and neither delivered, returned as failed nor handed out as
+   * rejected. Final once the sink is closed: until then it may still deliver them.
+   */
+  default long undeliveredWrites() {
+    return 0;
+  }
+
+  /**
    * A write the target system rejected, with the input given to {@link #attributeWritesTo} and the
    * record handed to the sink, which is one of the input's unless a node before the sink made it.
    */

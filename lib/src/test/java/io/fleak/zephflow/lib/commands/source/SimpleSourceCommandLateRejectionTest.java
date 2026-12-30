@@ -28,6 +28,7 @@ import static org.mockito.Mockito.verify;
 
 import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.DeliveryNotConfirmedException;
+import io.fleak.zephflow.api.RecordsNotDeliveredException;
 import io.fleak.zephflow.api.SourceCommand.SourceType;
 import io.fleak.zephflow.api.SourceEventAcceptor;
 import io.fleak.zephflow.api.structure.FleakData;
@@ -42,6 +43,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -262,10 +264,60 @@ class SimpleSourceCommandLateRejectionTest {
   }
 
   @Test
-  void withoutADlqTheEndWaitsForNothing() throws Exception {
+  void withoutADlqTheLastWritesEndBeforeTheSinksCloseToo() throws Exception {
     source(true, null, "a").execute("user", sink);
 
-    assertEquals(List.of(), beforeTerminate());
+    assertEquals(List.of("finish writes", "terminate", "check"), calls);
+  }
+
+  @Test
+  void aRunWithoutCommitsFailsWhenItsLastRecordsWereNotDelivered() throws Exception {
+    sink.undelivered = new RecordsNotDeliveredException(Map.of("sink", 1L));
+    SimpleSourceCommand<String> source = source(true, dlq(), "a");
+
+    assertSame(
+        sink.undelivered,
+        assertThrows(RecordsNotDeliveredException.class, () -> source.execute("user", sink)));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aStoppedSourceEndsNormallyWhateverItsSinksDidNotDeliver(boolean useDlq) throws Exception {
+    sink.undelivered = new RecordsNotDeliveredException(Map.of("sink", 1L));
+    SimpleSourceCommand<String> source = source(false, useDlq ? dlq() : null, "a");
+    CompletableFuture<Void> run = CompletableFuture.runAsync(() -> source.execute("user", sink));
+    await(() -> sink.accepted.size() == 1);
+
+    source.requestStop();
+    run.get(20, TimeUnit.SECONDS);
+
+    assertFalse(calls.contains("check"), calls::toString);
+    assertEquals(useDlq, calls.contains("finish writes"), calls::toString);
+  }
+
+  @Test
+  void aStopDuringTheLastWritesEndsTheRunNormally() throws Exception {
+    lastWritesTimeout = Duration.ofMinutes(5);
+    sink.lastWrites = new CompletableFuture<>();
+    sink.undelivered = new RecordsNotDeliveredException(Map.of("sink", 1L));
+    SimpleSourceCommand<String> source = source(true, null, "a");
+    CompletableFuture<Void> run = CompletableFuture.runAsync(() -> source.execute("user", sink));
+    await(() -> calls.contains("finish writes"));
+
+    source.requestStop();
+    run.get(20, TimeUnit.SECONDS);
+
+    assertFalse(calls.contains("check"), calls::toString);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aSourceThatCommitsIsNotAskedWhetherItsLastRecordsWereDelivered(boolean useDlq)
+      throws Exception {
+    source(true, true, useDlq ? dlq() : null, "a").execute("user", sink);
+
+    assertFalse(calls.contains("check"), calls::toString);
+    assertFalse(calls.contains("finish writes"), calls::toString);
   }
 
   private List<String> beforeTerminate() {
@@ -370,6 +422,7 @@ class SimpleSourceCommandLateRejectionTest {
     volatile List<Integer> rejectOnConfirmation = List.of();
     volatile boolean holdsRecords;
     volatile DeliveryNotConfirmedException confirmationFailure;
+    volatile RecordsNotDeliveredException undelivered;
     volatile CompletableFuture<Void> lastWrites = CompletableFuture.completedFuture(null);
     volatile Runnable onFinishWrites = () -> {};
     volatile Consumer<List<RecordFleakData>> accepts = records -> {};
@@ -432,6 +485,14 @@ class SimpleSourceCommandLateRejectionTest {
     @Override
     public void terminate() {
       calls.add("terminate");
+    }
+
+    @Override
+    public void checkLastWrites() {
+      calls.add("check");
+      if (undelivered != null) {
+        throw undelivered;
+      }
     }
   }
 }

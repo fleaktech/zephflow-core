@@ -200,6 +200,11 @@ public record DagExecutor(
             }
 
             @Override
+            public void checkLastWrites() {
+              noSourceDagRunner.checkLastWrites();
+            }
+
+            @Override
             public void beforeCommit() {
               noSourceDagRunner.awaitDeliveryConfirmation();
             }

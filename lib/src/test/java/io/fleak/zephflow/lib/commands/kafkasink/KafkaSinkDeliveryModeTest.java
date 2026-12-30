@@ -572,6 +572,37 @@ class KafkaSinkDeliveryModeTest {
     assertEquals(List.of(), command.takeRejectedWrites());
   }
 
+  @Test
+  void deferredConfirmation_countsTheRecordsKafkaNeverTookAlsoAfterTheClose() throws Exception {
+    List<Callback> callbacks = captureCallbacksWithoutCompleting();
+    KafkaSinkCommand command = buildDeferredCommand(baseConfig().build());
+    command.writeToSink(EVENTS, "test_user", command.getExecutionContext());
+    assertEquals(EVENTS.size(), command.undeliveredWrites());
+
+    callbacks.getFirst().onCompletion(mock(RecordMetadata.class), null);
+    callbacks.get(1).onCompletion(null, new RecordTooLargeException("too large"));
+    callbacks.get(2).onCompletion(null, new KafkaException("Producer is closed forcefully."));
+    command.terminate();
+
+    assertEquals(EVENTS.size() - 2, command.undeliveredWrites());
+  }
+
+  @Test
+  void deferredConfirmation_aSendReturnedAsFailedIsNotCountedAsUndelivered() {
+    when(mockProducer.send(any(ProducerRecord.class), any(Callback.class)))
+        .thenAnswer(
+            invocation -> {
+              TimeoutException rejection = new TimeoutException("no metadata after 60000 ms");
+              invocation.<Callback>getArgument(1).onCompletion(null, rejection);
+              return CompletableFuture.failedFuture(rejection);
+            });
+    KafkaSinkCommand command = buildDeferredCommand(baseConfig().build());
+
+    command.writeToSink(EVENTS, "test_user", command.getExecutionContext());
+
+    assertEquals(0, command.undeliveredWrites());
+  }
+
   private List<Callback> captureCallbacksWithoutCompleting() {
     List<Callback> callbacks = new ArrayList<>();
     when(mockProducer.send(any(ProducerRecord.class), any(Callback.class)))

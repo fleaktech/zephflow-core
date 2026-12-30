@@ -28,6 +28,7 @@ final class DeliveryTracker<E> {
   private final Map<Long, List<RecordFleakData>> inputByWrite = new HashMap<>();
   private long lastWrite;
   private long firstUndeliverableWrite = Long.MAX_VALUE;
+  private long deliveredOfUndeliverableBatches;
 
   /** {@code input} is the source input behind the write, or null when it need not be traced. */
   synchronized void accepted(List<E> records, List<RecordFleakData> input) {
@@ -63,8 +64,12 @@ final class DeliveryTracker<E> {
     return inputByWrite.get(writeByRecord.get(record));
   }
 
-  /** The batch will never be delivered: its records stay undelivered and waiters stop waiting. */
-  synchronized void undeliverable(List<E> batch) {
+  /**
+   * The batch will never be delivered in full: its records stay undelivered and waiters stop
+   * waiting.
+   */
+  synchronized void undeliverable(List<E> batch, int failedRecords) {
+    deliveredOfUndeliverableBatches += Math.max(0, batch.size() - failedRecords);
     for (E record : batch) {
       Long write = writeByRecord.get(record);
       if (write != null) {
@@ -95,5 +100,10 @@ final class DeliveryTracker<E> {
 
   synchronized int undeliveredRecords() {
     return writeByRecord.size();
+  }
+
+  /** As {@link #undeliveredRecords}, without those delivered in a batch that failed in part. */
+  synchronized long neverDelivered() {
+    return writeByRecord.size() - deliveredOfUndeliverableBatches;
   }
 }

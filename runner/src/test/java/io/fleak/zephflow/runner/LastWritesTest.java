@@ -26,8 +26,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.fleak.zephflow.api.CommitBarrierSink;
 import io.fleak.zephflow.api.DeliveryNotConfirmedException;
+import io.fleak.zephflow.api.ErrorOutput;
+import io.fleak.zephflow.api.ExecutionContext;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
+import io.fleak.zephflow.api.RecordsNotDeliveredException;
 import io.fleak.zephflow.api.SourceEventAcceptor.RejectedInput;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.RecordFleakData;
@@ -181,6 +184,95 @@ class LastWritesTest {
     Thread terminate = Thread.ofPlatform().daemon().start(runner::terminate);
 
     assertTrue(terminate.join(Duration.ofSeconds(5)), "terminate waits for the acknowledgement");
+  }
+
+  @Test
+  void recordsOfEverySinkThatDidNotDeliverAreCounted() {
+    BufferingTestSink down = new BufferingTestSink(100);
+    down.destinationDown = true;
+    BufferingTestSink up = new BufferingTestSink(100, "too-large");
+    BufferingTestSink alsoDown = new BufferingTestSink(100);
+    alsoDown.destinationDown = true;
+    NoSourceDagRunner runner = runner(down, up, alsoDown);
+    runner.run(List.of(event("a"), event("b")), USER, CONFIG);
+
+    runner.terminate();
+
+    String message =
+        assertThrows(RecordsNotDeliveredException.class, runner::checkLastWrites).getMessage();
+    assertTrue(
+        message.endsWith(
+            "sink sink-0 (bufferingtestsink) did not confirm the delivery of 2 records,"
+                + " sink sink-2 (bufferingtestsink) did not confirm the delivery of 2 records"),
+        message);
+  }
+
+  @Test
+  void aRejectionNobodyTookCountsAsNotDelivered() throws Exception {
+    BufferingTestSink sink = new BufferingTestSink(100, "too-large");
+    NoSourceDagRunner runner = runner(sink);
+    runner.run(List.of(event("too-large"), event("small")), USER, CONFIG);
+    runner.finishWrites(USER).get(10, TimeUnit.SECONDS);
+    runner.terminate();
+
+    String message =
+        assertThrows(RecordsNotDeliveredException.class, runner::checkLastWrites).getMessage();
+
+    assertTrue(message.endsWith("did not confirm the delivery of 1 record"), message);
+  }
+
+  /** The sink writes on the releasing thread, so only the run knows that the record failed. */
+  @ParameterizedTest
+  @CsvSource({"true", "false"})
+  void aHeldRecordWhoseWriteOutlastsTheRunCountsAsNotDelivered(boolean failsAtTheEnd)
+      throws Exception {
+    StuckSink stuck = new StuckSink();
+    NoSourceDagRunner runner =
+        runner(
+            List.of(node("window", holder("window")), node("stuck", stuck)),
+            List.of(edge(SOURCE, "window")),
+            List.of(edge("window", "stuck")));
+    runner.run(List.of(event("held")), USER, CONFIG);
+    runner.finishWrites(USER);
+    assertTrue(stuck.writing.await(10, TimeUnit.SECONDS));
+    runner.prepareForTermination(Instant.now().plusSeconds(1));
+    if (failsAtTheEnd) {
+      stuck.gaveUp.countDown();
+    }
+
+    runner.terminate();
+
+    String message =
+        assertThrows(RecordsNotDeliveredException.class, runner::checkLastWrites).getMessage();
+    assertTrue(
+        message.endsWith("sink stuck (capturingsink) did not confirm the delivery of 1 record"),
+        message);
+  }
+
+  /** Answers nothing, and fails once it gives up. */
+  private static final class StuckSink extends CapturingSinkCommand {
+    final CountDownLatch writing = new CountDownLatch(1);
+    final CountDownLatch gaveUp = new CountDownLatch(1);
+
+    StuckSink() {
+      super("stuck", null);
+    }
+
+    @Override
+    public SinkResult writeToSink(
+        List<RecordFleakData> events, String callingUser, ExecutionContext context) {
+      if (events.isEmpty()) {
+        return new SinkResult(0, 0, List.of());
+      }
+      writing.countDown();
+      try {
+        gaveUp.await();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      return new SinkResult(
+          events.size(), 0, events.stream().map(e -> new ErrorOutput(e, "refused")).toList());
+    }
   }
 
   private static void awaitSent(BufferingTestSink sink) throws InterruptedException {

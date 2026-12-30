@@ -59,6 +59,7 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   private boolean writeFailureCounterWired;
   private transient volatile boolean spillNextBatch;
   private final TerminationBound terminationBound = new TerminationBound();
+  private transient volatile Flusher<?> closedFlusher;
 
   protected SimpleSinkCommand(
       String nodeId,
@@ -330,6 +331,9 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   /** Once termination starts, the close is waited for only until the termination deadline. */
   @Override
   public void terminate() throws IOException {
+    if (executionContext instanceof SinkExecutionContext<?> sinkContext) {
+      closedFlusher = sinkContext.flusher();
+    }
     terminationBound.close(super::terminate);
   }
 
@@ -433,6 +437,15 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     return getExecutionContext() instanceof SinkExecutionContext<?> sinkContext
         ? sinkContext.flusher().takeRejectedWrites()
         : List.of();
+  }
+
+  @Override
+  public long undeliveredWrites() {
+    Flusher<?> flusher =
+        executionContext instanceof SinkExecutionContext<?> sinkContext
+            ? sinkContext.flusher()
+            : closedFlusher;
+    return flusher == null ? 0 : flusher.undeliveredWrites();
   }
 
   @Override
@@ -798,6 +811,11 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
 
     /** Records {@link #flush} has taken that are not delivered yet, such as ones held in memory. */
     default int undeliveredRecords() {
+      return 0;
+    }
+
+    /** See {@link CommitBarrierSink#undeliveredWrites}. */
+    default long undeliveredWrites() {
       return 0;
     }
 
