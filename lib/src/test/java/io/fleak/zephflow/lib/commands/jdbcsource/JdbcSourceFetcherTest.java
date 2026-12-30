@@ -195,10 +195,7 @@ class JdbcSourceFetcherTest {
   }
 
   @Test
-  void testStreamingExhaustsAfterMaxConsecutiveFailures() throws Exception {
-    // A permanently broken query (table does not exist) used to spin forever logging
-    // SQLException on every poll. After the failure budget is exhausted the source must
-    // mark itself exhausted so the runner can shut it down.
+  void testStreamingFailsAfterMaxConsecutiveFailures() throws Exception {
     JdbcSourceFetcher fetcher =
         new JdbcSourceFetcher(
             JDBC_URL,
@@ -210,13 +207,22 @@ class JdbcSourceFetcherTest {
             0,
             3);
 
-    for (int i = 0; i < 3; i++) {
-      assertFalse(fetcher.isExhausted(), "should not be exhausted before failure budget");
-      assertTrue(fetcher.fetch().isEmpty());
-    }
-    assertTrue(
-        fetcher.isExhausted(),
-        "source must mark itself exhausted after maxConsecutiveFailures errors");
+    assertTrue(fetcher.fetch().isEmpty());
+    assertTrue(fetcher.fetch().isEmpty());
+    IllegalStateException failure = assertThrows(IllegalStateException.class, fetcher::fetch);
+    assertTrue(failure.getMessage().startsWith("JDBC source failed 3 times in a row"));
+    assertFalse(fetcher.isExhausted());
+    fetcher.close();
+  }
+
+  @Test
+  void testBatchFailsAfterMaxConsecutiveFailures() throws Exception {
+    JdbcSourceFetcher fetcher =
+        new JdbcSourceFetcher(
+            JDBC_URL, null, null, "SELECT * FROM nonexistent_table", null, 1000, 0, 2);
+
+    assertTrue(fetcher.fetch().isEmpty());
+    assertThrows(IllegalStateException.class, fetcher::fetch);
     fetcher.close();
   }
 
@@ -261,9 +267,8 @@ class JdbcSourceFetcherTest {
     }
     assertTrue(fetcher.fetch().isEmpty());
     assertTrue(fetcher.fetch().isEmpty());
-    assertFalse(fetcher.isExhausted(), "counter should have reset on success");
-    assertTrue(fetcher.fetch().isEmpty());
-    assertTrue(fetcher.isExhausted());
+    assertThrows(
+        IllegalStateException.class, fetcher::fetch, "counter should have reset on success");
 
     fetcher.close();
   }
