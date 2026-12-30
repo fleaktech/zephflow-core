@@ -40,6 +40,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
@@ -49,10 +50,13 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(60)
 class SimpleSourceCommandLateRejectionTest {
 
+  private static final String UNCONVERTIBLE = "unconvertible";
+
   private final List<String> calls = new CopyOnWriteArrayList<>();
   private final LateSink sink = new LateSink();
   private Duration lastWritesTimeout = Duration.ofMillis(200);
   private RuntimeException fetchFailure;
+  private List<String> laterRecords = List.of();
 
   @Test
   void aRejectionThatArrivesWhileInputIsIdleIsDeadLetteredBeforeTheNextRecord() throws Exception {
@@ -147,6 +151,46 @@ class SimpleSourceCommandLateRejectionTest {
   }
 
   @Test
+  void anotherFailureOfTheLoopDeadLettersTheLastRejectionsToo() throws Exception {
+    sink.rejectOnConfirmation = List.of(0);
+    laterRecords = List.of(UNCONVERTIBLE);
+    SimpleSourceCommand<String> source = source(false, dlq(), "a");
+
+    assertThrows(UnsupportedOperationException.class, () -> source.execute("user", sink));
+
+    assertTrue(beforeTerminate().contains("dlq a too large"), calls::toString);
+  }
+
+  /** Both uploads and the wait have to fit before the shutdown hook closes the sinks. */
+  @Test
+  void aSlowDeadLetterUploadLeavesLessTimeForTheWaitOfAStop() throws Exception {
+    lastWritesTimeout = Duration.ofMinutes(5);
+    sink.lastWrites = new CompletableFuture<>();
+    DlqWriter dlq = dlq();
+    SimpleSourceCommand<String> source = source(false, dlq, "a");
+    AtomicBoolean uploaded = new AtomicBoolean();
+    doAnswer(
+            call -> {
+              if (uploaded.compareAndSet(false, true)) {
+                Thread.sleep(3000);
+              }
+              return null;
+            })
+        .when(dlq)
+        .flush();
+    Thread loop = Thread.ofPlatform().start(() -> source.execute("user", sink));
+    await(() -> sink.accepted.size() == 1);
+
+    long stopped = System.nanoTime();
+    source.requestStop();
+    loop.join();
+
+    Duration took = Duration.ofNanos(System.nanoTime() - stopped);
+    assertTrue(uploaded.get());
+    assertTrue(took.compareTo(Duration.ofMillis(4900)) < 0, took::toString);
+  }
+
+  @Test
   void aDlqThatFailsAfterAFailedFetchDoesNotHideTheFetchError() throws Exception {
     fetchFailure = new IllegalStateException("search expired");
     DlqWriter dlq = mock(DlqWriter.class);
@@ -195,7 +239,7 @@ class SimpleSourceCommandLateRejectionTest {
             if (fetched && fetchFailure != null) {
               throw fetchFailure;
             }
-            List<String> batch = fetched ? List.of() : List.of(records);
+            List<String> batch = fetched ? laterRecords : List.of(records);
             fetched = true;
             return batch;
           }
@@ -214,10 +258,13 @@ class SimpleSourceCommandLateRejectionTest {
           public void close() {}
         };
     RawDataConverter<String> converter =
-        (sourceRecord, context) ->
-            ConvertedResult.success(
-                List.of((RecordFleakData) FleakData.wrap(Map.of("id", sourceRecord))),
-                sourceRecord);
+        (sourceRecord, context) -> {
+          if (sourceRecord.equals(UNCONVERTIBLE)) {
+            throw new UnsupportedOperationException();
+          }
+          return ConvertedResult.success(
+              List.of((RecordFleakData) FleakData.wrap(Map.of("id", sourceRecord))), sourceRecord);
+        };
     return SourceLoopHarness.source(
         fetcher,
         converter,

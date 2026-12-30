@@ -24,11 +24,14 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.fleak.zephflow.api.CommitBarrierSink;
 import io.fleak.zephflow.api.DeliveryNotConfirmedException;
+import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
 import io.fleak.zephflow.api.SourceEventAcceptor.RejectedInput;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.commands.sample.SampleCommandFactory;
 import io.fleak.zephflow.runner.dag.Dag;
 import io.fleak.zephflow.runner.dag.Edge;
 import io.fleak.zephflow.runner.dag.Node;
@@ -42,6 +45,8 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /** What the sinks still hold at the end of the input is sent before they close. */
 @Timeout(30)
@@ -130,6 +135,93 @@ class LastWritesTest {
     assertThrows(DeliveryNotConfirmedException.class, runner::takeRejectedInputs);
   }
 
+  enum End {
+    NORMAL,
+    SIGTERM
+  }
+
+  /** The dead sink is closed first, so the other one cannot count on its own close. */
+  @ParameterizedTest
+  @CsvSource({"sample,NORMAL", "sample,SIGTERM", "window,NORMAL", "window,SIGTERM"})
+  void whatANodeHoldsReachesAHealthySinkWhileAnotherNeverAnswers(String holder, End end)
+      throws Exception {
+    BufferingTestSink dead = new BufferingTestSink(100);
+    dead.destinationAnswers = new CountDownLatch(1);
+    BufferingTestSink healthy = new BufferingTestSink(100);
+    NoSourceDagRunner runner =
+        runner(
+            List.of(node("dead", dead), node("holder", holder(holder)), node("healthy", healthy)),
+            List.of(edge(SOURCE, "dead"), edge(SOURCE, "holder")),
+            List.of(edge("holder", "healthy")));
+    runner.run(List.of(event("held")), USER, CONFIG);
+    if (end == End.SIGTERM) {
+      runner.prepareForTermination(Instant.now().plusSeconds(2));
+    }
+    runner.finishWrites();
+    assertTrue(dead.sending.await(10, TimeUnit.SECONDS));
+
+    Thread terminate = Thread.ofPlatform().daemon().start(runner::terminate);
+
+    awaitSent(healthy);
+    assertEquals(List.of(List.of("held")), healthy.sent);
+    runner.prepareForTermination(Instant.now().plusSeconds(1));
+    assertTrue(terminate.join(Duration.ofSeconds(5)));
+  }
+
+  /** Its close delivers what is under way, for as long as it did before. */
+  @Test
+  void terminateLeavesTheLastWritesOfASinkThatDeliversThemInItsCloseToThatClose() throws Exception {
+    UnacknowledgedSink dead = new UnacknowledgedSink();
+    NoSourceDagRunner runner =
+        runner(List.of(node("dead", dead)), List.of(edge(SOURCE, "dead")), List.of());
+    runner.run(List.of(event("a")), USER, CONFIG);
+    runner.finishWrites();
+    assertTrue(dead.waiting.await(10, TimeUnit.SECONDS));
+
+    Thread terminate = Thread.ofPlatform().daemon().start(runner::terminate);
+
+    assertTrue(terminate.join(Duration.ofSeconds(5)), "terminate waits for the acknowledgement");
+  }
+
+  private static void awaitSent(BufferingTestSink sink) throws InterruptedException {
+    long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+    while (sink.sent.isEmpty() && System.nanoTime() < deadline) {
+      Thread.sleep(5);
+    }
+  }
+
+  private static OperatorCommand holder(String kind) {
+    if (kind.equals("window")) {
+      return new WindowCountCommand("holder", Long.MAX_VALUE, Long.MAX_VALUE);
+    }
+    OperatorCommand sample =
+        new SampleCommandFactory()
+            .createCommand(
+                "holder",
+                JobContext.builder().metricTags(Map.of("service", "s", "env", "test")).build());
+    sample.parseAndValidateArg(Map.of("rules", List.of(Map.of("sampleRate", 10))));
+    return sample;
+  }
+
+  /** Accepts records at once, as a Kafka producer does, and is never told they arrived. */
+  private static final class UnacknowledgedSink extends CapturingSinkCommand
+      implements CommitBarrierSink {
+    final CountDownLatch waiting = new CountDownLatch(1);
+
+    UnacknowledgedSink() {
+      super("dead", null);
+    }
+
+    @Override
+    public void deferDeliveryConfirmation() {}
+
+    @Override
+    public void awaitDeliveryConfirmation() throws InterruptedException {
+      waiting.countDown();
+      new CountDownLatch(1).await();
+    }
+  }
+
   private static NoSourceDagRunner runner(BufferingTestSink... sinks) {
     List<Node<OperatorCommand>> nodes = new ArrayList<>();
     List<Edge> edges = new ArrayList<>();
@@ -137,11 +229,16 @@ class LastWritesTest {
       nodes.add(node("sink-" + index, sinks[index]));
       edges.add(edge(SOURCE, "sink-" + index));
     }
+    return runner(nodes, edges, List.of());
+  }
+
+  private static NoSourceDagRunner runner(
+      List<Node<OperatorCommand>> nodes, List<Edge> sourceEdges, List<Edge> edges) {
     MetricClientProvider metrics = new MetricClientProvider.NoopMetricClientProvider();
     NoSourceDagRunner runner =
         new NoSourceDagRunner(
-            edges,
-            new Dag<>(nodes, List.of()),
+            sourceEdges,
+            new Dag<>(nodes, edges),
             metrics,
             DagRunCounters.createPipelineCounters(metrics, Map.of()),
             true);

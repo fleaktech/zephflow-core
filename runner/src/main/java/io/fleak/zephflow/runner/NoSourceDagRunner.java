@@ -59,6 +59,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import lombok.Builder;
 import lombok.NonNull;
@@ -123,7 +124,7 @@ public class NoSourceDagRunner {
   // Taken from the sinks but not handed to the source, as the sinks closed meanwhile
   private final Queue<SourceEventAcceptor.RejectedInput> rejectedBeforeClose =
       new ConcurrentLinkedQueue<>();
-  private volatile Future<?> lastWrites;
+  private volatile boolean finishesWrites;
   private final DagProgram program;
   private final BoundedDefinition boundedDefinition;
   private BoundedExecution boundedExecution;
@@ -517,18 +518,28 @@ public class NoSourceDagRunner {
    * @return done once every sink has delivered or rejected its writes, and failed when one did not
    */
   public Future<?> finishWrites() {
-    FutureTask<Void> writes = new FutureTask<>(this::awaitEverySink);
-    lastWrites = writes;
+    finishesWrites = true;
+    return awaitOnItsOwnThread(sink -> true);
+  }
+
+  private FutureTask<Void> awaitOnItsOwnThread(Predicate<CommitBarrierSink> awaited) {
+    FutureTask<Void> writes =
+        new FutureTask<>(
+            () -> {
+              awaitSinks(awaited);
+              return null;
+            });
     Thread.ofPlatform().daemon().name("pipeline-last-writes").start(writes);
     return writes;
   }
 
   /** Waits for the sinks side by side, so one whose destination is down does not hold up others. */
-  private Void awaitEverySink() throws Exception {
+  private void awaitSinks(Predicate<CommitBarrierSink> awaited) throws Exception {
     List<FutureTask<Void>> waits = new ArrayList<>();
     for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
       if (node.getNodeContent() instanceof CommitBarrierSink sink
-          && node.getNodeContent().isInitialized()) {
+          && node.getNodeContent().isInitialized()
+          && awaited.test(sink)) {
         FutureTask<Void> wait =
             new FutureTask<>(
                 () -> {
@@ -549,7 +560,6 @@ public class NoSourceDagRunner {
       }
     }
     if (failure != null) throw failure;
-    return null;
   }
 
   private interface BarrierSinkAction {
@@ -1412,10 +1422,10 @@ public class NoSourceDagRunner {
       // windows,
       // incomplete sample groups) while sinks are still open, and only then close the commands.
       stopFlushScheduler();
-      awaitLastWrites();
       // Every end-of-input node is keyed-stateful, so a DAG without keyed state has nothing to
       // flush
       if (!hasKeyedStatefulNodes) {
+        awaitLastWrites();
         closeAllCommands();
         return;
       }
@@ -1427,6 +1437,8 @@ public class NoSourceDagRunner {
         if (!endOfInputNodes.isEmpty()) {
           flushAtTermination();
         }
+        // After the final flush, which a destination that never answers would leave no time for
+        awaitLastWrites();
         closeAllCommands();
       } finally {
         if (locked) {
@@ -1525,12 +1537,15 @@ public class NoSourceDagRunner {
     }
   }
 
-  /** Closing a sink would cut off a last write that is merely slow. */
+  /**
+   * Closing a buffered sink would cut off a last write that is merely slow. The sinks are waited
+   * for side by side, so the final flush reaches the others while one never answers.
+   */
   private void awaitLastWrites() {
-    Future<?> writes = lastWrites;
-    if (writes == null) {
+    if (!finishesWrites) {
       return;
     }
+    Future<?> writes = awaitOnItsOwnThread(CommitBarrierSink::closeCutsOffWrites);
     awaitUninterruptiblyUntilTheTerminationDeadline(
         stepMillis -> {
           try {
