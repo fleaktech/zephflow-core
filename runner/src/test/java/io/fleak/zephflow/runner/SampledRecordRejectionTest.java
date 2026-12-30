@@ -45,12 +45,16 @@ import io.fleak.zephflow.lib.commands.sample.SampleCommandFactory;
 import io.fleak.zephflow.runner.dag.Dag;
 import io.fleak.zephflow.runner.dag.Edge;
 import io.fleak.zephflow.runner.dag.Node;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -155,6 +159,53 @@ class SampledRecordRejectionTest {
     assertTrue(runner.takeRejectedInputs().isEmpty());
   }
 
+  /** The released record completes the sink's batch, which holds an earlier one of its input. */
+  @Test
+  void anEarlierRecordOfTheInputRejectedWithTheReleasedOneIsNotLost() throws Exception {
+    BufferingTestSink buffering = new BufferingTestSink(2, TOO_LARGE);
+    NoSourceDagRunner runner = runner(false, List.of(sample(2, "held")), buffering);
+    List<RecordFleakData> first = List.of(event(TOO_LARGE), event("held"));
+
+    runner.run(first, USER, CONFIG);
+    runner.run(List.of(event("held")), USER, CONFIG);
+
+    assertEquals(List.of(List.of(TOO_LARGE, "held")), buffering.sent);
+    assertRejected(first, first.getFirst(), runner.takeRejectedInputs());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {TOO_LARGE, "other"})
+  void eitherOfTwoRecordsReleasedFromOneInputIsTraced(String rejected) throws Exception {
+    BufferingTestSink buffering = new BufferingTestSink(2, rejected);
+    NoSourceDagRunner runner = runner(false, List.of(sample(2, TOO_LARGE, "other")), buffering);
+    List<RecordFleakData> first = List.of(event(TOO_LARGE), event("other"));
+
+    runner.run(first, USER, CONFIG);
+    runner.run(List.of(event(TOO_LARGE), event("other")), USER, CONFIG);
+
+    assertEquals(List.of(List.of(TOO_LARGE, "other")), buffering.sent);
+    assertRejected(
+        first,
+        rejected.equals(TOO_LARGE) ? first.getFirst() : first.getLast(),
+        runner.takeRejectedInputs());
+  }
+
+  @Test
+  void aSinkThatBlocksOnAReleasedRecordHoldsUpNeitherTheCallerNorTermination() throws Exception {
+    BufferingTestSink blocked = new BufferingTestSink(1);
+    blocked.destinationAnswers = new CountDownLatch(1);
+    NoSourceDagRunner runner = runner(false, List.of(keepsFirst(10)), blocked);
+    runner.run(List.of(event("held")), USER, CONFIG);
+
+    Future<?> writes = runner.finishWrites(USER);
+
+    assertTrue(blocked.sending.await(10, TimeUnit.SECONDS));
+    assertFalse(writes.isDone());
+    runner.prepareForTermination(Instant.now().plusSeconds(1));
+    Thread terminate = Thread.ofPlatform().daemon().start(runner::terminate);
+    assertTrue(terminate.join(Duration.ofSeconds(5)), "termination waits for the blocked write");
+  }
+
   private static void assertRejected(
       List<RecordFleakData> input, RecordFleakData written, List<RejectedInput> rejected) {
     assertEquals(1, rejected.size(), rejected::toString);
@@ -166,6 +217,18 @@ class SampledRecordRejectionTest {
 
   /** Keeps the first record of every group. */
   private static SampleCommand keepsFirst(int rate) {
+    return sample(List.of(Map.of("sampleRate", rate)));
+  }
+
+  /** Samples each of the hosts on its own and passes the others through. */
+  private static SampleCommand sample(int rate, String... hosts) {
+    return sample(
+        Stream.of(hosts)
+            .map(host -> Map.of("condition", "$.host == '" + host + "'", "sampleRate", rate))
+            .toList());
+  }
+
+  private static SampleCommand sample(List<?> rules) {
     SampleCommand sample =
         (SampleCommand)
             new SampleCommandFactory()
@@ -174,7 +237,7 @@ class SampledRecordRejectionTest {
                     JobContext.builder()
                         .metricTags(Map.of(METRIC_TAG_SERVICE, "t", METRIC_TAG_ENV, "t"))
                         .build());
-    sample.parseAndValidateArg(Map.of("rules", List.of(Map.of("sampleRate", rate))));
+    sample.parseAndValidateArg(Map.of("rules", rules));
     sample.setRandom(
         new Random() {
           @Override
@@ -187,6 +250,11 @@ class SampledRecordRejectionTest {
 
   /** The source, the samples in a row, and the sink. */
   private NoSourceDagRunner runner(boolean compiled, List<SampleCommand> samples) {
+    return runner(compiled, samples, sink);
+  }
+
+  private static NoSourceDagRunner runner(
+      boolean compiled, List<SampleCommand> samples, OperatorCommand sink) {
     List<Node<OperatorCommand>> nodes = new ArrayList<>();
     List<Edge> edges = new ArrayList<>();
     String previous = SOURCE;

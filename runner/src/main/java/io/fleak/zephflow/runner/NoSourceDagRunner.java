@@ -501,7 +501,10 @@ public class NoSourceDagRunner {
         for (CommitBarrierSink.RejectedWrite write : sink.takeRejectedWrites()) {
           rejected.add(
               new SourceEventAcceptor.RejectedInput(
-                  write.input(), asHeld(write.written()), node.getId(), write.errorMessage()));
+                  asFetched(write.input()),
+                  asHeld(write.written()),
+                  node.getId(),
+                  write.errorMessage()));
         }
       }
     }
@@ -566,6 +569,33 @@ public class NoSourceDagRunner {
     }
     if (failure != null) throw failure;
     return null;
+  }
+
+  /**
+   * The input a released record is written in the name of. Sinks tell the write in progress from
+   * earlier ones by the identity of its input, so each release needs a list of its own.
+   */
+  private static final class ReleasedInput extends AbstractList<RecordFleakData> {
+    private final List<RecordFleakData> fetched;
+
+    ReleasedInput(List<RecordFleakData> fetched) {
+      this.fetched = fetched;
+    }
+
+    @Override
+    public RecordFleakData get(int index) {
+      return fetched.get(index);
+    }
+
+    @Override
+    public int size() {
+      return fetched.size();
+    }
+  }
+
+  /** The list the source handed over, also when the write was for a released record. */
+  private static List<RecordFleakData> asFetched(List<RecordFleakData> input) {
+    return input instanceof ReleasedInput released ? released.fetched : input;
   }
 
   /** The record as the source handed it over, when the sink was given a released copy of it. */
@@ -771,7 +801,7 @@ public class NoSourceDagRunner {
       }
       RunContext originContext =
           runContext.toBuilder()
-              .input(origin.input())
+              .input(new ReleasedInput(asFetched(origin.input())))
               .dagResult(new DagResult())
               .sinkInputsByNodeId(new HashMap<>())
               .build();
@@ -788,7 +818,10 @@ public class NoSourceDagRunner {
       } else {
         earlierRejections.add(
             new SourceEventAcceptor.RejectedInput(
-                origin.input(), asHeld(released), failure.nodeId(), failure.errorMessage()));
+                asFetched(origin.input()),
+                asHeld(released),
+                failure.nodeId(),
+                failure.errorMessage()));
       }
     }
     if (!ofThisInput.isEmpty() || output.isEmpty()) {

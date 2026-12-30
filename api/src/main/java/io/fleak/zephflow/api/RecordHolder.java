@@ -23,7 +23,7 @@ import java.util.List;
 public interface RecordHolder extends EndOfInputFlushable {
 
   /**
-   * Names the input behind the records processed next: the list the source handed over, by
+   * Names the input behind the records processed next: its list, by
    * identity. Not called when nothing traces rejected records.
    */
   void holdFor(List<RecordFleakData> input);
