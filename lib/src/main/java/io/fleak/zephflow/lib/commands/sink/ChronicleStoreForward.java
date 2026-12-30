@@ -43,6 +43,7 @@ import net.openhft.chronicle.queue.ExcerptAppender;
 import net.openhft.chronicle.queue.ExcerptTailer;
 import net.openhft.chronicle.queue.impl.single.SingleChronicleQueueBuilder;
 import net.openhft.chronicle.wire.DocumentContext;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 
 /**
  * Chronicle-Queue-backed {@link SinkStoreForward}. Persists raw records to an append-only disk
@@ -610,9 +611,10 @@ public class ChronicleStoreForward implements SinkStoreForward {
         tailer.moveToIndex(chunk.startIndex); // rewind; keep the records for the next attempt
         stopWaitingForSpace();
         log.warn(
-            "store-and-forward [{}] replay hit a connectivity failure, will retry: {}",
+            "store-and-forward [{}] replay failed, keeping {} records and retrying: {}",
             nodeId,
-            e.getMessage());
+            chunk.records.size(),
+            describe(e));
         return DrainOutcome.CONN_FAILURE;
       }
       // Permanent failure: these records can never be delivered. The tailer has already advanced
@@ -631,6 +633,13 @@ public class ChronicleStoreForward implements SinkStoreForward {
           e);
       return DrainOutcome.DELIVERED;
     }
+  }
+
+  private static String describe(Exception failure) {
+    Throwable rootCause = ExceptionUtils.getRootCause(failure);
+    return rootCause == failure
+        ? failure.getMessage()
+        : failure.getMessage() + ", caused by " + ExceptionUtils.getMessage(rootCause);
   }
 
   /**

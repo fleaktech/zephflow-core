@@ -26,9 +26,11 @@ import io.fleak.zephflow.api.execution.ExecutionStoppedException;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.databrickssink.DatabricksSqlExecutor.CopyIntoStats;
+import io.fleak.zephflow.lib.commands.databrickssink.DatabricksSqlExecutor.StatementExecutionException;
 import io.fleak.zephflow.lib.commands.sink.AbstractBufferedFlusher;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
 import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.TempFileWriteException;
 import io.fleak.zephflow.lib.commands.sink.TerminationBound.TerminationDeadlineException;
@@ -157,6 +159,13 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     return writeBatch(batch);
   }
 
+  /** One attempt: the store that holds a replayed chunk retries it. */
+  @Override
+  protected SimpleSinkCommand.FlushResult doFlushWithRetry(
+      List<Pair<RecordFleakData, Map<String, Object>>> batch) {
+    return writeBatch(batch);
+  }
+
   @Override
   protected void ensureCanWriteRecord(Map<String, Object> record) throws Exception {
     Preconditions.checkNotNull(record, "Record is null");
@@ -242,9 +251,12 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
           prepared.stream().flatMap(files -> files.records().stream()).toList();
       return validRecords.isEmpty()
           || deliverPrepared(validRecords, prepared, batchId, accumulator);
-    } catch (ExecutionStoppedException stopped) {
+    } catch (ExecutionStoppedException | DestinationFailureException stopped) {
       throw stopped;
     } catch (Exception failure) {
+      if (isReplaying() && TempFileWriteException.storageFailure(failure).isPresent()) {
+        throw new DestinationFailureException("Parquet generation failed", failure, List.of());
+      }
       if (boundedHooks != null) log.error("Bounded Databricks Parquet generation failed");
       else log.error("Parquet generation failed for batch {}", batchId, failure);
       accumulator.fail(records, "Parquet generation failed");
@@ -319,7 +331,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     String attemptId = batchId + "-" + UUID.randomUUID();
     AttemptPhase phase = AttemptPhase.UPLOAD;
     boolean preserveRemoteFiles = false;
-    DatabricksSqlExecutor.StatementExecutionException rejection;
+    StatementExecutionException rejection;
     try {
       List<File> files = prepared.stream().flatMap(group -> group.files().stream()).toList();
       UploadResult upload =
@@ -333,6 +345,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
                 upload.failedFiles(), attemptId, () -> accumulator.attempt(records));
       }
       if (!upload.failedFiles().isEmpty()) {
+        if (isReplaying()) throw keptParked(AttemptPhase.UPLOAD, upload.lastFailure());
         accumulator.fail(records, failed(AttemptPhase.UPLOAD, upload.lastFailure()));
         return false;
       }
@@ -349,7 +362,14 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
             attemptId);
       }
       return true;
-    } catch (DatabricksSqlExecutor.StatementExecutionException failure) {
+    } catch (DestinationFailureException kept) {
+      throw kept;
+    } catch (StatementExecutionException failure) {
+      if (isReplaying()
+          && (phase == AttemptPhase.COPY || !DatabricksRecordRefusal.isRefusal(failure))) {
+        preserveRemoteFiles = phase == AttemptPhase.COPY;
+        throw keptParked(phase, failure);
+      }
       if (phase != AttemptPhase.VALIDATE
           || failure.state() != StatementState.FAILED
           || failure.outcomeUnknown()) {
@@ -374,6 +394,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
       throw stopped;
     } catch (Exception failure) {
       preserveRemoteFiles = phase == AttemptPhase.COPY;
+      if (isReplaying()) throw keptParked(phase, failure);
       accumulator.fail(records, failed(phase, failure));
       if (preserveRemoteFiles) {
         if (boundedHooks != null)
@@ -394,15 +415,88 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     }
 
     if (records.size() == 1) {
-      accumulator.reject(
-          records,
-          DestinationErrors.describe(
-              "COPY INTO validation rejected the record", rejection.statementCodes()));
+      rejectRefused(records, rejection, accumulator);
       return true;
+    }
+    if (isReplaying()) {
+      List<IndexedRecord> accepted = acceptedRecords(records, batchId, accumulator);
+      if (accepted.size() < records.size()) {
+        return writeAndDeliver(accepted, batchId, accumulator);
+      }
     }
     int midpoint = records.size() / 2;
     return writeAndDeliver(records.subList(0, midpoint), batchId, accumulator)
         && writeAndDeliver(records.subList(midpoint, records.size()), batchId, accumulator);
+  }
+
+  /**
+   * The records of a refused chunk the table accepts, found by validating halves without loading
+   * them. Loading each half, as a direct write does, would load it again on every replay for as
+   * long as the other one cannot be delivered.
+   */
+  private List<IndexedRecord> acceptedRecords(
+      List<IndexedRecord> records, String batchId, FlushAccumulator accumulator) {
+    int midpoint = records.size() / 2;
+    List<IndexedRecord> accepted = new ArrayList<>();
+    for (List<IndexedRecord> half :
+        List.of(records.subList(0, midpoint), records.subList(midpoint, records.size()))) {
+      Optional<StatementExecutionException> refusal = refusalOf(half, batchId);
+      if (refusal.isEmpty()) {
+        accepted.addAll(half);
+      } else if (half.size() == 1) {
+        rejectRefused(half, refusal.get(), accumulator);
+      } else {
+        accepted.addAll(acceptedRecords(half, batchId, accumulator));
+      }
+    }
+    return accepted;
+  }
+
+  private Optional<StatementExecutionException> refusalOf(
+      List<IndexedRecord> records, String batchId) {
+    String attemptId = batchId + "-" + UUID.randomUUID();
+    List<PreparedFiles> prepared = new ArrayList<>();
+    AttemptPhase phase = AttemptPhase.UPLOAD;
+    try {
+      prepared.add(writeTempFilesWithRetry(() -> writeParquet(records)));
+      UploadResult upload = uploadFilesWithRetry(prepared.getFirst().files(), attemptId, () -> {});
+      if (!upload.failedFiles().isEmpty()) {
+        throw upload.lastFailure();
+      }
+      phase = AttemptPhase.VALIDATE;
+      validateCopyIntoWithRetry(attemptId);
+      return Optional.empty();
+    } catch (StatementExecutionException failure) {
+      if (DatabricksRecordRefusal.isRefusal(failure)) {
+        return Optional.of(failure);
+      }
+      throw keptParked(phase, failure);
+    } catch (TempFileWriteException failure) {
+      throw new DestinationFailureException("Parquet generation failed", failure, List.of());
+    } catch (Exception failure) {
+      throw keptParked(phase, failure);
+    } finally {
+      cleanupPreparedFiles(prepared);
+      cleanupRemoteBatchDirectory(attemptId);
+    }
+  }
+
+  private static void rejectRefused(
+      List<IndexedRecord> records,
+      StatementExecutionException refusal,
+      FlushAccumulator accumulator) {
+    accumulator.reject(
+        records,
+        DestinationErrors.describe(
+            "COPY INTO validation rejected the record", refusal.statementCodes()));
+  }
+
+  private DestinationFailureException keptParked(AttemptPhase phase, Exception failure) {
+    DestinationFailureException kept =
+        new DestinationFailureException(failed(phase, failure), failure, List.of());
+    // The other failures were counted by the attempt
+    if (ranAndFailed(failure)) countFailedAttempt(kept);
+    return kept;
   }
 
   /** Validation loads nothing, so an operational failure is safe to retry until it succeeds. */
@@ -451,7 +545,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
         if (reloadsLoadedFiles || ranAndFailed(failure) || !keepsRetryingUntilDelivered(failure)) {
           throw failure;
         }
-        if (failure instanceof DatabricksSqlExecutor.StatementExecutionException statement) {
+        if (failure instanceof StatementExecutionException statement) {
           unfinishedStatementId = statement.state() == null ? statement.statementId() : null;
         }
         awaitRetry(round, failure);
@@ -459,8 +553,8 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     }
   }
 
-  private static boolean ranAndFailed(RuntimeException failure) {
-    return failure instanceof DatabricksSqlExecutor.StatementExecutionException statement
+  private static boolean ranAndFailed(Exception failure) {
+    return failure instanceof StatementExecutionException statement
         && statement.state() == StatementState.FAILED;
   }
 
@@ -490,7 +584,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
           case VALIDATE -> "COPY INTO validation failed";
           case COPY -> "COPY INTO delivery outcome unknown";
         };
-    if (failure instanceof DatabricksSqlExecutor.StatementExecutionException statementFailure) {
+    if (failure instanceof StatementExecutionException statementFailure) {
       return sentence + ": " + statementFailure.getMessage();
     }
     DatabricksError serviceFailure = ExceptionUtils.throwableOfType(failure, DatabricksError.class);
