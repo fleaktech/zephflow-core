@@ -144,7 +144,9 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       }
       // A source without commits has not waited for its dead letters yet
       flushDeadLetters(dlqWriter);
-    } catch (DeliveryNotConfirmedException | DeadLetterNotStoredException e) {
+    } catch (DeliveryNotConfirmedException
+        | DeadLetterNotStoredException
+        | SourceFailedException e) {
       if (!stopping.get()) {
         throw e;
       }

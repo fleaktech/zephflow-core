@@ -290,6 +290,46 @@ class SimpleSourceCommandTest {
   }
 
   @Test
+  void aFailedSourceFailsTheRunAfterClosingTheSinks() throws Exception {
+    when(mockFetcher.fetch()).thenThrow(new SourceFailedException("position refused"));
+
+    command.initialize(mockMetricClientProvider);
+    SourceFailedException failure =
+        assertThrows(
+            SourceFailedException.class,
+            () -> command.execute("testUser", mockSourceEventAcceptor));
+
+    assertEquals("position refused", failure.getMessage());
+    verify(mockSourceEventAcceptor).terminate();
+    verify(mockCommitter, never()).commitThrough(anyInt());
+  }
+
+  @Test
+  void aSourceThatFailsWhileStoppingDoesNotFailTheRun() throws Exception {
+    when(mockFetcher.fetch())
+        .thenAnswer(
+            call -> {
+              command.requestStop();
+              throw new SourceFailedException("position refused");
+            });
+
+    command.initialize(mockMetricClientProvider);
+    command.execute("testUser", mockSourceEventAcceptor);
+
+    verify(mockSourceEventAcceptor).terminate();
+  }
+
+  @Test
+  void anyOtherFetchFailureEndsTheRunWithoutFailingIt() throws Exception {
+    when(mockFetcher.fetch()).thenThrow(new IllegalStateException("the connection failed"));
+
+    command.initialize(mockMetricClientProvider);
+    command.execute("testUser", mockSourceEventAcceptor);
+
+    verify(mockSourceEventAcceptor).terminate();
+  }
+
+  @Test
   void testFetcherExhaustedStopsLoop() throws Exception {
     // Setup fetcher to signal exhausted after first fetch
     when(mockFetcher.fetch()).thenReturn(List.of());
