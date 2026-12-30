@@ -139,7 +139,8 @@ abstract class RejectedRecordDlqTestSupport {
   }
 
   /** Runs an Elasticsearch source, which never commits, over one page of documents to its end. */
-  void runSearchToEnd(List<String> documents, Map<String, String> sinkCredential, DagNode sink)
+  void runSearchToEnd(
+      List<String> documents, Map<String, String> sinkCredential, DagNode... downstream)
       throws Exception {
     String page =
         "{\"_scroll_id\":\"s\",\"hits\":{\"hits\":["
@@ -171,10 +172,11 @@ abstract class RejectedRecordDlqTestSupport {
                       "http://127.0.0.1:" + elasticsearch.getAddress().getPort(),
                       "index",
                       "events"))
-              .outputs(List.of(sink.getId()))
+              .outputs(List.of(downstream[0].getId()))
               .build();
-      CompletableFuture.supplyAsync(
-              () -> runPipeline(List.of(source, sink), sinkCredential), pipeline)
+      List<DagNode> nodes = new ArrayList<>(List.of(downstream));
+      nodes.addFirst(source);
+      CompletableFuture.supplyAsync(() -> runPipeline(nodes, sinkCredential), pipeline)
           .get(120, TimeUnit.SECONDS);
     } finally {
       elasticsearch.stop(0);
