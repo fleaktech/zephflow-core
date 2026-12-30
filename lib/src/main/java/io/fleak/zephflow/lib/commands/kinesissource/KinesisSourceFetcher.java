@@ -15,7 +15,6 @@ package io.fleak.zephflow.lib.commands.kinesissource;
 
 import static io.fleak.zephflow.lib.utils.MiscUtils.*;
 
-import io.fleak.zephflow.lib.aws.AwsClientFactory;
 import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.source.BatchCommitStrategy;
 import io.fleak.zephflow.lib.commands.source.CommitStrategy;
@@ -38,10 +37,6 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.core.SdkBytes;
-import software.amazon.awssdk.regions.Region;
-import software.amazon.awssdk.services.cloudwatch.CloudWatchAsyncClient;
-import software.amazon.awssdk.services.dynamodb.DynamoDbAsyncClient;
-import software.amazon.awssdk.services.kinesis.KinesisAsyncClient;
 import software.amazon.kinesis.common.ConfigsBuilder;
 import software.amazon.kinesis.common.InitialPositionInStream;
 import software.amazon.kinesis.common.InitialPositionInStreamExtended;
@@ -70,9 +65,10 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
   private final ArrayBlockingQueue<ShardRecord> recordQueue = new ArrayBlockingQueue<>(500);
   private final Map<String, Long> millisBehindByShard = new ConcurrentHashMap<>();
   private final AtomicReference<Scheduler> schedulerRef = new AtomicReference<>();
+  private final AtomicReference<AutoCloseable> schedulerClients = new AtomicReference<>();
   private volatile Future<?> schedulerRun;
   private final AwsCredentialsSource credentials;
-  private final Supplier<Scheduler> schedulerFactory;
+  private final Supplier<SchedulerWithClients> schedulerFactory;
   private final Duration runExitTimeout;
   private final Duration shardEndWait;
   // Set while paused: shard processors drop records instead of queueing them.
@@ -103,7 +99,7 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
     this.schedulerFactory = () -> newScheduler(config, credentials.provider());
     this.runExitTimeout = RUN_EXIT_TIMEOUT;
     this.shardEndWait = SHARD_END_WAIT;
-    schedulerRef.set(schedulerFactory.get());
+    use(schedulerFactory.get());
   }
 
   /** A fetcher whose scheduler comes from {@code schedulerFactory}, which may return null. */
@@ -125,11 +121,47 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
       Supplier<Scheduler> schedulerFactory,
       Duration runExitTimeout,
       Duration shardEndWait) {
+    this(
+        () -> new SchedulerWithClients(schedulerFactory.get(), () -> {}),
+        credentials,
+        runExitTimeout,
+        shardEndWait);
+  }
+
+  /** A fetcher whose schedulers, which may be null, come with the clients they run on. */
+  KinesisSourceFetcher(
+      Supplier<SchedulerWithClients> schedulerFactory,
+      AwsCredentialsSource credentials,
+      Duration runExitTimeout,
+      Duration shardEndWait) {
     this.credentials = credentials;
     this.schedulerFactory = schedulerFactory;
     this.runExitTimeout = runExitTimeout;
     this.shardEndWait = shardEndWait;
-    schedulerRef.set(schedulerFactory.get());
+    use(schedulerFactory.get());
+  }
+
+  /** The fetcher closes {@code clients} once {@code scheduler} has stopped. */
+  record SchedulerWithClients(Scheduler scheduler, AutoCloseable clients) {}
+
+  private void use(SchedulerWithClients built) {
+    schedulerRef.set(built.scheduler());
+    schedulerClients.set(built.clients());
+  }
+
+  private void closeSchedulerClients() throws Exception {
+    AutoCloseable clients = schedulerClients.getAndSet(null);
+    if (clients != null) {
+      clients.close();
+    }
+  }
+
+  private void closeStoppedSchedulerClients() {
+    try {
+      closeSchedulerClients();
+    } catch (Exception e) {
+      log.warn("Could not close the AWS clients of the stopped Kinesis scheduler", e);
+    }
   }
 
   /** A fetcher with no scheduler; records reach it through {@link #newShardRecordProcessor()}. */
@@ -141,30 +173,21 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
     this(() -> null, RUN_EXIT_TIMEOUT, shardEndWait);
   }
 
-  @SneakyThrows
-  private Scheduler newScheduler(
+  private SchedulerWithClients newScheduler(
       KinesisSourceDto.Config config, AwsCredentialsProvider credentialsProvider) {
-    KinesisAsyncClient kinesisClient =
-        AwsClientFactory.getKinesisAsyncClient(
-            Region.of(config.getRegionStr()), config.getKinesisEndpoint(), credentialsProvider);
+    return KinesisSchedulerClients.open(config, credentialsProvider)
+        .ownedBy(clients -> new SchedulerWithClients(newScheduler(config, clients), clients));
+  }
 
-    Region region = Region.of(config.getRegionStr());
-    DynamoDbAsyncClient dynamoClient =
-        AwsClientFactory.getDynamoDbAsyncClient(
-            region, config.getDynamoEndpoint(), credentialsProvider);
-
-    CloudWatchAsyncClient cloudWatchClient =
-        AwsClientFactory.getCloudWatchAsyncClient(
-            region, config.getCloudWatchEndpoint(), credentialsProvider);
-
+  private Scheduler newScheduler(KinesisSourceDto.Config config, KinesisSchedulerClients clients) {
     var recordProcessorFactory = new RecordProcessorFactory(this::newShardRecordProcessor);
     ConfigsBuilder configsBuilder =
         new ConfigsBuilder(
             config.getStreamName(),
             config.getApplicationName(),
-            kinesisClient,
-            dynamoClient,
-            cloudWatchClient,
+            clients.kinesis(),
+            clients.dynamo(),
+            clients.cloudWatch(),
             UUID.randomUUID().toString(),
             recordProcessorFactory);
 
@@ -420,6 +443,7 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
         scheduler.shutdown();
       }
       awaitSchedulerRunExit();
+      closeStoppedSchedulerClients();
     }
     recordQueue.clear();
     progress.next(List.of());
@@ -434,12 +458,13 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
   public void resume() {
     recordQueue.clear();
     awaitSchedulerRunExit();
+    closeStoppedSchedulerClients();
     releasing.set(false);
-    Scheduler scheduler = schedulerFactory.get();
-    if (scheduler == null) {
+    SchedulerWithClients next = schedulerFactory.get();
+    if (next.scheduler() == null) {
       return;
     }
-    schedulerRef.set(scheduler);
+    use(next);
     started.set(false);
     start();
   }
@@ -450,7 +475,8 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
   @SneakyThrows
   @Override
   public void close() throws IOException {
-    try (credentials) {
+    try (credentials;
+        AutoCloseable clients = this::closeSchedulerClients) {
       releasing.set(true);
       var scheduler = schedulerRef.get();
       if (scheduler != null) {
