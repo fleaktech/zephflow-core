@@ -488,7 +488,10 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
 
   @Override
   public final long undeliveredWrites() {
-    return deliveryTracker.neverDelivered() + rejectedWrites.size() + lostToTheDestination.get();
+    return deliveryTracker.neverDelivered()
+        + rejectedWrites.size()
+        + rejectedWhileGivingUp.size()
+        + lostToTheDestination.get();
   }
 
   public final SinkStoreForward.ReplayTarget replayTarget(

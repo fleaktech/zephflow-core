@@ -50,6 +50,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /** What the sinks still hold at the end of the input is sent before they close. */
 @Timeout(30)
@@ -334,6 +335,43 @@ class LastWritesTest {
     runner.checkLastWrites();
   }
 
+  @ParameterizedTest
+  @EnumSource(FailsBy.class)
+  void aSampledRecordTheDestinationDidNotTakeInTheFinalFlushCounts(FailsBy failsBy) {
+    NoSourceDagRunner runner =
+        runner(
+            List.of(node("sample", holder("sample")), node("sink", new FailingSink(failsBy))),
+            List.of(edge(SOURCE, "sample")),
+            List.of(edge("sample", "sink")));
+    runner.run(List.of(event("held")), USER, CONFIG);
+
+    runner.terminate();
+
+    assertEquals(List.of(), runner.takeLastRejectedInputs());
+    assertThrows(RecordsNotDeliveredException.class, runner::checkLastWrites);
+  }
+
+  @Test
+  void aRecordAWindowReleasedBeforeTheEndDoesNotCountWhenItFailsAtOnce() throws Exception {
+    FailingSink sink = new FailingSink(FailsBy.REPORTING);
+    NoSourceDagRunner runner =
+        runner(
+            List.of(
+                node("window", new WindowCountCommand("window", 20, Long.MAX_VALUE)),
+                node("sink", sink)),
+            List.of(edge(SOURCE, "window")),
+            List.of(edge("window", "sink")));
+    runner.run(List.of(event("held")), USER, CONFIG);
+
+    runner.startFlushScheduler(USER, 20);
+    assertTrue(sink.failed.await(10, TimeUnit.SECONDS));
+    // Waits for the lock, so for the end of that flush
+    runner.run(List.of(), USER, CONFIG);
+    runner.terminate();
+
+    runner.checkLastWrites();
+  }
+
   private static NoSourceDagRunner windowBefore(OperatorCommand sink) {
     return runner(
         List.of(node("window", holder("window")), node("sink", sink)),
@@ -343,6 +381,7 @@ class LastWritesTest {
 
   /** Its destination is down, and it says so while the record is written. */
   private static final class FailingSink extends CapturingSinkCommand {
+    final CountDownLatch failed = new CountDownLatch(1);
     private final FailsBy failsBy;
 
     FailingSink(FailsBy failsBy) {
@@ -356,6 +395,7 @@ class LastWritesTest {
       if (events.isEmpty()) {
         return new SinkResult(0, 0, List.of());
       }
+      failed.countDown();
       if (failsBy == FailsBy.THROWING) {
         throw new IllegalStateException("down");
       }

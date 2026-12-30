@@ -316,6 +316,15 @@ class SimpleSourceCommandLateRejectionTest {
     assertFalse(calls.contains("dlq a too large"), calls::toString);
   }
 
+  @Test
+  void aSourceThatCommitsLeavesTheLastRejectionsWhenItsInputEnds() throws Exception {
+    sink.lastRejections = List.of(0);
+
+    source(true, true, dlq(), "a").execute("user", sink);
+
+    assertFalse(calls.contains("dlq a too large"), calls::toString);
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void aStoppedSourceEndsNormallyWhateverItsSinksDidNotDeliver(boolean useDlq) throws Exception {

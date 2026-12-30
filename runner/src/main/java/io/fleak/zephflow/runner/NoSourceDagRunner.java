@@ -64,6 +64,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import lombok.Builder;
 import lombok.NonNull;
 import lombok.RequiredArgsConstructor;
@@ -692,7 +693,7 @@ public class NoSourceDagRunner {
         records = Math.max(records, sink.undeliveredWrites());
       }
       records +=
-          earlierRejections.stream()
+          Stream.concat(earlierRejections.stream(), lastRejections.stream())
               .filter(rejected -> rejected.nodeId().equals(node.getId()))
               .count();
       if (records > 0) {
