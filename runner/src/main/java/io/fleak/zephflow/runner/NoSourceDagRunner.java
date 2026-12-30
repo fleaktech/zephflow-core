@@ -142,6 +142,7 @@ public class NoSourceDagRunner {
   private final Queue<SourceEventAcceptor.RejectedInput> lastRejections =
       new ConcurrentLinkedQueue<>();
   private volatile boolean finishesWrites;
+  private volatile boolean releasesHeldRecords;
   private final DagProgram program;
   private final BoundedDefinition boundedDefinition;
   private BoundedExecution boundedExecution;
@@ -538,8 +539,11 @@ public class NoSourceDagRunner {
     @Override
     public boolean isDelivered() {
       if (!released) {
-        // Records are released under the lock, so none is on its way to a sink once it is free
-        if (heldInputs().stream().anyMatch(held::contains) || terminationDeadline.get() != null) {
+        // Records are released under the lock, so none is on its way to a sink once it is free. The
+        // last release can block on a sink, which must not hold up a source that is stopped
+        if (releasesHeldRecords
+            || heldInputs().stream().anyMatch(held::contains)
+            || terminationDeadline.get() != null) {
           return false;
         }
         written = markDelivery();
@@ -643,7 +647,16 @@ public class NoSourceDagRunner {
    */
   public Future<?> finishWrites(String callingUser) {
     finishesWrites = true;
-    return awaitOnItsOwnThread(() -> releaseHeldRecords(callingUser), sink -> true);
+    releasesHeldRecords = true;
+    return awaitOnItsOwnThread(
+        () -> {
+          try {
+            releaseHeldRecords(callingUser);
+          } finally {
+            releasesHeldRecords = false;
+          }
+        },
+        sink -> true);
   }
 
   private FutureTask<Void> awaitOnItsOwnThread(

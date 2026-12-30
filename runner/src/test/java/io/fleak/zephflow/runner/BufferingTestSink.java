@@ -14,6 +14,8 @@
 package io.fleak.zephflow.runner;
 
 import io.fleak.zephflow.api.CommandConfig;
+import io.fleak.zephflow.api.DeliveryCheck;
+import io.fleak.zephflow.api.DeliveryNotConfirmedException;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.ExecutionContext;
 import io.fleak.zephflow.api.JobContext;
@@ -52,6 +54,8 @@ class BufferingTestSink extends SimpleSinkCommand<RecordFleakData> {
   final AtomicBoolean closedWhileSending = new AtomicBoolean();
   volatile CountDownLatch destinationAnswers = new CountDownLatch(0);
   volatile boolean destinationDown;
+  volatile boolean givesUp;
+  volatile Consumer<String> beforeTaking = host -> {};
   volatile Consumer<List<String>> beforeSending = hosts -> {};
 
   /** The records taken so far, for a test that counts those still in memory. */
@@ -91,6 +95,7 @@ class BufferingTestSink extends SimpleSinkCommand<RecordFleakData> {
     return new SinkExecutionContext<>(
         new Flusher(),
         (event, ts) -> {
+          beforeTaking.accept(host(event));
           taken.add(new WeakReference<>(event));
           return event;
         },
@@ -106,10 +111,32 @@ class BufferingTestSink extends SimpleSinkCommand<RecordFleakData> {
     long alive;
     int attempts = 0;
     do {
-      System.gc();
-      alive = records.stream().filter(record -> record.get() != null).count();
-    } while (alive > expected && ++attempts < 20);
+      alive = inMemoryAfterOneCollection(records);
+    } while (alive > expected && ++attempts < 50);
     return alive;
+  }
+
+  static long inMemoryAfterOneCollection(Collection<WeakReference<RecordFleakData>> records) {
+    System.gc();
+    return records.stream().filter(record -> record.get() != null).count();
+  }
+
+  @Override
+  public DeliveryCheck markDelivery() throws Exception {
+    if (!givesUp) {
+      return super.markDelivery();
+    }
+    return new DeliveryCheck() {
+      @Override
+      public boolean isDelivered() {
+        return false;
+      }
+
+      @Override
+      public void awaitDelivered() {
+        throw new DeliveryNotConfirmedException("sink", new IllegalStateException("given up"));
+      }
+    };
   }
 
   private static String host(RecordFleakData event) {

@@ -154,6 +154,21 @@ class SampledRecordRejectionTest {
         () -> runner.run(List.of(event("completes")), USER, CONFIG));
   }
 
+  /** A failure then may come from the termination, so it is no reason to dead-letter the record. */
+  @Test
+  void aReleasedRecordThatFailsAtOnceDuringTerminationIsNotReported() {
+    NoSourceDagRunner runner =
+        fileSourceRunner(true, List.of(keepsFirst(2)), new BufferingTestSink(1, TOO_LARGE));
+    runner.run(List.of(event(TOO_LARGE)), USER, CONFIG);
+    runner.prepareForTermination(Instant.now().plusSeconds(60));
+
+    assertThrows(
+        PipelineTerminatedException.class,
+        () -> runner.run(List.of(event("completes")), USER, CONFIG));
+
+    assertTrue(runner.takeKnownRejectedInputs().isEmpty());
+  }
+
   @Test
   void anInputIsHandledOnceItsHeldRecordIsReleased() throws Exception {
     NoSourceDagRunner runner = runner(false, List.of(keepsFirst(2)));
@@ -286,13 +301,17 @@ class SampledRecordRejectionTest {
     for (int i = 0; i < 20; i++) {
       checks.add(holdAndRelease(runner, held));
     }
-    System.gc();
-    // The nodes' maps let go of collected records when they are used again
-    for (int i = 0; i < 100; i++) {
-      holdAndRelease(runner, new ArrayList<>());
-    }
+    long inMemory;
+    int attempts = 0;
+    do {
+      inMemory = BufferingTestSink.inMemoryAfterOneCollection(held);
+      // The nodes' maps let go of collected records when they are used again
+      for (int i = 0; i < 100; i++) {
+        holdAndRelease(runner, new ArrayList<>());
+      }
+    } while (inMemory > 0 && ++attempts < 50);
 
-    assertEquals(0, BufferingTestSink.inMemory(held, 0));
+    assertEquals(0, inMemory);
     assertTrue(checks.stream().allMatch(DeliveryCheck::isDelivered));
   }
 

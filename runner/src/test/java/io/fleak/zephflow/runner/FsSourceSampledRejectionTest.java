@@ -514,28 +514,105 @@ class FsSourceSampledRejectionTest {
     file(3, "c");
     sink = new BufferingTestSink(SENDS_AT_ONCE, REJECTED);
     List<String> whilePaused = new CopyOnWriteArrayList<>();
-    beforeSending(
-        "pause",
-        () -> {
-          source.requestPause();
-          Thread.ofPlatform()
-              .daemon()
-              .start(
-                  () -> {
-                    while (!source.isPaused()) {
-                      Thread.onSpinWait();
-                    }
-                    whilePaused.add("paused");
-                    whilePaused.addAll(events);
-                    source.requestResume();
-                  });
-        });
+    beforeSending("pause", () -> pauseAndNoteWhatIsRead(whilePaused));
 
     run(List.of(HOLDS_REJECTED));
 
     assertEquals(List.of("paused", "read f_2.jsonl"), whilePaused);
     assertDeadLetters("1/" + REJECTED);
     assertRead(1, 2, 3);
+  }
+
+  @Test
+  void aPauseWaitsForTheBufferedRecordsOfTheFilesRead() throws Exception {
+    file(1, REJECTED);
+    file(2, "c", "pause");
+    file(3, "d");
+    sink = new BufferingTestSink(BUFFERS);
+    List<String> whilePaused = new CopyOnWriteArrayList<>();
+    sink.beforeTaking =
+        host -> {
+          if (host.equals("pause")) pauseAndNoteWhatIsRead(whilePaused);
+        };
+
+    run(List.of(HOLDS_REJECTED));
+
+    assertEquals(List.of("paused", "read f_2.jsonl"), whilePaused);
+    assertRead(1, 2, 3);
+  }
+
+  @Test
+  void aSinkThatGivesUpOnTheLastWritesWithoutAStopFailsTheRun() throws Exception {
+    file(1, REJECTED);
+    file(2, "b");
+    sink = new BufferingTestSink(SENDS_AT_ONCE);
+    beforeSending(REJECTED, () -> sink.givesUp = true);
+
+    assertThrows(Exception.class, () -> run(List.of(HOLDS_REJECTED)));
+
+    assertRead(2);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void aStopWaitsAShortTimeForTheLastWrites(boolean answersInTime) throws Exception {
+    file(1, REJECTED);
+    file(2, "b");
+    sink = new BufferingTestSink(SENDS_AT_ONCE);
+    beforeSending(
+        REJECTED,
+        () -> {
+          source.requestStop();
+          try {
+            Thread.sleep(answersInTime ? 1_000 : 6_000);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+        });
+
+    run(List.of(HOLDS_REJECTED));
+
+    if (answersInTime) {
+      assertRead(1, 2);
+    } else {
+      assertRead(2);
+    }
+  }
+
+  @Test
+  void allOfManyLateRejectionsAreDeadLettered() throws Exception {
+    file(1, manyLateRejections());
+    sink = new BufferingTestSink(2500, REJECTED);
+
+    run(List.of(sample("$.host == 'none'", 3)));
+
+    assertEquals(1_200, deadLetters.size());
+    assertRead(1);
+  }
+
+  /** The limit bounds the memory, so what is over it is dead-lettered although it is read again. */
+  @Test
+  void aFileThatFailsHasOnlyTheRejectionsOverTheLimitDeadLettered() throws Exception {
+    String[] hosts = Arrays.copyOf(manyLateRejections(), 5_600);
+    Arrays.fill(hosts, 3_000, 5_600, "a");
+    hosts[5_500] = REJECTED;
+    file(1, hosts);
+    file(2, "c");
+    sink = new BufferingTestSink(2500, REJECTED);
+
+    run(List.of(sample("$.host == 'none'", 3)));
+
+    assertEquals(200, deadLetters.size());
+    assertRead(2);
+  }
+
+  /** 1,200 in the first two batches of 1,000; the third one causes the write. */
+  private static String[] manyLateRejections() {
+    String[] hosts = new String[3_000];
+    Arrays.fill(hosts, "a");
+    Arrays.fill(hosts, 0, 600, REJECTED);
+    Arrays.fill(hosts, 1_000, 1_600, REJECTED);
+    return hosts;
   }
 
   /** As before: the source reads a file again when a sink rejects one of its records at once. */
@@ -589,6 +666,21 @@ class FsSourceSampledRejectionTest {
 
   private static Map<String, Object> sample(String condition, int rate) {
     return Map.of("rules", List.of(Map.of("condition", condition, "sampleRate", rate)));
+  }
+
+  private void pauseAndNoteWhatIsRead(List<String> whilePaused) {
+    source.requestPause();
+    Thread.ofPlatform()
+        .daemon()
+        .start(
+            () -> {
+              while (!source.isPaused()) {
+                Thread.onSpinWait();
+              }
+              whilePaused.add("paused");
+              whilePaused.addAll(events);
+              source.requestResume();
+            });
   }
 
   private void beforeSending(String host, Runnable action) {
