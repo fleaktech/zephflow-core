@@ -35,7 +35,8 @@ class AwsClientFactoryTest {
   @Test
   void createS3Client_nullS3EndpointOverride() {
     try (S3Client s3Client =
-        new AwsClientFactory().createS3Client(Region.US_EAST_1.toString(), null, null)) {
+        new AwsClientFactory()
+            .s3Client(Region.US_EAST_1.toString(), AwsCredentialsSource.processIdentity(), null)) {
       // should not hit NPE
       System.out.println(s3Client);
     }
@@ -49,7 +50,11 @@ class AwsClientFactoryTest {
     Optional<URI> endpointOverride;
     try (BoundedLogCapture capture = new BoundedLogCapture(AwsClientFactory.class);
         S3Client s3Client =
-            new AwsClientFactory().createS3Client(Region.US_EAST_1.toString(), null, endpoint)) {
+            new AwsClientFactory()
+                .s3Client(
+                    Region.US_EAST_1.toString(),
+                    AwsCredentialsSource.processIdentity(),
+                    endpoint)) {
       messages =
           capture.events().stream().map(event -> event.getMessage().getFormattedMessage()).toList();
       endpointOverride = s3Client.serviceClientConfiguration().endpointOverride();
@@ -79,7 +84,10 @@ class AwsClientFactoryTest {
                     factory.createS3TransferResources(
                         "us-east-1", USERNAME_PASSWORD_CREDENTIAL, endpoint)),
             failureMessages(
-                () -> S3Backend.client(new S3BackendConfig("us-east-1", null, null, endpoint)))));
+                () ->
+                    S3Backend.client(
+                        new S3BackendConfig("us-east-1", null, endpoint),
+                        AwsCredentialsSource.processIdentity()))));
   }
 
   private static List<String> failureMessages(Executable creation) {

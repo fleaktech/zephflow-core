@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.source.SourceBacklog;
 import java.time.Duration;
 import java.util.Map;
@@ -48,7 +49,9 @@ class SqsSourceFetcherBacklogTest {
             ReceiveMessageResponse.builder()
                 .messages(Message.builder().body("{}").messageId("m").receiptHandle("r").build())
                 .build());
-    fetcher = new SqsSourceFetcher(sqsClient, QUEUE_URL, 10, 20, 30, nanos::get);
+    fetcher =
+        new SqsSourceFetcher(
+            sqsClient, AwsCredentialsSource.processIdentity(), QUEUE_URL, 10, 20, 30, nanos::get);
   }
 
   @Test

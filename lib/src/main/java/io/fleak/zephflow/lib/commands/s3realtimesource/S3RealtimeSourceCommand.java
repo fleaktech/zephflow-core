@@ -19,11 +19,12 @@ import io.fleak.zephflow.api.*;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.source.*;
-import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
@@ -58,20 +59,45 @@ public class S3RealtimeSourceCommand extends SimpleSourceCommand<S3EventMessage>
       String nodeId) {
     S3RealtimeSourceDto.Config config = (S3RealtimeSourceDto.Config) commandConfig;
 
-    UsernamePasswordCredential sqsCredential =
-        resolveCredential(jobContext, config.getCredentialId());
-    String s3CredentialId =
-        StringUtils.trimToNull(config.getS3CredentialId()) != null
-            ? config.getS3CredentialId()
-            : config.getCredentialId();
-    UsernamePasswordCredential s3Credential = resolveCredential(jobContext, s3CredentialId);
+    boolean oneCredential =
+        StringUtils.trimToNull(config.getS3CredentialId()) == null
+            || config.getS3CredentialId().equals(config.getCredentialId());
+    return credentialsSource(jobContext, config, config.getCredentialId())
+        .ownedBy(
+            sqsCredentials ->
+                (oneCredential
+                        ? sqsCredentials
+                        : credentialsSource(jobContext, config, config.getS3CredentialId()))
+                    .ownedBy(
+                        s3Credentials ->
+                            createExecutionContext(
+                                metricClientProvider,
+                                jobContext,
+                                config,
+                                nodeId,
+                                sqsCredentials,
+                                s3Credentials)));
+  }
 
-    SqsClient sqsClient = awsClientFactory.createSqsClient(config.getRegionStr(), sqsCredential);
+  private AwsCredentialsSource credentialsSource(
+      JobContext jobContext, S3RealtimeSourceDto.Config config, String credentialId) {
+    return awsClientFactory.credentialsSource(
+        lookupAwsCredentialOpt(jobContext, credentialId, config.getCredentialRequired())
+            .orElse(null));
+  }
+
+  private ExecutionContext createExecutionContext(
+      MetricClientProvider metricClientProvider,
+      JobContext jobContext,
+      S3RealtimeSourceDto.Config config,
+      String nodeId,
+      AwsCredentialsSource sqsCredentials,
+      AwsCredentialsSource s3Credentials) {
+    SqsClient sqsClient = awsClientFactory.sqsClient(config.getRegionStr(), sqsCredentials);
     S3RegionalClientProvider s3Clients =
         new S3RegionalClientProvider(
             region ->
-                awsClientFactory.createS3Client(
-                    region, s3Credential, config.getS3EndpointOverride()));
+                awsClientFactory.s3Client(region, s3Credentials, config.getS3EndpointOverride()));
 
     Map<String, String> metricTags =
         basicCommandMetricTags(jobContext.getMetricTags(), commandName(), nodeId);
@@ -121,6 +147,7 @@ public class S3RealtimeSourceCommand extends SimpleSourceCommand<S3EventMessage>
         new S3RealtimeSourceFetcher(
             sqsClient,
             s3Clients,
+            List.of(sqsCredentials, s3Credentials),
             config.getQueueUrl(),
             orDefault(
                 config.getMaxNumberOfMessages(),
@@ -145,13 +172,6 @@ public class S3RealtimeSourceCommand extends SimpleSourceCommand<S3EventMessage>
         inputEventCounter,
         deserializeFailureCounter,
         dlqWriter);
-  }
-
-  private UsernamePasswordCredential resolveCredential(JobContext jobContext, String credentialId) {
-    if (StringUtils.trimToNull(credentialId) == null) {
-      return null;
-    }
-    return lookupUsernamePasswordCredentialOpt(jobContext, credentialId).orElse(null);
   }
 
   private static int orDefault(Integer value, int defaultValue) {

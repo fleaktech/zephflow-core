@@ -56,7 +56,7 @@ public class S3SinkConfigValidator implements ConfigValidator {
               + ".");
     }
     if (enforceCredentials(jobContext)) {
-      lookupUsernamePasswordCredential(jobContext, config.getCredentialId());
+      checkAwsCredential(jobContext, config.getCredentialId());
     }
 
     if (!config.isBatching()) {

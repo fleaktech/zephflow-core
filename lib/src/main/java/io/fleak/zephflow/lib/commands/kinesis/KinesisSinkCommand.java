@@ -23,20 +23,17 @@ import io.fleak.zephflow.lib.commands.JsonConfigParser;
 import io.fleak.zephflow.lib.commands.sink.PassThroughMessagePreProcessor;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
-import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import io.fleak.zephflow.lib.pathselect.PathExpression;
 import io.fleak.zephflow.lib.serdes.encode.EncodingCompiler;
 import io.fleak.zephflow.lib.serdes.encode.RecordEncoder;
-import java.util.Optional;
 import org.apache.commons.lang3.StringUtils;
-import software.amazon.awssdk.services.kinesis.KinesisClient;
 
 public class KinesisSinkCommand extends SimpleSinkCommand<RecordFleakData> {
   private static final int KINESIS_SINK_BATCH_SIZE = 100;
 
   private final AwsClientFactory awsClientFactory;
 
-  protected KinesisSinkCommand(
+  public KinesisSinkCommand(
       String nodeId,
       JobContext jobContext,
       JsonConfigParser<KinesisSinkDto.Config> configParser,
@@ -72,21 +69,24 @@ public class KinesisSinkCommand extends SimpleSinkCommand<RecordFleakData> {
 
   private SimpleSinkCommand.Flusher<RecordFleakData> createKinesisFlusher(
       KinesisSinkDto.Config config, JobContext jobContext) {
-    Optional<UsernamePasswordCredential> usernamePasswordCredentialOpt =
-        lookupUsernamePasswordCredentialOpt(jobContext, config.getCredentialId());
+    PathExpression partitionKeyPathExpression =
+        StringUtils.trimToNull(config.getPartitionKeyFieldExpressionStr()) == null
+            ? null
+            : PathExpression.fromString(config.getPartitionKeyFieldExpressionStr());
 
-    KinesisClient kinesisClient =
-        awsClientFactory.createKinesisClient(
-            config.getRegionStr(), usernamePasswordCredentialOpt.orElse(null));
-
-    PathExpression partitionKeyPathExpression = null;
-    if (StringUtils.trimToNull(config.getPartitionKeyFieldExpressionStr()) != null) {
-      partitionKeyPathExpression =
-          PathExpression.fromString(config.getPartitionKeyFieldExpressionStr());
-    }
-
-    return new KinesisFlusher(
-        kinesisClient, config.getStreamName(), partitionKeyPathExpression, recordEncoder(config));
+    return awsClientFactory
+        .credentialsSource(
+            lookupAwsCredentialOpt(
+                    jobContext, config.getCredentialId(), config.getCredentialRequired())
+                .orElse(null))
+        .ownedBy(
+            credentials ->
+                new KinesisFlusher(
+                    awsClientFactory.kinesisClient(config.getRegionStr(), credentials),
+                    credentials,
+                    config.getStreamName(),
+                    partitionKeyPathExpression,
+                    recordEncoder(config)));
   }
 
   private static RecordEncoder recordEncoder(KinesisSinkDto.Config config) {

@@ -16,6 +16,7 @@ package io.fleak.zephflow.lib.commands.kinesissource;
 import static io.fleak.zephflow.lib.utils.MiscUtils.*;
 
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.source.BatchCommitStrategy;
 import io.fleak.zephflow.lib.commands.source.CommitStrategy;
 import io.fleak.zephflow.lib.commands.source.FetchProgress;
@@ -70,6 +71,7 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
   private final Map<String, Long> millisBehindByShard = new ConcurrentHashMap<>();
   private final AtomicReference<Scheduler> schedulerRef = new AtomicReference<>();
   private volatile Future<?> schedulerRun;
+  private final AwsCredentialsSource credentials;
   private final Supplier<Scheduler> schedulerFactory;
   private final Duration runExitTimeout;
   private final Duration shardEndWait;
@@ -94,9 +96,11 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
             return thread;
           });
 
+  /** The fetcher closes {@code credentials} when it closes. */
   public KinesisSourceFetcher(
-      @NonNull KinesisSourceDto.Config config, AwsCredentialsProvider credentialsProvider) {
-    this.schedulerFactory = () -> newScheduler(config, credentialsProvider);
+      @NonNull KinesisSourceDto.Config config, AwsCredentialsSource credentials) {
+    this.credentials = credentials;
+    this.schedulerFactory = () -> newScheduler(config, credentials.provider());
     this.runExitTimeout = RUN_EXIT_TIMEOUT;
     this.shardEndWait = SHARD_END_WAIT;
     schedulerRef.set(schedulerFactory.get());
@@ -113,6 +117,15 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
 
   KinesisSourceFetcher(
       Supplier<Scheduler> schedulerFactory, Duration runExitTimeout, Duration shardEndWait) {
+    this(AwsCredentialsSource.processIdentity(), schedulerFactory, runExitTimeout, shardEndWait);
+  }
+
+  KinesisSourceFetcher(
+      AwsCredentialsSource credentials,
+      Supplier<Scheduler> schedulerFactory,
+      Duration runExitTimeout,
+      Duration shardEndWait) {
+    this.credentials = credentials;
     this.schedulerFactory = schedulerFactory;
     this.runExitTimeout = runExitTimeout;
     this.shardEndWait = shardEndWait;
@@ -448,6 +461,7 @@ public class KinesisSourceFetcher implements Fetcher<SerializedEvent> {
       EXECUTOR.shutdownNow();
     }
     started.set(false);
+    credentials.close();
   }
 
   public static class RecordProcessorFactory implements ShardRecordProcessorFactory {

@@ -14,7 +14,12 @@
 package io.fleak.zephflow.lib.commands.fssource.backend.s3;
 
 import io.fleak.zephflow.lib.commands.fssource.api.FsBackendConfig;
+import io.fleak.zephflow.lib.credentials.AwsCredential;
+import javax.annotation.Nullable;
 
+/**
+ * @param credential null to sign with the identity of the process
+ */
 public record S3BackendConfig(
-    String region, String accessKeyId, String secretAccessKey, String s3EndpointOverride)
+    String region, @Nullable AwsCredential credential, String s3EndpointOverride)
     implements FsBackendConfig {}

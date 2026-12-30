@@ -18,6 +18,7 @@ import io.fleak.zephflow.api.execution.EffectOutcome;
 import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.execution.ExecutionStoppedException;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.aws.AwsErrors;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
 import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
@@ -47,16 +48,19 @@ public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData
   private static final String PUT_FAILED = "Kinesis put failed";
 
   final KinesisClient kinesisClient;
+  private final AwsCredentialsSource credentials;
   final String streamName;
   final PathExpression partitionKeyPathExpression;
   final RecordEncoder recordEncoder;
 
   public KinesisFlusher(
       KinesisClient kinesisClient,
+      AwsCredentialsSource credentials,
       String streamName,
       @Nullable PathExpression partitionKeyPathExpression,
       RecordEncoder recordEncoder) {
     this.kinesisClient = kinesisClient;
+    this.credentials = credentials;
     this.streamName = streamName;
     this.partitionKeyPathExpression = partitionKeyPathExpression;
     this.recordEncoder = recordEncoder;
@@ -316,6 +320,10 @@ public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData
 
   @Override
   public void close() {
-    kinesisClient.close();
+    try {
+      kinesisClient.close();
+    } finally {
+      credentials.close();
+    }
   }
 }

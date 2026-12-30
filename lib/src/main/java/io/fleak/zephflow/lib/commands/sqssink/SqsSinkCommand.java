@@ -20,19 +20,16 @@ import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
-import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import io.fleak.zephflow.lib.pathselect.PathExpression;
 import io.fleak.zephflow.lib.serdes.encode.EncodingCompiler;
 import io.fleak.zephflow.lib.serdes.encode.RecordEncoder;
-import java.util.Optional;
 import org.apache.commons.lang3.StringUtils;
-import software.amazon.awssdk.services.sqs.SqsClient;
 
 public class SqsSinkCommand extends SimpleSinkCommand<SqsOutboundMessage> {
 
   private final AwsClientFactory awsClientFactory;
 
-  protected SqsSinkCommand(
+  public SqsSinkCommand(
       String nodeId,
       JobContext jobContext,
       ConfigParser configParser,
@@ -73,13 +70,17 @@ public class SqsSinkCommand extends SimpleSinkCommand<SqsOutboundMessage> {
 
   private SimpleSinkCommand.Flusher<SqsOutboundMessage> createSqsFlusher(
       SqsSinkDto.Config config, JobContext jobContext) {
-    Optional<UsernamePasswordCredential> credentialOpt =
-        lookupUsernamePasswordCredentialOpt(jobContext, config.getCredentialId());
-
-    SqsClient sqsClient =
-        awsClientFactory.createSqsClient(config.getRegionStr(), credentialOpt.orElse(null));
-
-    return new SqsSinkFlusher(sqsClient, config.getQueueUrl());
+    return awsClientFactory
+        .credentialsSource(
+            lookupAwsCredentialOpt(
+                    jobContext, config.getCredentialId(), config.getCredentialRequired())
+                .orElse(null))
+        .ownedBy(
+            credentials ->
+                new SqsSinkFlusher(
+                    awsClientFactory.sqsClient(config.getRegionStr(), credentials),
+                    credentials,
+                    config.getQueueUrl()));
   }
 
   private SimpleSinkCommand.SinkMessagePreProcessor<SqsOutboundMessage> createMessagePreProcessor(

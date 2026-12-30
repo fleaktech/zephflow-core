@@ -22,6 +22,7 @@ import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.execution.ExecutionStoppedException;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.api.structure.StringPrimitiveFleakData;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
 import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
@@ -59,7 +60,12 @@ class KinesisFlusherTest {
     serializer = SinkEncoding.JSON_OBJECT;
 
     flusher =
-        new KinesisFlusher(kinesisClient, STREAM_NAME, partitionKeyPathExpression, serializer);
+        new KinesisFlusher(
+            kinesisClient,
+            AwsCredentialsSource.processIdentity(),
+            STREAM_NAME,
+            partitionKeyPathExpression,
+            serializer);
   }
 
   @Test
@@ -292,7 +298,9 @@ class KinesisFlusherTest {
                         .errorMessage("internal failure")
                         .build())
                 .build());
-    KinesisFlusher kinesis = new KinesisFlusher(kinesisClient, STREAM_NAME, null, encoder);
+    KinesisFlusher kinesis =
+        new KinesisFlusher(
+            kinesisClient, AwsCredentialsSource.processIdentity(), STREAM_NAME, null, encoder);
 
     SimpleSinkCommand.FlushResult result = kinesis.flush(events(event("a"), event("b")), Map.of());
 
@@ -340,7 +348,13 @@ class KinesisFlusherTest {
         .thenThrow(new IllegalArgumentException("bad data"))
         .thenReturn(new byte[] {1, 2, 3})
         .thenReturn(new byte[] {4, 5});
-    var bounded = new KinesisFlusher(kinesisClient, STREAM_NAME, null, failingSerializer);
+    var bounded =
+        new KinesisFlusher(
+            kinesisClient,
+            AwsCredentialsSource.processIdentity(),
+            STREAM_NAME,
+            null,
+            failingSerializer);
     var malformed = event("bad");
     var accepted = event("accepted");
     var rejected = event("rejected");
