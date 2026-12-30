@@ -15,6 +15,8 @@ package io.fleak.zephflow.api;
 
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
 import java.util.function.Consumer;
 
 /**
@@ -50,6 +52,25 @@ public interface SourceEventAcceptor extends Consumer<List<RecordFleakData>> {
    */
   default List<RejectedInput> takeRejectedInputs() {
     return List.of();
+  }
+
+  /**
+   * As {@link #takeRejectedInputs}, for a source with no commit to hold back: the rejections known
+   * so far, also once the sinks are closed.
+   */
+  default List<RejectedInput> takeKnownRejectedInputs() {
+    return takeRejectedInputs();
+  }
+
+  /**
+   * Called once the source hands over no more records, while rejected ones can still be
+   * dead-lettered. Starts sending what the sinks still hold and returns without waiting; {@link
+   * #terminate} waits for what is still being written, as for any write.
+   *
+   * @return done once every sink has delivered or rejected what it was given
+   */
+  default Future<?> finishWrites() {
+    return CompletableFuture.completedFuture(null);
   }
 
   /**

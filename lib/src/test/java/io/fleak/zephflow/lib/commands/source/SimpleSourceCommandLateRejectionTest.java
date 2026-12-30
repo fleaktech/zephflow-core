@@ -15,12 +15,16 @@ package io.fleak.zephflow.lib.commands.source;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 import io.fleak.zephflow.api.SourceCommand.SourceType;
 import io.fleak.zephflow.api.SourceEventAcceptor;
@@ -33,8 +37,9 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
@@ -46,6 +51,8 @@ class SimpleSourceCommandLateRejectionTest {
 
   private final List<String> calls = new CopyOnWriteArrayList<>();
   private final LateSink sink = new LateSink();
+  private Duration lastWritesTimeout = Duration.ofMillis(200);
+  private RuntimeException fetchFailure;
 
   @Test
   void aRejectionThatArrivesWhileInputIsIdleIsDeadLetteredBeforeTheNextRecord() throws Exception {
@@ -69,7 +76,8 @@ class SimpleSourceCommandLateRejectionTest {
     source(true, dlq(), "a", "b", "c").execute("user", sink);
 
     assertEquals(
-        List.of("confirm", "dlq b too large", "dlq flush"), beforeTerminate().subList(0, 3));
+        List.of("dlq flush", "finish writes", "dlq b too large", "dlq flush"),
+        beforeTerminate().subList(0, 4));
   }
 
   @Test
@@ -87,15 +95,67 @@ class SimpleSourceCommandLateRejectionTest {
 
   @Test
   void aDestinationThatNeverAnswersDoesNotHoldUpTheEnd() throws Exception {
-    sink.neverConfirms = true;
-    sink.accepts = record -> sink.reject(0);
+    sink.lastWrites = new CompletableFuture<>();
+    sink.onFinishWrites = () -> sink.reject(0);
 
-    long started = System.nanoTime();
     source(true, dlq(), "a").execute("user", sink);
 
-    Duration took = Duration.ofNanos(System.nanoTime() - started);
-    assertTrue(took.compareTo(Duration.ofSeconds(20)) < 0, took::toString);
     assertTrue(beforeTerminate().contains("dlq a too large"), calls::toString);
+  }
+
+  @Test
+  void whatIsKnownIsStoredBeforeTheWaitAndAStopEndsTheWait() throws Exception {
+    lastWritesTimeout = Duration.ofMinutes(5);
+    sink.lastWrites = new CompletableFuture<>();
+    sink.accepts = records -> sink.reject(0);
+    SimpleSourceCommand<String> source = source(false, dlq(), "a");
+    Thread loop = Thread.ofPlatform().start(() -> source.execute("user", sink));
+    await(() -> sink.accepted.size() == 1);
+
+    long stopped = System.nanoTime();
+    source.requestStop();
+    loop.join();
+
+    Duration took = Duration.ofNanos(System.nanoTime() - stopped);
+    assertTrue(took.compareTo(Duration.ofSeconds(7)) < 0, took::toString);
+    assertTrue(calls.indexOf("dlq a too large") < calls.indexOf("finish writes"), calls::toString);
+  }
+
+  @Test
+  void aWriteThatFailedDoesNotKeepTheRejectionsOfTheOtherSinksFromTheDlq() throws Exception {
+    sink.lastWrites = CompletableFuture.failedFuture(new IllegalStateException("not delivered"));
+    sink.rejectOnConfirmation = List.of(0);
+
+    source(true, dlq(), "a").execute("user", sink);
+
+    assertTrue(beforeTerminate().contains("dlq a too large"), calls::toString);
+  }
+
+  @Test
+  void aFailedFetchStillDeadLettersTheLastRejectionsAndKeepsItsError() throws Exception {
+    sink.rejectOnConfirmation = List.of(0);
+    fetchFailure = new IllegalStateException("search expired");
+    DlqWriter dlq = dlq();
+    SimpleSourceCommand<String> source = source(false, dlq, "a");
+
+    assertSame(
+        fetchFailure,
+        assertThrows(IllegalStateException.class, () -> source.execute("user", sink)));
+
+    assertTrue(beforeTerminate().contains("dlq a too large"), calls::toString);
+    verify(dlq).limitRetries(DlqWriter.BATCH_RUN_RETRY_LIMIT);
+  }
+
+  @Test
+  void aDlqThatFailsAfterAFailedFetchDoesNotHideTheFetchError() throws Exception {
+    fetchFailure = new IllegalStateException("search expired");
+    DlqWriter dlq = mock(DlqWriter.class);
+    doThrow(new IllegalStateException("dlq is down")).when(dlq).flush();
+    SimpleSourceCommand<String> source = source(false, dlq, "a");
+
+    assertSame(
+        fetchFailure,
+        assertThrows(IllegalStateException.class, () -> source.execute("user", sink)));
   }
 
   @Test
@@ -124,14 +184,17 @@ class SimpleSourceCommandLateRejectionTest {
   }
 
   /** Fetches the records together, then finds no more. */
-  private static SimpleSourceCommand<String> source(
-      boolean finite, DlqWriter dlqWriter, String... records) throws Exception {
+  private SimpleSourceCommand<String> source(boolean finite, DlqWriter dlqWriter, String... records)
+      throws Exception {
     Fetcher<String> fetcher =
         new Fetcher<>() {
           private boolean fetched;
 
           @Override
           public List<String> fetch() {
+            if (fetched && fetchFailure != null) {
+              throw fetchFailure;
+            }
             List<String> batch = fetched ? List.of() : List.of(records);
             fetched = true;
             return batch;
@@ -160,7 +223,8 @@ class SimpleSourceCommandLateRejectionTest {
         converter,
         text -> new SerializedEvent(null, text.getBytes(StandardCharsets.UTF_8), null),
         dlqWriter,
-        finite ? SourceType.BATCH : SourceType.STREAMING);
+        finite ? SourceType.BATCH : SourceType.STREAMING,
+        lastWritesTimeout);
   }
 
   private static void await(BooleanSupplier condition) throws InterruptedException {
@@ -175,7 +239,8 @@ class SimpleSourceCommandLateRejectionTest {
     final List<List<RecordFleakData>> accepted = new CopyOnWriteArrayList<>();
     private final List<RejectedInput> rejected = new ArrayList<>();
     volatile List<Integer> rejectOnConfirmation = List.of();
-    volatile boolean neverConfirms;
+    volatile CompletableFuture<Void> lastWrites = CompletableFuture.completedFuture(null);
+    volatile Runnable onFinishWrites = () -> {};
     volatile Consumer<List<RecordFleakData>> accepts = records -> {};
 
     synchronized void reject(int index) {
@@ -190,17 +255,12 @@ class SimpleSourceCommandLateRejectionTest {
     }
 
     @Override
-    public void beforeCommit() {
-      calls.add("confirm");
-      if (neverConfirms) {
-        try {
-          new CountDownLatch(1).await();
-        } catch (InterruptedException e) {
-          return;
-        }
-      }
+    public Future<?> finishWrites() {
+      calls.add("finish writes");
+      onFinishWrites.run();
       rejectOnConfirmation.forEach(this::reject);
       rejectOnConfirmation = List.of();
+      return lastWrites;
     }
 
     @Override

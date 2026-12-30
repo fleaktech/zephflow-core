@@ -26,6 +26,7 @@ import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.function.IntPredicate;
@@ -115,6 +116,16 @@ public final class SourceLoopHarness {
       RawDataEncoder<T> encoder,
       DlqWriter dlqWriter,
       SourceCommand.SourceType sourceType) {
+    return source(fetcher, converter, encoder, dlqWriter, sourceType, Duration.ofSeconds(10));
+  }
+
+  static <T> SimpleSourceCommand<T> source(
+      Fetcher<T> fetcher,
+      RawDataConverter<T> converter,
+      RawDataEncoder<T> encoder,
+      DlqWriter dlqWriter,
+      SourceCommand.SourceType sourceType,
+      Duration lastWritesTimeout) {
     SourceExecutionContext<T> context =
         new SourceExecutionContext<>(
             fetcher, converter, encoder, mock(), mock(), mock(), dlqWriter);
@@ -122,6 +133,11 @@ public final class SourceLoopHarness {
     when(parser.parseConfig(CONFIG)).thenReturn(mock(CommandConfig.class));
     SimpleSourceCommand<T> source =
         new SimpleSourceCommand<>("source", mock(JobContext.class), parser, mock()) {
+          @Override
+          Duration lastWritesTimeout() {
+            return lastWritesTimeout;
+          }
+
           @Override
           public SourceType sourceType() {
             return sourceType;

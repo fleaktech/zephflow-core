@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.commands.source;
 
 import static io.fleak.zephflow.lib.utils.MiscUtils.threadSleep;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.fleak.zephflow.api.*;
 import io.fleak.zephflow.api.execution.RunObserver;
 import io.fleak.zephflow.api.structure.RecordFleakData;
@@ -28,7 +29,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.FutureTask;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -45,6 +46,8 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
   private static final int SLEEP_INC = 100;
   private static final int SLEEP_MAX = 2000;
   private static final Duration LAST_WRITES_TIMEOUT = Duration.ofSeconds(10);
+  // The shutdown hook closes the sinks 8 seconds after the stop
+  private static final Duration LAST_WRITES_TIMEOUT_AT_STOP = Duration.ofSeconds(3);
 
   private final AtomicBoolean finished = new AtomicBoolean();
   // Set only by requestStop() and terminate(); finished is also set when the fetcher is exhausted.
@@ -103,6 +106,14 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         batchEmitting
             ? () -> finishEmittedBatches(emittedBatches, sourceEventAcceptor, dlqWriter)
             : () -> deadLetterRejectedInputs(sourceEventAcceptor, dlqWriter, encoder);
+    // Where no commit follows
+    Runnable deadLetterKnownRejections =
+        () -> {
+          if (dlqWriter == null) return;
+          var rejected = sourceEventAcceptor.takeKnownRejectedInputs();
+          if (batchEmitting) emittedBatches.finish(rejected);
+          else unconfirmedInputs.deadLetter(rejected, dlqWriter, encoder);
+        };
     try {
       rawDataSampler.open();
       recordSampler.open();
@@ -115,7 +126,15 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
           continue;
         }
         // 1. Fetch source-specific records
-        List<T> fetchedData = doFetch(fetcher);
+        List<T> fetchedData;
+        try {
+          fetchedData = doFetch(fetcher);
+        } catch (Exception failure) {
+          if (dlqWriter != null && neverCommits) {
+            finishWritesAfter(failure, sourceEventAcceptor, dlqWriter, deadLetterKnownRejections);
+          }
+          throw failure;
+        }
 
         // Check if source is exhausted
         if (fetcher.isExhausted()) {
@@ -128,7 +147,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         if (CollectionUtils.isEmpty(fetchedData)) {
           commitWhileIdle(committer, sourceEventAcceptor, dlqWriter, deadLetterRejections);
           if (neverCommits) {
-            deadLetterKnownRejections(deadLetterRejections);
+            deadLetterKnownRejections.run();
           }
           log.trace("No fetched data found, sleeping for {} ms", sleep);
           threadSleep(sleep);
@@ -163,11 +182,8 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         deferredCommits.commitAll(sourceEventAcceptor, deadLetterRejections);
       }
       if (dlqWriter != null && neverCommits) {
-        // Before the sinks close, which discards what they rejected
-        awaitLastWrites(sourceEventAcceptor);
-        deadLetterKnownRejections(deadLetterRejections);
+        finishWrites(sourceEventAcceptor, dlqWriter, deadLetterKnownRejections);
       }
-      // A source without commits has not waited for its dead letters yet
       flushDeadLetters(dlqWriter);
     } catch (DeliveryNotConfirmedException
         | DeadLetterNotStoredException
@@ -277,7 +293,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
               throw e;
             }
             // Taken now, so the batches behind them are not held until the record is done
-            emittedBatches.deadLetter(takeRejectedInputsBeforeCommit(sourceEventAcceptor));
+            emittedBatches.deadLetter(sourceEventAcceptor.takeKnownRejectedInputs());
           }
 
           @Override
@@ -318,20 +334,6 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       DlqWriter dlqWriter) {
     if (dlqWriter != null) {
       emittedBatches.finish(sourceEventAcceptor.takeRejectedInputs());
-    }
-  }
-
-  /**
-   * Takes rejections where no commit follows. Empty once the sinks are closed: the next commit, if
-   * there is one, then fails.
-   */
-  private static List<SourceEventAcceptor.RejectedInput> takeRejectedInputsBeforeCommit(
-      SourceEventAcceptor sourceEventAcceptor) {
-    try {
-      return sourceEventAcceptor.takeRejectedInputs();
-    } catch (DeliveryNotConfirmedException e) {
-      log.debug("sinks closed before their rejected records were taken", e);
-      return List.of();
     }
   }
 
@@ -462,7 +464,7 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       // No commit takes them, so they must not pile up in the sinks. They can belong to earlier
       // fetches whose commit still waits for delivery.
       unconfirmedInputs.deadLetter(
-          takeRejectedInputsBeforeCommit(sourceEventAcceptor), dlqWriter, rawDataEncoder);
+          sourceEventAcceptor.takeKnownRejectedInputs(), dlqWriter, rawDataEncoder);
     }
   }
 
@@ -476,12 +478,33 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     }
   }
 
-  /** For a source without commits; the others dead-letter rejections as they commit. */
-  private static void deadLetterKnownRejections(Runnable deadLetterRejections) {
+  /**
+   * Dead-letters what the sinks reject up to their last write, before they close and discard it.
+   * What is known already is stored first, as a stop may leave no time for it after the wait.
+   */
+  private void finishWrites(
+      SourceEventAcceptor sourceEventAcceptor, DlqWriter dlqWriter, Runnable deadLetterRejections) {
     try {
       deadLetterRejections.run();
-    } catch (DeliveryNotConfirmedException e) {
-      log.debug("sinks closed before their rejected records were taken", e);
+      dlqWriter.flush();
+    } finally {
+      awaitLastWrites(sourceEventAcceptor);
+      deadLetterRejections.run();
+      dlqWriter.flush();
+    }
+  }
+
+  private void finishWritesAfter(
+      Exception failure,
+      SourceEventAcceptor sourceEventAcceptor,
+      DlqWriter dlqWriter,
+      Runnable deadLetterRejections) {
+    try {
+      // A dead-letter store that is down must not keep the run from failing
+      dlqWriter.limitRetries(DlqWriter.BATCH_RUN_RETRY_LIMIT);
+      finishWrites(sourceEventAcceptor, dlqWriter, deadLetterRejections);
+    } catch (RuntimeException e) {
+      failure.addSuppressed(e);
     }
   }
 
@@ -490,15 +513,32 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
    * otherwise hold up the end of a source that has nothing to commit.
    */
   private void awaitLastWrites(SourceEventAcceptor sourceEventAcceptor) {
-    FutureTask<Void> writes = new FutureTask<>(sourceEventAcceptor::beforeCommit, null);
-    Thread.ofPlatform().daemon().name("source-last-writes").start(writes);
+    Future<?> writes = sourceEventAcceptor.finishWrites();
+    long started = System.nanoTime();
     try {
-      writes.get(LAST_WRITES_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+      while (true) {
+        Duration limit = stopping.get() ? LAST_WRITES_TIMEOUT_AT_STOP : lastWritesTimeout();
+        long leftMillis = limit.minusNanos(System.nanoTime() - started).toMillis();
+        try {
+          writes.get(Math.clamp(leftMillis, 0, SLEEP_INIT), TimeUnit.MILLISECONDS);
+          return;
+        } catch (TimeoutException e) {
+          if (leftMillis <= 0) {
+            log.warn("Source {} ends before the sinks confirmed its last records", nodeId);
+            return;
+          }
+        }
+      }
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-    } catch (ExecutionException | TimeoutException e) {
-      log.warn("Source {} ends before the sinks confirmed its last records", nodeId, e);
+    } catch (ExecutionException e) {
+      log.warn("Source {} ends with last records the sinks did not deliver", nodeId, e);
     }
+  }
+
+  @VisibleForTesting
+  Duration lastWritesTimeout() {
+    return LAST_WRITES_TIMEOUT;
   }
 
   private boolean commitOrDefer(

@@ -46,11 +46,16 @@ import io.fleak.zephflow.runner.dag.Node;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
@@ -115,6 +120,10 @@ public class NoSourceDagRunner {
   private final DagRunCounters counters;
   private final boolean useDlq;
   private boolean attributesWrites;
+  // Taken from the sinks but not handed to the source, as the sinks closed meanwhile
+  private final Queue<SourceEventAcceptor.RejectedInput> rejectedBeforeClose =
+      new ConcurrentLinkedQueue<>();
+  private volatile Future<?> lastWrites;
   private final DagProgram program;
   private final BoundedDefinition boundedDefinition;
   private BoundedExecution boundedExecution;
@@ -457,7 +466,25 @@ public class NoSourceDagRunner {
    * no longer reports what it rejected.
    */
   public List<SourceEventAcceptor.RejectedInput> takeRejectedInputs() {
+    // Checked first, so what is not returned can still be taken without the check
+    failIfTheSinksAreClosed();
+    List<SourceEventAcceptor.RejectedInput> rejected = takeKnownRejectedInputs();
+    if (commandsClosed) {
+      rejectedBeforeClose.addAll(rejected);
+      failIfTheSinksAreClosed();
+    }
+    return rejected;
+  }
+
+  /**
+   * As {@link #takeRejectedInputs}, but what is known so far, also once the commands are closed.
+   */
+  public List<SourceEventAcceptor.RejectedInput> takeKnownRejectedInputs() {
     List<SourceEventAcceptor.RejectedInput> rejected = new ArrayList<>();
+    SourceEventAcceptor.RejectedInput earlier;
+    while ((earlier = rejectedBeforeClose.poll()) != null) {
+      rejected.add(earlier);
+    }
     for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
       OperatorCommand command = node.getNodeContent();
       if (command instanceof CommitBarrierSink sink && command.isInitialized()) {
@@ -467,12 +494,62 @@ public class NoSourceDagRunner {
                   write.input(), write.written(), node.getId(), write.errorMessage()));
         }
       }
-      if (command instanceof CommitBarrierSink && commandsClosed) {
+    }
+    return rejected;
+  }
+
+  private void failIfTheSinksAreClosed() {
+    if (!commandsClosed) {
+      return;
+    }
+    for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
+      if (node.getNodeContent() instanceof CommitBarrierSink) {
         throw new DeliveryNotConfirmedException(
             node.getId(), new IllegalStateException("The sink was closed"));
       }
     }
-    return rejected;
+  }
+
+  /**
+   * Starts sending what the sinks still hold and returns at once. A destination that is down does
+   * not hold up the caller; {@link #terminate} waits for a write still under way.
+   *
+   * @return done once every sink has delivered or rejected its writes, and failed when one did not
+   */
+  public Future<?> finishWrites() {
+    FutureTask<Void> writes = new FutureTask<>(this::awaitEverySink);
+    lastWrites = writes;
+    Thread.ofPlatform().daemon().name("pipeline-last-writes").start(writes);
+    return writes;
+  }
+
+  /** Waits for the sinks side by side, so one whose destination is down does not hold up others. */
+  private Void awaitEverySink() throws Exception {
+    List<FutureTask<Void>> waits = new ArrayList<>();
+    for (Node<OperatorCommand> node : compiledDagWithoutSource.getNodes()) {
+      if (node.getNodeContent() instanceof CommitBarrierSink sink
+          && node.getNodeContent().isInitialized()) {
+        FutureTask<Void> wait =
+            new FutureTask<>(
+                () -> {
+                  sink.markDelivery().awaitDelivered();
+                  return null;
+                });
+        waits.add(wait);
+        Thread.ofPlatform().daemon().name("last-writes-" + node.getId()).start(wait);
+      }
+    }
+    Exception failure = null;
+    for (FutureTask<Void> wait : waits) {
+      try {
+        wait.get();
+      } catch (ExecutionException e) {
+        if (failure == null) failure = e;
+        else failure.addSuppressed(e);
+      }
+    }
+    if (failure != null) throw failure;
+    return null;
   }
 
   private interface BarrierSinkAction {
@@ -1335,6 +1412,7 @@ public class NoSourceDagRunner {
       // windows,
       // incomplete sample groups) while sinks are still open, and only then close the commands.
       stopFlushScheduler();
+      awaitLastWrites();
       // Every end-of-input node is keyed-stateful, so a DAG without keyed state has nothing to
       // flush
       if (!hasKeyedStatefulNodes) {
@@ -1382,23 +1460,9 @@ public class NoSourceDagRunner {
    * @return whether this thread holds the pipeline lock
    */
   private boolean lockPipelineUnlessASinkWriteIsStuck() {
-    boolean interrupted = false;
-    try {
-      while (true) {
-        try {
-          if (awaitUntilTheTerminationDeadline(
-              null, stepMillis -> pipelineLock.tryLock(stepMillis, TimeUnit.MILLISECONDS))) {
-            return true;
-          }
-          break;
-        } catch (InterruptedException e) {
-          interrupted = true;
-        }
-      }
-    } finally {
-      if (interrupted) {
-        Thread.currentThread().interrupt();
-      }
+    if (awaitUninterruptiblyUntilTheTerminationDeadline(
+        stepMillis -> pipelineLock.tryLock(stepMillis, TimeUnit.MILLISECONDS))) {
+      return true;
     }
     Thread writer = sinkWriter;
     if (writer == null) {
@@ -1442,6 +1506,42 @@ public class NoSourceDagRunner {
         return false;
       }
     }
+  }
+
+  private boolean awaitUninterruptiblyUntilTheTerminationDeadline(TimedWait wait) {
+    boolean interrupted = false;
+    try {
+      while (true) {
+        try {
+          return awaitUntilTheTerminationDeadline(null, wait);
+        } catch (InterruptedException e) {
+          interrupted = true;
+        }
+      }
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
+  }
+
+  /** Closing a sink would cut off a last write that is merely slow. */
+  private void awaitLastWrites() {
+    Future<?> writes = lastWrites;
+    if (writes == null) {
+      return;
+    }
+    awaitUninterruptiblyUntilTheTerminationDeadline(
+        stepMillis -> {
+          try {
+            writes.get(stepMillis, TimeUnit.MILLISECONDS);
+          } catch (TimeoutException e) {
+            return false;
+          } catch (ExecutionException e) {
+            log.debug("a last write was not delivered", e);
+          }
+          return true;
+        });
   }
 
   private long millisUntilTheTerminationDeadline() {
