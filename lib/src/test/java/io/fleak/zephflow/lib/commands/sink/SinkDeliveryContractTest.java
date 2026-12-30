@@ -27,6 +27,7 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 
 class SinkDeliveryContractTest {
@@ -58,6 +59,34 @@ class SinkDeliveryContractTest {
   }
 
   @Test
+  void theSplunkAndKafkaModesListEveryAnswerTheyGiveRecordsUpOn() {
+    assertEquals(
+        Map.of(
+            "default",
+            "any refusal other than 429 or 5xx, such as a refused token (401, 403), a wrong URL (404)"
+                + " or a refused index (400)",
+            "storeAndForwardEnabled",
+            "a refused data channel (400 with code 10 or 11)"),
+        knownGaps("splunkhecsink"));
+    assertEquals(
+        Map.of(
+            "WAIT_FOR_ACK, acks=0 or 1 in properties",
+            "a record a broker accepts and then loses; with acks=0 also one it never receives or"
+                + " refuses",
+            "WAIT_FOR_ACK, storeAndForwardEnabled",
+            "an error Kafka does not retry, such as a refused login or topic",
+            "FIRE_AND_FORGET",
+            "any failed send, or a record still in memory when the worker stops"),
+        knownGaps("kafkasink"));
+  }
+
+  private static Map<String, String> knownGaps(String sink) {
+    return COMMANDS.get(sink).deliveryContracts().stream()
+        .filter(contract -> contract.knownGap() != null)
+        .collect(Collectors.toMap(SinkDeliveryContract::mode, SinkDeliveryContract::knownGap));
+  }
+
+  @Test
   void theCheckedInTableMatchesTheDeclarations() throws Exception {
     String table = SinkDeliveryTable.markdown(COMMANDS);
     if (Boolean.getBoolean("sinkDelivery.update")) {
@@ -82,6 +111,9 @@ class SinkDeliveryContractTest {
 
         A job that sets `SINK_SPILL_AFTER_MS` gives every sink without store-and-forward a local disk
         queue; this table describes sinks without it.
+
+        An empty last cell means that no such failure is known. Under "not yet verified" there may
+        still be one.
 
         """
         + table;

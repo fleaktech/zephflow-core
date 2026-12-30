@@ -44,9 +44,14 @@ public class SplunkHecSinkCommandFactory extends CommandFactory {
         SinkDeliveryContract.notYetVerified()
             .buffering(defaults.getBatchSize(), defaults.getFlushIntervalMillis());
     return List.of(
-        contract.inMode("default").givingUpOn("a refused token (401, 403) or index"),
+        contract
+            .inMode("default")
+            .givingUpOn(
+                "any refusal other than 429 or 5xx, such as a refused token (401, 403), a wrong URL"
+                    + " (404) or a refused index (400)"),
         contract
             .inMode("storeAndForwardEnabled")
-            .storingAndForwarding(defaults.getLocalStoreMaxBytes()));
+            .storingAndForwarding(defaults.getLocalStoreMaxBytes())
+            .givingUpOn("a refused data channel (400 with code 10 or 11)"));
   }
 }

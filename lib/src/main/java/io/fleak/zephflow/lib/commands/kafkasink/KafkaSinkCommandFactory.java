@@ -50,10 +50,20 @@ public class KafkaSinkCommandFactory extends CommandFactory {
         SinkDeliveryContract.atLeastOnce("io.fleak.zephflow.runner.KafkaSinkCrashTest")
             .inMode("WAIT_FOR_ACK (default)")
             .buffering(buffer),
+        SinkDeliveryContract.bestEffort()
+            .inMode("WAIT_FOR_ACK, acks=0 or 1 in properties")
+            .buffering(buffer)
+            .givingUpOn(
+                "a record a broker accepts and then loses; with acks=0 also one it never receives"
+                    + " or refuses"),
         SinkDeliveryContract.notYetVerified()
             .inMode("WAIT_FOR_ACK, storeAndForwardEnabled")
             .buffering(buffer)
-            .storingAndForwarding(new KafkaSinkDto.Config().getLocalStoreMaxBytes()),
-        SinkDeliveryContract.bestEffort().inMode("FIRE_AND_FORGET").buffering(buffer));
+            .storingAndForwarding(new KafkaSinkDto.Config().getLocalStoreMaxBytes())
+            .givingUpOn("an error Kafka does not retry, such as a refused login or topic"),
+        SinkDeliveryContract.bestEffort()
+            .inMode("FIRE_AND_FORGET")
+            .buffering(buffer)
+            .givingUpOn("any failed send, or a record still in memory when the worker stops"));
   }
 }
