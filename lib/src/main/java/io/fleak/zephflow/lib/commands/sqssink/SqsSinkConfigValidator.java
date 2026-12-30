@@ -83,7 +83,7 @@ public class SqsSinkConfigValidator implements ConfigValidator {
 
     if (StringUtils.trimToNull(config.getCredentialId()) != null
         && enforceCredentials(jobContext)) {
-      lookupUsernamePasswordCredential(jobContext, config.getCredentialId());
+      checkAwsCredential(jobContext, config.getCredentialId());
     }
   }
 }

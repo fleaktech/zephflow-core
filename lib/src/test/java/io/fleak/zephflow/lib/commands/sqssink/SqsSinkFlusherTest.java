@@ -24,6 +24,7 @@ import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.execution.ExecutionStoppedException;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.api.structure.StringPrimitiveFleakData;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
 import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
@@ -51,7 +52,7 @@ class SqsSinkFlusherTest {
   @BeforeEach
   void setUp() {
     sqsClient = mock(SqsClient.class);
-    flusher = new SqsSinkFlusher(sqsClient, QUEUE_URL);
+    flusher = new SqsSinkFlusher(sqsClient, AwsCredentialsSource.processIdentity(), QUEUE_URL);
   }
 
   @Test

@@ -15,8 +15,8 @@ package io.fleak.zephflow.lib.commands.s3realtimesource;
 
 import static io.fleak.zephflow.api.ConfigurationPath.of;
 import static io.fleak.zephflow.api.ConfigurationValidationException.require;
+import static io.fleak.zephflow.lib.utils.MiscUtils.checkAwsCredential;
 import static io.fleak.zephflow.lib.utils.MiscUtils.enforceCredentials;
-import static io.fleak.zephflow.lib.utils.MiscUtils.lookupUsernamePasswordCredential;
 
 import io.fleak.zephflow.api.CommandConfig;
 import io.fleak.zephflow.api.ConfigValidator;
@@ -90,10 +90,10 @@ public class S3RealtimeSourceConfigValidator implements ConfigValidator {
 
     if (enforceCredentials(jobContext)) {
       if (StringUtils.trimToNull(config.getCredentialId()) != null) {
-        lookupUsernamePasswordCredential(jobContext, config.getCredentialId());
+        checkAwsCredential(jobContext, config.getCredentialId());
       }
       if (StringUtils.trimToNull(config.getS3CredentialId()) != null) {
-        lookupUsernamePasswordCredential(jobContext, config.getS3CredentialId());
+        checkAwsCredential(jobContext, config.getS3CredentialId());
       }
     }
   }

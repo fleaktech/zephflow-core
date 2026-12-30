@@ -27,6 +27,9 @@ import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
+import io.fleak.zephflow.lib.aws.AwsRoleException;
+import io.fleak.zephflow.lib.aws.RoleTestSupport;
 import io.fleak.zephflow.lib.commands.sink.BlobFileWriter;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
 import io.fleak.zephflow.lib.commands.sink.ChronicleStoreForward;
@@ -97,7 +100,8 @@ class BatchS3FlusherTest extends BatchS3FlusherTestSupport {
             S3SinkConfigValidator.CAPABILITY);
     var sink =
         new BatchS3Flusher(
-            new AwsClientFactory.S3TransferResources(client, manager),
+            new AwsClientFactory.S3TransferResources(
+                client, manager, AwsCredentialsSource.processIdentity()),
             BUCKET_NAME,
             KEY_NAME,
             fileWriter,
@@ -139,7 +143,8 @@ class BatchS3FlusherTest extends BatchS3FlusherTestSupport {
       S3TransferManager manager, List<RecordFleakData> records) throws Exception {
     BatchS3Flusher sink =
         new BatchS3Flusher(
-            new AwsClientFactory.S3TransferResources(mock(S3AsyncClient.class), manager),
+            new AwsClientFactory.S3TransferResources(
+                mock(S3AsyncClient.class), manager, AwsCredentialsSource.processIdentity()),
             BUCKET_NAME,
             KEY_NAME,
             EncodingCompiler.fileWriter(
@@ -249,7 +254,8 @@ class BatchS3FlusherTest extends BatchS3FlusherTestSupport {
       S3TransferManager manager, BlobFileWriter<RecordFleakData> fileWriter, boolean shortRetries) {
     BatchS3Flusher sink =
         new BatchS3Flusher(
-            new AwsClientFactory.S3TransferResources(mock(S3AsyncClient.class), manager),
+            new AwsClientFactory.S3TransferResources(
+                mock(S3AsyncClient.class), manager, AwsCredentialsSource.processIdentity()),
             BUCKET_NAME,
             KEY_NAME,
             fileWriter,
@@ -285,7 +291,8 @@ class BatchS3FlusherTest extends BatchS3FlusherTestSupport {
                     : CompletableFuture.completedFuture(null));
     BatchS3Flusher sink =
         new BatchS3Flusher(
-            new AwsClientFactory.S3TransferResources(mock(S3AsyncClient.class), manager),
+            new AwsClientFactory.S3TransferResources(
+                mock(S3AsyncClient.class), manager, AwsCredentialsSource.processIdentity()),
             BUCKET_NAME,
             KEY_NAME,
             EncodingCompiler.fileWriter(
@@ -332,7 +339,8 @@ class BatchS3FlusherTest extends BatchS3FlusherTestSupport {
                     : CompletableFuture.completedFuture(null));
     BatchS3Flusher sink =
         new BatchS3Flusher(
-            new AwsClientFactory.S3TransferResources(mock(S3AsyncClient.class), manager),
+            new AwsClientFactory.S3TransferResources(
+                mock(S3AsyncClient.class), manager, AwsCredentialsSource.processIdentity()),
             BUCKET_NAME,
             KEY_NAME,
             EncodingCompiler.fileWriter(
@@ -612,7 +620,9 @@ class BatchS3FlusherTest extends BatchS3FlusherTestSupport {
     BatchS3Flusher sink =
         new BatchS3Flusher(
             new AwsClientFactory.S3TransferResources(
-                mock(S3AsyncClient.class), mock(S3TransferManager.class)),
+                mock(S3AsyncClient.class),
+                mock(S3TransferManager.class),
+                AwsCredentialsSource.processIdentity()),
             BUCKET_NAME,
             KEY_NAME,
             fileWriter,
@@ -678,6 +688,31 @@ class BatchS3FlusherTest extends BatchS3FlusherTestSupport {
   }
 
   @Test
+  void uploadFailureOfARoleAwsNoLongerLetsBeAssumedNamesTheRole() throws Exception {
+    String roleArn = "arn:aws:iam::123456789012:role/writer";
+    AwsRoleException refused = RoleTestSupport.refusedByAws(roleArn);
+    S3TransferManager manager = mock(S3TransferManager.class);
+    FileUpload upload = mock(FileUpload.class);
+    when(manager.uploadFile(any(UploadFileRequest.class))).thenReturn(upload);
+    when(upload.completionFuture()).thenReturn(CompletableFuture.failedFuture(refused));
+    RecordFleakData bad = (RecordFleakData) FleakData.wrap(Map.of("message", "no raw"));
+    List<RecordFleakData> records = nineLinesAndOneBad(bad);
+
+    SimpleSinkCommand.FlushResult result = flushBoundedText(manager, records);
+
+    List<ErrorOutput> errors = new ArrayList<>(List.of(new ErrorOutput(bad, MISSING_RAW)));
+    records
+        .subList(0, 9)
+        .forEach(
+            record ->
+                errors.add(new ErrorOutput(record, RoleTestSupport.notAssumedMessage(roleArn))));
+    assertEquals(
+        new SimpleSinkCommand.FlushResult(
+            0, 0, errors, EffectOutcome.counted(9, 0, 1, 9, 1, "s3_record_validation")),
+        result);
+  }
+
+  @Test
   void uploadFailureWithARejectedRecordNamesTheS3ErrorCodeInsteadOfTheS3Message() throws Exception {
     S3TransferManager manager = mock(S3TransferManager.class);
     FileUpload upload = mock(FileUpload.class);
@@ -708,7 +743,8 @@ class BatchS3FlusherTest extends BatchS3FlusherTestSupport {
     properties.put(JobContext.FLAG_TEST_MODE, true);
     BatchS3Flusher sink =
         new BatchS3Flusher(
-            new AwsClientFactory.S3TransferResources(mock(S3AsyncClient.class), manager),
+            new AwsClientFactory.S3TransferResources(
+                mock(S3AsyncClient.class), manager, AwsCredentialsSource.processIdentity()),
             BUCKET_NAME,
             KEY_NAME,
             fileWriter,

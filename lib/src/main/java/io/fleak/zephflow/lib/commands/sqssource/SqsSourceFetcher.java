@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.sqssource;
 
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.source.CommitStrategy;
 import io.fleak.zephflow.lib.commands.source.FetchProgress;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
@@ -39,6 +40,7 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
   private static final long BACKLOG_READ_INTERVAL_NANOS = Duration.ofSeconds(30).toNanos();
 
   private final SqsClient sqsClient;
+  private final AwsCredentialsSource credentials;
   private final String queueUrl;
   private final int maxNumberOfMessages;
   private final int waitTimeSeconds;
@@ -50,6 +52,7 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
   private Long lastBacklogReadNanos;
   private volatile SourceBacklog backlog = SourceBacklog.UNKNOWN;
 
+  /** A fetcher whose client needs nothing closed besides itself. */
   public SqsSourceFetcher(
       SqsClient sqsClient,
       String queueUrl,
@@ -58,6 +61,24 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
       int visibilityTimeoutSeconds) {
     this(
         sqsClient,
+        AwsCredentialsSource.processIdentity(),
+        queueUrl,
+        maxNumberOfMessages,
+        waitTimeSeconds,
+        visibilityTimeoutSeconds);
+  }
+
+  /** The fetcher closes {@code credentials} after {@code sqsClient}. */
+  public SqsSourceFetcher(
+      SqsClient sqsClient,
+      AwsCredentialsSource credentials,
+      String queueUrl,
+      int maxNumberOfMessages,
+      int waitTimeSeconds,
+      int visibilityTimeoutSeconds) {
+    this(
+        sqsClient,
+        credentials,
         queueUrl,
         maxNumberOfMessages,
         waitTimeSeconds,
@@ -67,6 +88,7 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
 
   SqsSourceFetcher(
       SqsClient sqsClient,
+      AwsCredentialsSource credentials,
       String queueUrl,
       int maxNumberOfMessages,
       int waitTimeSeconds,
@@ -74,6 +96,7 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
       LongSupplier nanoClock) {
     this.nanoClock = nanoClock;
     this.sqsClient = sqsClient;
+    this.credentials = credentials;
     this.queueUrl = queueUrl;
     this.maxNumberOfMessages = maxNumberOfMessages;
     this.waitTimeSeconds = waitTimeSeconds;
@@ -213,8 +236,12 @@ public class SqsSourceFetcher implements Fetcher<SqsReceivedMessage> {
 
   @Override
   public void close() throws IOException {
-    if (sqsClient != null) {
-      sqsClient.close();
+    try {
+      if (sqsClient != null) {
+        sqsClient.close();
+      }
+    } finally {
+      credentials.close();
     }
   }
 }

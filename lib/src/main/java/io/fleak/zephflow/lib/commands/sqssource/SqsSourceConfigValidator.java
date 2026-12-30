@@ -15,8 +15,8 @@ package io.fleak.zephflow.lib.commands.sqssource;
 
 import static io.fleak.zephflow.api.ConfigurationPath.of;
 import static io.fleak.zephflow.api.ConfigurationValidationException.require;
+import static io.fleak.zephflow.lib.utils.MiscUtils.checkAwsCredential;
 import static io.fleak.zephflow.lib.utils.MiscUtils.enforceCredentials;
-import static io.fleak.zephflow.lib.utils.MiscUtils.lookupUsernamePasswordCredential;
 
 import io.fleak.zephflow.api.CommandConfig;
 import io.fleak.zephflow.api.ConfigValidator;
@@ -72,7 +72,7 @@ public class SqsSourceConfigValidator implements ConfigValidator {
 
     if (StringUtils.trimToNull(config.getCredentialId()) != null
         && enforceCredentials(jobContext)) {
-      lookupUsernamePasswordCredential(jobContext, config.getCredentialId());
+      checkAwsCredential(jobContext, config.getCredentialId());
     }
   }
 }

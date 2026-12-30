@@ -15,8 +15,8 @@ package io.fleak.zephflow.lib.commands.kinesissource;
 
 import static io.fleak.zephflow.api.ConfigurationPath.of;
 import static io.fleak.zephflow.api.ConfigurationValidationException.require;
+import static io.fleak.zephflow.lib.utils.MiscUtils.checkAwsCredential;
 import static io.fleak.zephflow.lib.utils.MiscUtils.enforceCredentials;
-import static io.fleak.zephflow.lib.utils.MiscUtils.lookupUsernamePasswordCredential;
 
 import com.google.common.base.Strings;
 import io.fleak.zephflow.api.CommandConfig;
@@ -85,7 +85,7 @@ public class KinesisSourceConfigValidator implements ConfigValidator {
     }
     if (StringUtils.trimToNull(config.getCredentialId()) != null
         && enforceCredentials(jobContext)) {
-      lookupUsernamePasswordCredential(jobContext, config.getCredentialId());
+      checkAwsCredential(jobContext, config.getCredentialId());
     }
   }
 }

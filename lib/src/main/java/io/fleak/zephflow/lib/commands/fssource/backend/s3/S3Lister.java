@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.fssource.backend.s3;
 
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.fssource.api.*;
 import java.time.Instant;
 import java.util.stream.Stream;
@@ -23,9 +24,17 @@ import software.amazon.awssdk.services.s3.model.*;
 public final class S3Lister implements FileLister {
 
   private final S3Client client;
+  private final AwsCredentialsSource credentials;
 
+  /** A lister whose client needs nothing closed besides itself. */
   public S3Lister(S3Client client) {
+    this(client, AwsCredentialsSource.processIdentity());
+  }
+
+  /** The lister closes {@code credentials} after {@code client}. */
+  public S3Lister(S3Client client, AwsCredentialsSource credentials) {
     this.client = client;
+    this.credentials = credentials;
   }
 
   /** A bucket and an object key, split out of an {@code s3://bucket/key} urn. */
@@ -105,6 +114,10 @@ public final class S3Lister implements FileLister {
 
   @Override
   public void close() {
-    client.close();
+    try {
+      client.close();
+    } finally {
+      credentials.close();
+    }
   }
 }

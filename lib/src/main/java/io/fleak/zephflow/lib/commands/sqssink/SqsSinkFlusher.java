@@ -18,6 +18,7 @@ import io.fleak.zephflow.api.execution.EffectOutcome;
 import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.execution.ExecutionStoppedException;
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.aws.AwsErrors;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
 import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
@@ -52,10 +53,12 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
   private static final String SEND_FAILED = "SQS send failed";
 
   private final SqsClient sqsClient;
+  private final AwsCredentialsSource credentials;
   private final String queueUrl;
 
-  public SqsSinkFlusher(SqsClient sqsClient, String queueUrl) {
+  public SqsSinkFlusher(SqsClient sqsClient, AwsCredentialsSource credentials, String queueUrl) {
     this.sqsClient = sqsClient;
+    this.credentials = credentials;
     this.queueUrl = queueUrl;
   }
 
@@ -372,8 +375,12 @@ public class SqsSinkFlusher implements SimpleSinkCommand.Flusher<SqsOutboundMess
 
   @Override
   public void close() {
-    if (sqsClient != null) {
-      sqsClient.close();
+    try {
+      if (sqsClient != null) {
+        sqsClient.close();
+      }
+    } finally {
+      credentials.close();
     }
   }
 }

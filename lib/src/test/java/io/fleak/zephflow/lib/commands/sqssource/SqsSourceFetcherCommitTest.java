@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.source.Fetcher;
 import io.fleak.zephflow.lib.commands.source.SourceLoopHarness;
 import io.fleak.zephflow.lib.commands.source.SourceLoopHarness.ProcessKilled;
@@ -199,7 +200,8 @@ class SqsSourceFetcherCommitTest {
         .thenReturn(received("r1", "r2", "r3"))
         .thenReturn(received());
     SqsSourceFetcher clockedFetcher =
-        new SqsSourceFetcher(sqsClient, QUEUE_URL, 10, 20, 30, nanos::get);
+        new SqsSourceFetcher(
+            sqsClient, AwsCredentialsSource.processIdentity(), QUEUE_URL, 10, 20, 30, nanos::get);
     Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) clockedFetcher.committer();
 
     clockedFetcher.fetch();
@@ -231,7 +233,8 @@ class SqsSourceFetcherCommitTest {
         .thenReturn(received("r1"))
         .thenReturn(received());
     SqsSourceFetcher clockedFetcher =
-        new SqsSourceFetcher(sqsClient, QUEUE_URL, 10, 20, 10, () -> 0L);
+        new SqsSourceFetcher(
+            sqsClient, AwsCredentialsSource.processIdentity(), QUEUE_URL, 10, 20, 10, () -> 0L);
     Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) clockedFetcher.committer();
 
     clockedFetcher.fetch();
@@ -269,7 +272,8 @@ class SqsSourceFetcherCommitTest {
         .thenReturn(received("r1"))
         .thenReturn(received());
     SqsSourceFetcher clockedFetcher =
-        new SqsSourceFetcher(sqsClient, QUEUE_URL, 10, 20, 30, nanos::get);
+        new SqsSourceFetcher(
+            sqsClient, AwsCredentialsSource.processIdentity(), QUEUE_URL, 10, 20, 30, nanos::get);
     Fetcher.PositionCommitter committer = (Fetcher.PositionCommitter) clockedFetcher.committer();
 
     clockedFetcher.fetch();

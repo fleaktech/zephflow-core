@@ -18,6 +18,7 @@ import static io.fleak.zephflow.lib.utils.MiscUtils.*;
 import io.fleak.zephflow.api.*;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
+import io.fleak.zephflow.lib.aws.AwsClientFactory;
 import io.fleak.zephflow.lib.commands.filedecode.SourceDecoding;
 import io.fleak.zephflow.lib.commands.source.*;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
@@ -26,19 +27,18 @@ import io.fleak.zephflow.lib.serdes.SerializedEvent;
 import io.fleak.zephflow.lib.serdes.decode.config.DecodingConfig;
 import java.util.Map;
 import java.util.Optional;
-import org.apache.commons.lang3.StringUtils;
-import org.jetbrains.annotations.Nullable;
-import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
-import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
-import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 
 public class KinesisSourceCommand extends SimpleSourceCommand<SerializedEvent> {
+  private final AwsClientFactory awsClientFactory;
+
   public KinesisSourceCommand(
       String nodeId,
       JobContext jobContext,
       ConfigParser configParser,
-      ConfigValidator configValidator) {
+      ConfigValidator configValidator,
+      AwsClientFactory awsClientFactory) {
     super(nodeId, jobContext, configParser, configValidator);
+    this.awsClientFactory = awsClientFactory;
   }
 
   @Override
@@ -87,27 +87,15 @@ public class KinesisSourceCommand extends SimpleSourceCommand<SerializedEvent> {
 
   private Fetcher<SerializedEvent> createKinesisFetcher(
       KinesisSourceDto.Config config, JobContext jobContext) {
-    AwsCredentialsProvider credentialsProvider = getAwsCredentialsProvider(config, jobContext);
-    KinesisSourceFetcher fetcher = new KinesisSourceFetcher(config, credentialsProvider);
+    KinesisSourceFetcher fetcher =
+        awsClientFactory
+            .credentialsSource(
+                lookupAwsCredentialOpt(
+                        jobContext, config.getCredentialId(), config.getCredentialRequired())
+                    .orElse(null))
+            .ownedBy(credentials -> new KinesisSourceFetcher(config, credentials));
     fetcher.start();
     return fetcher;
-  }
-
-  private @Nullable AwsCredentialsProvider getAwsCredentialsProvider(
-      KinesisSourceDto.Config config, JobContext jobContext) {
-    AwsCredentialsProvider credentialsProvider = null;
-    var credentialId = StringUtils.trimToNull(config.getCredentialId());
-    if (credentialId != null) {
-      var credentialsOpt =
-          lookupUsernamePasswordCredentialOpt(jobContext, config.getCredentialId());
-      if (credentialsOpt.isPresent()) {
-        var credentials = credentialsOpt.get();
-        credentialsProvider =
-            StaticCredentialsProvider.create(
-                AwsBasicCredentials.create(credentials.getUsername(), credentials.getPassword()));
-      }
-    }
-    return credentialsProvider;
   }
 
   static RawDataConverter<SerializedEvent> createRawDataConverter(KinesisSourceDto.Config config) {
