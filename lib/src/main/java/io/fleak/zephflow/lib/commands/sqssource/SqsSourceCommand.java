@@ -50,6 +50,20 @@ public class SqsSourceCommand extends SimpleSourceCommand<SqsReceivedMessage> {
     SqsSourceDto.Config config = (SqsSourceDto.Config) commandConfig;
 
     Fetcher<SqsReceivedMessage> fetcher = createSqsFetcher(config, jobContext);
+    try {
+      return createExecutionContext(metricClientProvider, jobContext, config, nodeId, fetcher);
+    } catch (RuntimeException | Error failure) {
+      closeAfterFailure(fetcher, failure);
+      throw failure;
+    }
+  }
+
+  private ExecutionContext createExecutionContext(
+      MetricClientProvider metricClientProvider,
+      JobContext jobContext,
+      SqsSourceDto.Config config,
+      String nodeId,
+      Fetcher<SqsReceivedMessage> fetcher) {
     RawDataEncoder<SqsReceivedMessage> encoder = new SqsRawDataEncoder();
     RawDataConverter<SqsReceivedMessage> converter = createRawDataConverter(config, encoder);
 

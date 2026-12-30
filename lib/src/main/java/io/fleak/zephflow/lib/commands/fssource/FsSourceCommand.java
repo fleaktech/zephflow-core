@@ -83,6 +83,21 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
       String nodeId) {
     FsSourceDto.Config config = (FsSourceDto.Config) commandConfig;
     FsSourceExecutionContext executionContext = new FsSourceExecutionContext();
+    try {
+      open(executionContext, metricClientProvider, jobContext, config, nodeId);
+    } catch (RuntimeException | Error failure) {
+      closeAfterFailure(executionContext, failure);
+      throw failure;
+    }
+    return executionContext;
+  }
+
+  private void open(
+      FsSourceExecutionContext executionContext,
+      MetricClientProvider metricClientProvider,
+      JobContext jobContext,
+      FsSourceDto.Config config,
+      String nodeId) {
     executionContext.backend = FsBackendRegistry.get(config.getBackend());
     FsBackendConfig backendConfig = buildBackendConfig(config, jobContext);
     executionContext.backendConfig = backendConfig;
@@ -108,7 +123,6 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
             ? FsFileAccess.DEFAULT_LOCAL_SPOOL_MAX_BYTES
             : config.getLocalSpoolMaxBytes();
     executionContext.heapBytes = HeapDecodeLimits.nominalHeapBytes();
-    return executionContext;
   }
 
   /**

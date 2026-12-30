@@ -365,6 +365,21 @@ public interface MiscUtils {
     return credential;
   }
 
+  /**
+   * Closes what start-up already opened when a later start-up step failed, keeping {@code failure}
+   * as the error and any close failure suppressed on it.
+   */
+  static void closeAfterFailure(AutoCloseable opened, Throwable failure) {
+    if (opened == null) {
+      return;
+    }
+    try {
+      opened.close();
+    } catch (Exception closeFailure) {
+      failure.addSuppressed(closeFailure);
+    }
+  }
+
   static void checkAwsCredential(JobContext jobContext, String credentialId) {
     Preconditions.checkNotNull(credentialId, "credentialId not provided");
     Object entry = MapUtils.getObject(jobContext.getOtherProperties(), credentialId);

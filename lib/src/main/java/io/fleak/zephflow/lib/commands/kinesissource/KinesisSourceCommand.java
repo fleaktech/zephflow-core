@@ -19,6 +19,7 @@ import io.fleak.zephflow.api.*;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.filedecode.SourceDecoding;
 import io.fleak.zephflow.lib.commands.source.*;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
@@ -50,6 +51,20 @@ public class KinesisSourceCommand extends SimpleSourceCommand<SerializedEvent> {
     KinesisSourceDto.Config config = (KinesisSourceDto.Config) commandConfig;
 
     Fetcher<SerializedEvent> fetcher = createKinesisFetcher(config, jobContext);
+    try {
+      return createExecutionContext(metricClientProvider, jobContext, config, nodeId, fetcher);
+    } catch (RuntimeException | Error failure) {
+      closeAfterFailure(fetcher, failure);
+      throw failure;
+    }
+  }
+
+  private ExecutionContext createExecutionContext(
+      MetricClientProvider metricClientProvider,
+      JobContext jobContext,
+      KinesisSourceDto.Config config,
+      String nodeId,
+      Fetcher<SerializedEvent> fetcher) {
     RawDataEncoder<SerializedEvent> encoder = new BytesRawDataEncoder();
     RawDataConverter<SerializedEvent> converter = createRawDataConverter(config);
 
@@ -93,9 +108,19 @@ public class KinesisSourceCommand extends SimpleSourceCommand<SerializedEvent> {
                 lookupAwsCredentialOpt(
                         jobContext, config.getCredentialId(), config.getCredentialRequired())
                     .orElse(null))
-            .ownedBy(credentials -> new KinesisSourceFetcher(config, credentials));
-    fetcher.start();
+            .ownedBy(credentials -> newFetcher(config, credentials));
+    try {
+      fetcher.start();
+    } catch (RuntimeException | Error failure) {
+      closeAfterFailure(fetcher, failure);
+      throw failure;
+    }
     return fetcher;
+  }
+
+  KinesisSourceFetcher newFetcher(
+      KinesisSourceDto.Config config, AwsCredentialsSource credentials) {
+    return new KinesisSourceFetcher(config, credentials);
   }
 
   static RawDataConverter<SerializedEvent> createRawDataConverter(KinesisSourceDto.Config config) {

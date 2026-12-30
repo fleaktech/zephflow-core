@@ -116,7 +116,21 @@ public class S3SinkCommand extends SimpleSinkCommand<RecordFleakData> {
                 credentials ->
                     awsClientFactory.s3TransferResources(
                         config.getRegionStr(), credentials, config.getS3EndpointOverride()));
+    try {
+      return createS3Flusher(
+          config, jobContext, counters, metricClientProvider, s3TransferResources);
+    } catch (RuntimeException | Error failure) {
+      closeAfterFailure(s3TransferResources, failure);
+      throw failure;
+    }
+  }
 
+  private BatchS3Flusher createS3Flusher(
+      S3SinkDto.Config config,
+      JobContext jobContext,
+      SinkCounters counters,
+      MetricClientProvider metricClientProvider,
+      AwsClientFactory.S3TransferResources s3TransferResources) {
     BlobFileWriter<RecordFleakData> fileWriter =
         EncodingCompiler.fileWriter(config.getEncoding(), S3SinkConfigValidator.CAPABILITY);
     String keyPrefix = (String) jobContext.getOtherProperties().get(JobContext.DATA_KEY_PREFIX);
