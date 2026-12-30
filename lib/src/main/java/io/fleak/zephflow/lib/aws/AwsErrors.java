@@ -23,12 +23,18 @@ import software.amazon.awssdk.awscore.exception.AwsServiceException;
 @UtilityClass
 public class AwsErrors {
 
-  /** {@code sentence} plus the AWS error code and HTTP status when the service answered. */
+  /**
+   * {@code sentence} plus the AWS error code and HTTP status when the service answered. A role that
+   * could not be used says so itself, whatever the request was.
+   */
   public static String describe(String sentence, Throwable failure) {
     Throwable current = failure;
     while ((current instanceof CompletionException || current instanceof ExecutionException)
         && current.getCause() != null) {
       current = current.getCause();
+    }
+    if (current instanceof AwsRoleException roleFailure) {
+      return roleFailure.getMessage();
     }
     if (!(current instanceof AwsServiceException serviceFailure)) {
       return sentence;

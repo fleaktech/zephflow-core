@@ -14,6 +14,7 @@
 package io.fleak.zephflow.lib.commands.kinesissource;
 
 import io.fleak.zephflow.api.JobContext;
+import io.fleak.zephflow.lib.aws.AwsClientFactory;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
 import io.fleak.zephflow.lib.commands.source.SourceCommandFactory;
 
@@ -24,6 +25,7 @@ public class KinesisSourceCommandFactory extends SourceCommandFactory {
         nodeId,
         jobContext,
         new JsonConfigParser<>(KinesisSourceDto.Config.class),
-        new KinesisSourceConfigValidator());
+        new KinesisSourceConfigValidator(),
+        new AwsClientFactory());
   }
 }

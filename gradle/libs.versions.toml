@@ -17,7 +17,7 @@ slf4j = "2.0.17"
 mockito = "5.7.0"
 antlr = "4.13.2"
 jackson = "2.22.2"
-aws = "2.32.1"
+aws = "2.55.14"   # keep aligned with zephflow-plus: a Grid worker runs both on one classpath
 bouncycastle = "1.84"
 awsKinesis = "3.1.1"
 opensearchGrok = "2.19.4"
@@ -121,6 +121,7 @@ aws-kinesis-client = { module = "software.amazon.kinesis:amazon-kinesis-client",
 aws-dynamodb = { module = "software.amazon.awssdk:dynamodb", version.ref = "aws" }
 aws-cloudwatch = { module = "software.amazon.awssdk:cloudwatch", version.ref = "aws" }
 aws-sqs = { module = "software.amazon.awssdk:sqs", version.ref = "aws" }
+aws-sts = { module = "software.amazon.awssdk:sts", version.ref = "aws" }
 
 kafka-clients = { module = "org.apache.kafka:kafka-clients", version.ref = "kafka" }
 

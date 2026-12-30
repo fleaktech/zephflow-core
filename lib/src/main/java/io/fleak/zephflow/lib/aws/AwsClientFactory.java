@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.aws;
 
+import io.fleak.zephflow.lib.credentials.AwsCredential;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import java.io.Serializable;
 import java.net.URI;
@@ -25,7 +26,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
-import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.awscore.client.builder.AwsClientBuilder;
 import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
 import software.amazon.awssdk.core.checksums.ResponseChecksumValidation;
@@ -39,6 +40,7 @@ import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
 import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.transfer.s3.S3TransferManager;
 
 /** Created by bolei on 8/6/24 */
@@ -90,18 +92,41 @@ public class AwsClientFactory implements Serializable {
     return kinesisClientBuilder.region(region).build();
   }
 
-  public KinesisClient createKinesisClient(
-      String regionStr, UsernamePasswordCredential usernamePasswordCredential) {
-    var builder = KinesisClient.builder();
-    builder = setupClientBuilder(builder, regionStr, usernamePasswordCredential);
-    return builder.build();
+  /**
+   * What clients sign with for {@code credential}; null is the identity of the process. A role is
+   * assumed here with that identity, so a role AWS refuses fails the caller's start.
+   */
+  public AwsCredentialsSource credentialsSource(@Nullable AwsCredential credential) {
+    return switch (credential) {
+      case null -> AwsCredentialsSource.processIdentity();
+      case AwsCredential.AccessKey key ->
+          AwsCredentialsSource.signingWith(
+              AwsBasicCredentials.create(key.accessKeyId(), key.secretAccessKey()));
+      case AwsCredential.Session session ->
+          AwsCredentialsSource.signingWith(
+              AwsSessionCredentials.create(
+                  session.accessKeyId(), session.secretAccessKey(), session.sessionToken()));
+      case AwsCredential.Role role ->
+          AssumedRole.assume(role, createStsClient(AssumedRole.stsRegion(role)));
+    };
+  }
+
+  /** Signs with the identity of the process. */
+  protected StsClient createStsClient(Region region) {
+    return StsClient.builder().region(region).build();
+  }
+
+  public KinesisClient kinesisClient(String regionStr, AwsCredentialsSource credentials) {
+    return setupClientBuilder(KinesisClient.builder(), regionStr, credentials).build();
   }
 
   public SqsClient createSqsClient(
       String regionStr, UsernamePasswordCredential usernamePasswordCredential) {
-    var builder = SqsClient.builder();
-    builder = setupClientBuilder(builder, regionStr, usernamePasswordCredential);
-    return builder.build();
+    return sqsClient(regionStr, accessKey(usernamePasswordCredential));
+  }
+
+  public SqsClient sqsClient(String regionStr, AwsCredentialsSource credentials) {
+    return setupClientBuilder(SqsClient.builder(), regionStr, credentials).build();
   }
 
   public S3Client createS3Client(
@@ -109,6 +134,11 @@ public class AwsClientFactory implements Serializable {
       UsernamePasswordCredential usernamePasswordCredential,
       String s3EndpointOverride) {
     return createS3Client(regionStr, usernamePasswordCredential, s3EndpointOverride, null);
+  }
+
+  public S3Client s3Client(
+      String regionStr, AwsCredentialsSource credentials, String s3EndpointOverride) {
+    return s3ClientBuilder(regionStr, credentials, s3EndpointOverride).build();
   }
 
   /**
@@ -122,7 +152,7 @@ public class AwsClientFactory implements Serializable {
       String s3EndpointOverride,
       @Nullable String additionalCaCertificates) {
     S3ClientBuilder builder =
-        s3ClientBuilder(regionStr, usernamePasswordCredential, s3EndpointOverride);
+        s3ClientBuilder(regionStr, accessKey(usernamePasswordCredential), s3EndpointOverride);
     if (StringUtils.isNotBlank(additionalCaCertificates)) {
       builder.httpClientBuilder(trustingAlso(ApacheHttpClient.builder(), additionalCaCertificates));
     }
@@ -164,7 +194,7 @@ public class AwsClientFactory implements Serializable {
     if (StringUtils.isNotBlank(additionalCaCertificates)) {
       trustingAlso(httpClient, additionalCaCertificates);
     }
-    return s3ClientBuilder(regionStr, usernamePasswordCredential, s3EndpointOverride)
+    return s3ClientBuilder(regionStr, accessKey(usernamePasswordCredential), s3EndpointOverride)
         .requestChecksumCalculation(RequestChecksumCalculation.WHEN_REQUIRED)
         .responseChecksumValidation(ResponseChecksumValidation.WHEN_REQUIRED)
         .httpClientBuilder(httpClient)
@@ -180,12 +210,8 @@ public class AwsClientFactory implements Serializable {
   }
 
   private S3ClientBuilder s3ClientBuilder(
-      String regionStr,
-      UsernamePasswordCredential usernamePasswordCredential,
-      String s3EndpointOverride) {
-    var builder = S3Client.builder();
-
-    builder = setupClientBuilder(builder, regionStr, usernamePasswordCredential);
+      String regionStr, AwsCredentialsSource credentials, String s3EndpointOverride) {
+    var builder = setupClientBuilder(S3Client.builder(), regionStr, credentials);
 
     var useForceStyle = Optional.ofNullable(System.getenv("AWS_FORCE_PATH_STYLE")).orElse("");
     if (StringUtils.isEmpty(s3EndpointOverride)) {
@@ -230,12 +256,17 @@ public class AwsClientFactory implements Serializable {
         + (uri.getPort() == -1 ? "" : ":" + uri.getPort());
   }
 
-  public record S3TransferResources(S3AsyncClient asyncClient, S3TransferManager transferManager)
+  public record S3TransferResources(
+      S3AsyncClient asyncClient,
+      S3TransferManager transferManager,
+      AwsCredentialsSource credentials)
       implements AutoCloseable {
     @Override
     public void close() {
-      transferManager.close();
-      asyncClient.close();
+      try (credentials) {
+        transferManager.close();
+        asyncClient.close();
+      }
     }
   }
 
@@ -243,16 +274,15 @@ public class AwsClientFactory implements Serializable {
       String regionStr,
       UsernamePasswordCredential usernamePasswordCredential,
       String s3EndpointOverride) {
+    return s3TransferResources(
+        regionStr, accessKey(usernamePasswordCredential), s3EndpointOverride);
+  }
 
-    Region region = AwsUtils.parseRegion(regionStr);
-    var asyncBuilder = S3AsyncClient.builder().region(region).multipartEnabled(true);
-
-    if (usernamePasswordCredential != null) {
-      var awsCredentials =
-          AwsBasicCredentials.create(
-              usernamePasswordCredential.getUsername(), usernamePasswordCredential.getPassword());
-      asyncBuilder.credentialsProvider(StaticCredentialsProvider.create(awsCredentials));
-    }
+  /** The resources own {@code credentials} and close them after the clients. */
+  public S3TransferResources s3TransferResources(
+      String regionStr, AwsCredentialsSource credentials, String s3EndpointOverride) {
+    var asyncBuilder =
+        setupClientBuilder(S3AsyncClient.builder(), regionStr, credentials).multipartEnabled(true);
 
     var useForceStyle = Optional.ofNullable(System.getenv("AWS_FORCE_PATH_STYLE")).orElse("");
     if (StringUtils.isEmpty(s3EndpointOverride)) {
@@ -272,23 +302,27 @@ public class AwsClientFactory implements Serializable {
 
     S3AsyncClient asyncClient = asyncBuilder.build();
     S3TransferManager transferManager = S3TransferManager.builder().s3Client(asyncClient).build();
-    return new S3TransferResources(asyncClient, transferManager);
+    return new S3TransferResources(asyncClient, transferManager, credentials);
+  }
+
+  private static AwsCredentialsSource accessKey(
+      @Nullable UsernamePasswordCredential usernamePasswordCredential) {
+    if (usernamePasswordCredential == null) {
+      return AwsCredentialsSource.processIdentity();
+    }
+    return AwsCredentialsSource.signingWith(
+        AwsBasicCredentials.create(
+            usernamePasswordCredential.getUsername(), usernamePasswordCredential.getPassword()));
   }
 
   private static <BuilderT extends AwsClientBuilder<BuilderT, ClientT>, ClientT>
       BuilderT setupClientBuilder(
-          BuilderT builder,
-          String regionStr,
-          UsernamePasswordCredential usernamePasswordCredential) {
-    Region region = AwsUtils.parseRegion(regionStr);
-    builder.region(region);
+          BuilderT builder, String regionStr, AwsCredentialsSource credentials) {
+    builder.region(AwsUtils.parseRegion(regionStr));
     // by default the SDK uses the default credential provider chain
     // see https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/credentials-chain.html
-    if (usernamePasswordCredential != null) {
-      var awsCredentials =
-          AwsBasicCredentials.create(
-              usernamePasswordCredential.getUsername(), usernamePasswordCredential.getPassword());
-      builder = builder.credentialsProvider(StaticCredentialsProvider.create(awsCredentials));
+    if (credentials.provider() != null) {
+      builder.credentialsProvider(credentials.provider());
     }
     return builder;
   }

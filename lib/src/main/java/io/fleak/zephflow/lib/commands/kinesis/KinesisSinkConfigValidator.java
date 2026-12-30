@@ -43,7 +43,7 @@ public class KinesisSinkConfigValidator implements ConfigValidator {
   public void validateConfig(CommandConfig commandConfig, String nodeId, JobContext jobContext) {
     KinesisSinkDto.Config config = (KinesisSinkDto.Config) commandConfig;
     if (enforceCredentials(jobContext)) {
-      lookupUsernamePasswordCredential(jobContext, config.getCredentialId());
+      checkAwsCredential(jobContext, config.getCredentialId());
     }
     SinkEncoding.validate(config.getEncoding(), CAPABILITY);
     if (StringUtils.trimToNull(config.getPartitionKeyFieldExpressionStr()) != null) {

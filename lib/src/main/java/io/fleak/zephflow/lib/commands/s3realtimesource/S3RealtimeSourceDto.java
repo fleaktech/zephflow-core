@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.s3realtimesource;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.fleak.zephflow.api.CommandConfig;
 import io.fleak.zephflow.lib.serdes.decode.config.DecodingConfig;
 import lombok.*;
@@ -51,6 +52,14 @@ public interface S3RealtimeSourceDto {
      * Optional S3 credential override for cross-account buckets; defaults to {@code credentialId}.
      */
     private String s3CredentialId;
+
+    /**
+     * When true the node never signs with the identity of the process: it fails to start unless
+     * {@code credentialId} gives an access key, a session or a role. An engine that predates this
+     * field rejects it, so a node that sets it cannot run on one.
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Boolean credentialRequired;
 
     private String s3RegionStr;
 

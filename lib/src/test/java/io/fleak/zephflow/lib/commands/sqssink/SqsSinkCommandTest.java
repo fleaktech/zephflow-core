@@ -22,6 +22,7 @@ import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.api.structure.StringPrimitiveFleakData;
 import io.fleak.zephflow.lib.TestUtils;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
 import io.fleak.zephflow.lib.serdes.encode.EncodeTestSupport;
 import java.util.HashMap;
@@ -119,7 +120,8 @@ class SqsSinkCommandTest {
       Map<String, Object> format, RecordFleakData record) throws Exception {
     AwsClientFactory clients = mock();
     SqsClient sqs = mock();
-    when(clients.createSqsClient(any(), any())).thenReturn(sqs);
+    when(clients.credentialsSource(any())).thenReturn(AwsCredentialsSource.processIdentity());
+    when(clients.sqsClient(any(), any(AwsCredentialsSource.class))).thenReturn(sqs);
     when(sqs.sendMessageBatch(any(SendMessageBatchRequest.class)))
         .thenReturn(
             SendMessageBatchResponse.builder()

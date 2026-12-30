@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.fssource.backend.s3;
 
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.fssource.api.FileKey;
 import io.fleak.zephflow.lib.commands.fssource.api.FileReader;
 import java.io.InputStream;
@@ -22,9 +23,11 @@ import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 public final class S3Reader implements FileReader {
 
   private final S3Client client;
+  private final AwsCredentialsSource credentials;
 
-  public S3Reader(S3Client client) {
+  public S3Reader(S3Client client, AwsCredentialsSource credentials) {
     this.client = client;
+    this.credentials = credentials;
   }
 
   @Override
@@ -38,6 +41,8 @@ public final class S3Reader implements FileReader {
 
   @Override
   public void close() {
-    client.close();
+    try (credentials) {
+      client.close();
+    }
   }
 }

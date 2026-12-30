@@ -76,6 +76,7 @@ class S3RealtimeSourceFetcherTest {
     return new S3RealtimeSourceFetcher(
         sqsClient,
         s3Clients,
+        List.of(),
         QUEUE_URL,
         10,
         20,
@@ -351,6 +352,7 @@ class S3RealtimeSourceFetcherTest {
         new S3RealtimeSourceFetcher(
             sqsClient,
             s3Clients,
+            List.of(),
             QUEUE_URL,
             10,
             20,

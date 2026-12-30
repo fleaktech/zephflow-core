@@ -21,6 +21,7 @@ import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.credentials.ApiKeyCredential;
+import io.fleak.zephflow.lib.credentials.AwsCredential;
 import io.fleak.zephflow.lib.credentials.DatabricksCredential;
 import io.fleak.zephflow.lib.credentials.GcpCredential;
 import io.fleak.zephflow.lib.credentials.RSAPrivateKeyCredential;
@@ -35,6 +36,7 @@ import java.security.SecureRandom;
 import java.util.*;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import javax.annotation.Nullable;
 import lombok.NonNull;
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.tree.ParseTree;
@@ -340,6 +342,58 @@ public interface MiscUtils {
     T value = OBJECT_MAPPER.convertValue(rawValue, clz);
     Preconditions.checkNotNull(value);
     return value;
+  }
+
+  /**
+   * What an AWS node signs with. Empty means the identity of the process: a blank id, no entry
+   * under the id, or an entry without a key. An entry that is not an access key, a session or a
+   * role is an error, as is an empty result when {@code credentialRequired}.
+   */
+  static Optional<AwsCredential> lookupAwsCredentialOpt(
+      JobContext jobContext, String credentialId, @Nullable Boolean credentialRequired) {
+    Object entry =
+        StringUtils.isBlank(credentialId)
+            ? null
+            : MapUtils.getObject(jobContext.getOtherProperties(), credentialId);
+    Optional<AwsCredential> credential =
+        entry == null ? Optional.empty() : readAwsCredential(credentialId, entry);
+    if (Boolean.TRUE.equals(credentialRequired) && credential.isEmpty()) {
+      throw new IllegalArgumentException(
+          "this node must sign with an AWS credential, and credentialId "
+              + (StringUtils.isBlank(credentialId) ? "is blank" : credentialId + " gives none"));
+    }
+    return credential;
+  }
+
+  /**
+   * Closes what start-up already opened when a later start-up step failed, keeping {@code failure}
+   * as the error and any close failure suppressed on it.
+   */
+  static void closeAfterFailure(AutoCloseable opened, Throwable failure) {
+    if (opened == null) {
+      return;
+    }
+    try {
+      opened.close();
+    } catch (Exception closeFailure) {
+      failure.addSuppressed(closeFailure);
+    }
+  }
+
+  static void checkAwsCredential(JobContext jobContext, String credentialId) {
+    Preconditions.checkNotNull(credentialId, "credentialId not provided");
+    Object entry = MapUtils.getObject(jobContext.getOtherProperties(), credentialId);
+    Preconditions.checkNotNull(entry, "no value found for key: %s", credentialId);
+    readAwsCredential(credentialId, entry);
+  }
+
+  private static Optional<AwsCredential> readAwsCredential(String credentialId, Object entry) {
+    try {
+      return AwsCredential.fromEntry(entry);
+    } catch (IllegalArgumentException unreadable) {
+      throw new IllegalArgumentException(
+          "the credential " + credentialId + " " + unreadable.getMessage());
+    }
   }
 
   static Optional<UsernamePasswordCredential> lookupUsernamePasswordCredentialOpt(
