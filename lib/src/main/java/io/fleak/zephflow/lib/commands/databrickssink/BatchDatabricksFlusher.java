@@ -37,8 +37,11 @@ import io.fleak.zephflow.lib.parquet.ColumnarBatchConverter;
 import io.fleak.zephflow.lib.parquet.InvalidRecordException;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
 import java.util.concurrent.locks.ReentrantLock;
 import lombok.NonNull;
@@ -628,44 +631,82 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     closed = true;
 
     log.info("Closing BatchDatabricksFlusher...");
-    if (boundedHooks != null) discardPendingRecords();
-    stopFlushTimer();
-
-    List<Pair<RecordFleakData, Map<String, Object>>> snapshot = swapBufferIfNotEmpty();
-
-    if (snapshot != null) {
-      log.info("Flushing {} remaining records during close", snapshot.size());
-      handleOutOfBandFlushErrors(executeFlushOutOfBand(snapshot, Map.of()));
-    }
-
-    // Acquire flushLock to ensure any in-progress scheduled flush completes
-    // before we clean up temp files it may be using
-    flushLock.lock();
     try {
-      if (Files.exists(tempDirectory)) {
-        try (var paths = Files.walk(tempDirectory)) {
-          paths
-              .sorted(Comparator.reverseOrder())
-              .forEach(
-                  path -> {
-                    try {
-                      Files.delete(path);
-                    } catch (IOException e) {
-                      if (boundedHooks != null) log.warn("Bounded Databricks local cleanup failed");
-                      else log.warn("Failed to delete {}", path, e);
-                    }
-                  });
-        }
+      if (boundedHooks != null) discardPendingRecords();
+      stopFlushTimer();
+
+      List<Pair<RecordFleakData, Map<String, Object>>> snapshot = swapBufferIfNotEmpty();
+
+      if (snapshot != null) {
+        log.info("Flushing {} remaining records during close", snapshot.size());
+        handleOutOfBandFlushErrors(executeFlushOutOfBand(snapshot, Map.of()));
+      }
+
+      // Acquire flushLock to ensure any in-progress scheduled flush completes
+      // before we clean up temp files it may be using
+      flushLock.lock();
+      try {
+        deleteTemporaryFiles();
+      } finally {
+        flushLock.unlock();
       }
     } finally {
-      flushLock.unlock();
-    }
-
-    if (dlqWriter != null) {
-      dlqWriter.close();
+      closeDeadLetterWriter();
     }
 
     log.info("BatchDatabricksFlusher closed successfully");
+  }
+
+  /** A copy that outlived the termination deadline may be deleting its own files meanwhile. */
+  private void deleteTemporaryFiles() {
+    try {
+      Files.walkFileTree(
+          tempDirectory,
+          new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
+              return deleteTemporaryFile(file);
+            }
+
+            @Override
+            public FileVisitResult visitFileFailed(Path file, IOException failure) {
+              return deleteTemporaryFile(file);
+            }
+
+            @Override
+            public FileVisitResult postVisitDirectory(Path directory, IOException failure) {
+              return deleteTemporaryFile(directory);
+            }
+          });
+    } catch (IOException | RuntimeException failure) {
+      warnLocalCleanupFailed(tempDirectory, failure);
+    }
+  }
+
+  private FileVisitResult deleteTemporaryFile(Path path) {
+    try {
+      Files.deleteIfExists(path);
+    } catch (IOException failure) {
+      warnLocalCleanupFailed(path, failure);
+    }
+    return FileVisitResult.CONTINUE;
+  }
+
+  private void warnLocalCleanupFailed(Path path, Exception failure) {
+    if (boundedHooks != null) log.warn("Bounded Databricks local cleanup failed");
+    else log.warn("Failed to delete {}", path, failure);
+  }
+
+  private void closeDeadLetterWriter() {
+    if (dlqWriter == null) {
+      return;
+    }
+    try {
+      dlqWriter.close();
+    } catch (IOException | RuntimeException failure) {
+      if (boundedHooks != null) log.warn("Bounded Databricks DLQ cleanup failed");
+      else log.warn("Failed to close DLQ writer", failure);
+    }
   }
 
   private record IndexedRecord(int index, Pair<RecordFleakData, Map<String, Object>> pair) {}
