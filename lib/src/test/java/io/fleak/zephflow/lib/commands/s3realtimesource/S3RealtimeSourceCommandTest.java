@@ -27,12 +27,14 @@ import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.TestUtils;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
+import io.fleak.zephflow.lib.aws.RoleTestSupport;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.commands.source.BatchEmittingConverter;
 import io.fleak.zephflow.lib.commands.source.SimpleSourceCommand;
 import io.fleak.zephflow.lib.commands.source.SourceExecutionContext;
-import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
+import io.fleak.zephflow.lib.credentials.AwsCredential;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import java.io.ByteArrayInputStream;
@@ -96,15 +98,15 @@ class S3RealtimeSourceCommandTest {
       throws Exception {
     JobContext job = TestUtils.buildJobContext(new HashMap<>());
     Map<String, Object> config = config();
-    UsernamePasswordCredential queueCredential = null;
-    UsernamePasswordCredential objectCredential = null;
+    AwsCredential queueCredential = null;
+    AwsCredential objectCredential = null;
     if (!mode.equals("default")) {
       config.put("credentialId", "queue-credential");
       job.getOtherProperties()
           .put(
               "queue-credential",
               new HashMap<>(Map.of("username", "queue-key", "password", "queue-secret")));
-      queueCredential = new UsernamePasswordCredential("queue-key", "queue-secret");
+      queueCredential = new AwsCredential.AccessKey("queue-key", "queue-secret");
       objectCredential = queueCredential;
     }
     if (mode.equals("override")) {
@@ -113,19 +115,25 @@ class S3RealtimeSourceCommandTest {
           .put(
               "s3-credential",
               new HashMap<>(Map.of("username", "s3-key", "password", "s3-secret")));
-      objectCredential = new UsernamePasswordCredential("s3-key", "s3-secret");
+      objectCredential = new AwsCredential.AccessKey("s3-key", "s3-secret");
     }
     config.put("s3RegionStr", "ap-south-1");
     config.put("s3EndpointOverride", "http://localhost:4566");
     AwsClientFactory factory = mock(AwsClientFactory.class);
+    AwsCredentialsSource queueCredentials = RoleTestSupport.credentialsSourceMock();
+    AwsCredentialsSource objectCredentials =
+        mode.equals("override") ? RoleTestSupport.credentialsSourceMock() : queueCredentials;
+    when(factory.credentialsSource(queueCredential)).thenReturn(queueCredentials);
+    if (mode.equals("override")) {
+      when(factory.credentialsSource(objectCredential)).thenReturn(objectCredentials);
+    }
     SqsClient sqs = mock(SqsClient.class);
     S3Client europe = mock(S3Client.class);
     S3Client west = mock(S3Client.class);
-    when(factory.createSqsClient(eq("us-east-1"), eq(queueCredential))).thenReturn(sqs);
-    when(factory.createS3Client(
-            eq("eu-central-1"), eq(objectCredential), eq("http://localhost:4566")))
+    when(factory.sqsClient("us-east-1", queueCredentials)).thenReturn(sqs);
+    when(factory.s3Client("eu-central-1", objectCredentials, "http://localhost:4566"))
         .thenReturn(europe);
-    when(factory.createS3Client(eq("us-west-2"), eq(objectCredential), eq("http://localhost:4566")))
+    when(factory.s3Client("us-west-2", objectCredentials, "http://localhost:4566"))
         .thenReturn(west);
     when(europe.getObject(any(GetObjectRequest.class)))
         .thenAnswer(invocation -> stream("{\"region\":\"europe\"}"));
@@ -133,8 +141,12 @@ class S3RealtimeSourceCommandTest {
         .thenAnswer(invocation -> stream("{\"region\":\"west\"}"));
 
     S3RealtimeSourceCommand command = initialize(job, config, factory);
-    verify(factory).createSqsClient("us-east-1", queueCredential);
-    verify(factory, never()).createS3Client(any(), any(), any());
+    verify(factory).credentialsSource(queueCredential);
+    if (mode.equals("override")) {
+      verify(factory).credentialsSource(objectCredential);
+    }
+    verify(factory).sqsClient("us-east-1", queueCredentials);
+    verify(factory, never()).s3Client(any(), any(AwsCredentialsSource.class), any());
     SourceExecutionContext<S3EventMessage> context = context(command);
     S3EventMessage first =
         message(
@@ -146,8 +158,8 @@ class S3RealtimeSourceCommandTest {
         message("second", List.of(new S3ObjectRef("b", "three", "eu-central-1")));
     assertEquals(2, emitted(context, first).size());
     assertEquals(1, emitted(context, second).size());
-    verify(factory).createS3Client("eu-central-1", objectCredential, "http://localhost:4566");
-    verify(factory).createS3Client("us-west-2", objectCredential, "http://localhost:4566");
+    verify(factory).s3Client("eu-central-1", objectCredentials, "http://localhost:4566");
+    verify(factory).s3Client("us-west-2", objectCredentials, "http://localhost:4566");
     verifyNoMoreInteractions(factory);
     verify(europe, times(2)).getObject(any(GetObjectRequest.class));
     verify(west).getObject(any(GetObjectRequest.class));
@@ -164,17 +176,22 @@ class S3RealtimeSourceCommandTest {
                 .queueUrl((String) config.get("queueUrl"))
                 .receiptHandle("second")
                 .build());
+    verify(queueCredentials, never()).close();
+    verify(objectCredentials, never()).close();
     command.terminate();
     verify(sqs).close();
     verify(europe).close();
     verify(west).close();
+    verify(queueCredentials, atLeastOnce()).close();
+    verify(objectCredentials, atLeastOnce()).close();
   }
 
   @Test
   void notS3MessageCountsAsDeserializeFailureOnThePanelCounter() throws Exception {
     AwsClientFactory factory = mock(AwsClientFactory.class);
     SqsClient sqs = mock(SqsClient.class);
-    when(factory.createSqsClient(any(), any())).thenReturn(sqs);
+    when(factory.credentialsSource(any())).thenReturn(AwsCredentialsSource.processIdentity());
+    when(factory.sqsClient(any(), any(AwsCredentialsSource.class))).thenReturn(sqs);
     when(sqs.receiveMessage(any(ReceiveMessageRequest.class)))
         .thenReturn(
             ReceiveMessageResponse.builder()
@@ -217,7 +234,8 @@ class S3RealtimeSourceCommandTest {
     DlqWriter dlq = mock(DlqWriter.class);
     AwsClientFactory factory = mock(AwsClientFactory.class);
     SqsClient sqs = mock(SqsClient.class);
-    when(factory.createSqsClient(any(), any())).thenReturn(sqs);
+    when(factory.credentialsSource(any())).thenReturn(AwsCredentialsSource.processIdentity());
+    when(factory.sqsClient(any(), any(AwsCredentialsSource.class))).thenReturn(sqs);
     S3RealtimeSourceCommand command;
     try (var dlqFactory = mockStatic(DlqWriterFactory.class)) {
       dlqFactory
@@ -247,9 +265,12 @@ class S3RealtimeSourceCommandTest {
     SqsClient sqs = mock(SqsClient.class);
     S3Client europe = mock(S3Client.class);
     S3Client west = mock(S3Client.class);
-    when(factory.createSqsClient(any(), any())).thenReturn(sqs);
-    when(factory.createS3Client(eq("eu-central-1"), any(), any())).thenReturn(europe);
-    when(factory.createS3Client(eq("us-west-2"), any(), any())).thenReturn(west);
+    when(factory.credentialsSource(any())).thenReturn(AwsCredentialsSource.processIdentity());
+    when(factory.sqsClient(any(), any(AwsCredentialsSource.class))).thenReturn(sqs);
+    when(factory.s3Client(eq("eu-central-1"), any(AwsCredentialsSource.class), any()))
+        .thenReturn(europe);
+    when(factory.s3Client(eq("us-west-2"), any(AwsCredentialsSource.class), any()))
+        .thenReturn(west);
     when(europe.getObject(any(GetObjectRequest.class)))
         .thenAnswer(invocation -> stream("{\"ok\":1}"));
     when(west.getObject(any(GetObjectRequest.class)))
@@ -373,15 +394,18 @@ class S3RealtimeSourceCommandTest {
     SqsClient sqs = mock(SqsClient.class);
     S3Client europe = mock(S3Client.class);
     S3Client west = mock(S3Client.class);
-    when(factory.createSqsClient(any(), any())).thenReturn(sqs);
-    when(factory.createS3Client(eq("eu-central-1"), any(), any())).thenReturn(europe);
+    when(factory.credentialsSource(any())).thenReturn(AwsCredentialsSource.processIdentity());
+    when(factory.sqsClient(any(), any(AwsCredentialsSource.class))).thenReturn(sqs);
+    when(factory.s3Client(eq("eu-central-1"), any(AwsCredentialsSource.class), any()))
+        .thenReturn(europe);
     when(europe.getObject(any(GetObjectRequest.class)))
         .thenAnswer(invocation -> stream("{\"ok\":1}"));
     if (failureMode.equals("factory")) {
-      when(factory.createS3Client(eq("us-west-2"), any(), any()))
+      when(factory.s3Client(eq("us-west-2"), any(AwsCredentialsSource.class), any()))
           .thenThrow(new IllegalStateException("factory failed"));
     } else {
-      when(factory.createS3Client(eq("us-west-2"), any(), any())).thenReturn(west);
+      when(factory.s3Client(eq("us-west-2"), any(AwsCredentialsSource.class), any()))
+          .thenReturn(west);
       if (failureMode.equals("download")) {
         when(west.getObject(any(GetObjectRequest.class)))
             .thenThrow(new IllegalStateException("download failed"));
@@ -413,7 +437,9 @@ class S3RealtimeSourceCommandTest {
   @Test
   void theSpoolDirectoryIsCreatedOnInitializeAndDeletedOnTerminate() throws Exception {
     AwsClientFactory factory = mock(AwsClientFactory.class);
-    when(factory.createSqsClient(any(), any())).thenReturn(mock(SqsClient.class));
+    when(factory.credentialsSource(any())).thenReturn(AwsCredentialsSource.processIdentity());
+    when(factory.sqsClient(any(), any(AwsCredentialsSource.class)))
+        .thenReturn(mock(SqsClient.class));
 
     S3RealtimeSourceCommand command =
         initialize(TestUtils.buildJobContext(new HashMap<>()), config(), factory);

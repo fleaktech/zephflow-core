@@ -25,11 +25,9 @@ import io.fleak.zephflow.lib.commands.sink.PassThroughMessagePreProcessor;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
 import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
-import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import io.fleak.zephflow.lib.serdes.encode.EncodingCompiler;
-import java.util.Optional;
 import org.apache.commons.lang3.StringUtils;
 
 public class S3SinkCommand extends SimpleSinkCommand<RecordFleakData> {
@@ -37,7 +35,7 @@ public class S3SinkCommand extends SimpleSinkCommand<RecordFleakData> {
 
   private final AwsClientFactory awsClientFactory;
 
-  protected S3SinkCommand(
+  public S3SinkCommand(
       String nodeId,
       JobContext jobContext,
       ConfigParser configParser,
@@ -108,14 +106,31 @@ public class S3SinkCommand extends SimpleSinkCommand<RecordFleakData> {
       JobContext jobContext,
       SinkCounters counters,
       MetricClientProvider metricClientProvider) {
-    Optional<UsernamePasswordCredential> usernamePasswordCredentialOpt =
-        lookupUsernamePasswordCredentialOpt(jobContext, config.getCredentialId());
     AwsClientFactory.S3TransferResources s3TransferResources =
-        awsClientFactory.createS3TransferResources(
-            config.getRegionStr(),
-            usernamePasswordCredentialOpt.orElse(null),
-            config.getS3EndpointOverride());
+        awsClientFactory
+            .credentialsSource(
+                lookupAwsCredentialOpt(
+                        jobContext, config.getCredentialId(), config.getCredentialRequired())
+                    .orElse(null))
+            .ownedBy(
+                credentials ->
+                    awsClientFactory.s3TransferResources(
+                        config.getRegionStr(), credentials, config.getS3EndpointOverride()));
+    try {
+      return createS3Flusher(
+          config, jobContext, counters, metricClientProvider, s3TransferResources);
+    } catch (RuntimeException | Error failure) {
+      closeAfterFailure(s3TransferResources, failure);
+      throw failure;
+    }
+  }
 
+  private BatchS3Flusher createS3Flusher(
+      S3SinkDto.Config config,
+      JobContext jobContext,
+      SinkCounters counters,
+      MetricClientProvider metricClientProvider,
+      AwsClientFactory.S3TransferResources s3TransferResources) {
     BlobFileWriter<RecordFleakData> fileWriter =
         EncodingCompiler.fileWriter(config.getEncoding(), S3SinkConfigValidator.CAPABILITY);
     String keyPrefix = (String) jobContext.getOtherProperties().get(JobContext.DATA_KEY_PREFIX);

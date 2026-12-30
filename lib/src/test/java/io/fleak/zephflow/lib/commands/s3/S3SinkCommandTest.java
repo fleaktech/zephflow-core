@@ -32,6 +32,7 @@ import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.TestUtils;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.filedecode.Decodings;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
 import io.fleak.zephflow.lib.dlq.S3DlqWriterTest;
@@ -75,7 +76,10 @@ public class S3SinkCommandTest {
   public void setup() {
     System.setProperty("aws.accessKeyId", minioContainer.getUserName());
     System.setProperty("aws.secretAccessKey", minioContainer.getPassword());
-    s3Client = new AwsClientFactory().createS3Client(REGION_STR, null, minioContainer.getS3URL());
+    s3Client =
+        new AwsClientFactory()
+            .s3Client(
+                REGION_STR, AwsCredentialsSource.processIdentity(), minioContainer.getS3URL());
     s3Client.createBucket(b -> b.bucket(BUCKET_NAME));
   }
 

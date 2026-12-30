@@ -14,16 +14,20 @@
 package io.fleak.zephflow.lib.utils;
 
 import static io.fleak.zephflow.lib.utils.MiscUtils.*;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.credentials.RSAPrivateKeyCredential;
+import java.io.Closeable;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
@@ -134,5 +138,37 @@ class MiscUtilsTest {
     JobContext jobContext = JobContext.builder().otherProperties(Map.of()).build();
     assertThrows(
         RuntimeException.class, () -> MiscUtils.lookupRSAPrivateKeyCredential(jobContext, "nope"));
+  }
+
+  @Test
+  void closeAfterFailure_closesWhatWasOpenedAndKeepsTheFailureClean() throws Exception {
+    Closeable opened = mock(Closeable.class);
+    IllegalStateException failure = new IllegalStateException("start failed");
+
+    closeAfterFailure(opened, failure);
+
+    verify(opened).close();
+    assertEquals(0, failure.getSuppressed().length);
+  }
+
+  @Test
+  void closeAfterFailure_keepsACloseFailureSuppressedOnTheStartFailure() throws Exception {
+    Closeable opened = mock(Closeable.class);
+    IOException closeFailure = new IOException("close failed");
+    doThrow(closeFailure).when(opened).close();
+    IllegalStateException failure = new IllegalStateException("start failed");
+
+    closeAfterFailure(opened, failure);
+
+    assertArrayEquals(new Throwable[] {closeFailure}, failure.getSuppressed());
+  }
+
+  @Test
+  void closeAfterFailure_withNothingOpenedLeavesTheFailureAlone() {
+    IllegalStateException failure = new IllegalStateException("start failed");
+
+    closeAfterFailure(null, failure);
+
+    assertEquals(0, failure.getSuppressed().length);
   }
 }

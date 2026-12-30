@@ -22,6 +22,7 @@ import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.JsonConfigParser;
 import java.util.List;
 import java.util.Map;
@@ -48,7 +49,10 @@ class KinesisSinkCommandTest {
                     PutRecordsResultEntry.builder().build())
                 .build());
     AwsClientFactory awsClientFactory = mock();
-    when(awsClientFactory.createKinesisClient(any(), any())).thenReturn(kinesisClient);
+    when(awsClientFactory.credentialsSource(any()))
+        .thenReturn(AwsCredentialsSource.processIdentity());
+    when(awsClientFactory.kinesisClient(any(), any(AwsCredentialsSource.class)))
+        .thenReturn(kinesisClient);
 
     var command =
         new KinesisSinkCommand(

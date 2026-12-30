@@ -28,6 +28,7 @@ import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.TestUtils;
 import io.fleak.zephflow.lib.aws.AwsClientFactory;
+import io.fleak.zephflow.lib.aws.AwsCredentialsSource;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
 import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
 import io.fleak.zephflow.lib.dlq.S3DlqWriterTest;
@@ -87,7 +88,9 @@ class S3SinkStoreForwardTest {
   void setUp() {
     System.setProperty("aws.accessKeyId", minio.getUserName());
     System.setProperty("aws.secretAccessKey", minio.getPassword());
-    s3Client = new AwsClientFactory().createS3Client(REGION, null, minio.getS3URL());
+    s3Client =
+        new AwsClientFactory()
+            .s3Client(REGION, AwsCredentialsSource.processIdentity(), minio.getS3URL());
     bucket = "sf-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
   }
 

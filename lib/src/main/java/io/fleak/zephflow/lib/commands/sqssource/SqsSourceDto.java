@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.sqssource;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.fleak.zephflow.api.CommandConfig;
 import io.fleak.zephflow.lib.serdes.decode.config.DecodingConfig;
 import lombok.*;
@@ -37,6 +38,15 @@ public interface SqsSourceDto {
     private DecodingConfig decoding;
 
     private String credentialId;
+
+    /**
+     * When true the node never signs with the identity of the process: it fails to start unless
+     * {@code credentialId} gives an access key, a session or a role. An engine that predates this
+     * field rejects it, so a node that sets it cannot run on one.
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Boolean credentialRequired;
+
     @Builder.Default private Integer maxNumberOfMessages = DEFAULT_MAX_NUMBER_OF_MESSAGES;
     @Builder.Default private Integer waitTimeSeconds = DEFAULT_WAIT_TIME_SECONDS;
     @Builder.Default private Integer visibilityTimeoutSeconds = DEFAULT_VISIBILITY_TIMEOUT_SECONDS;

@@ -85,6 +85,7 @@ class S3RealtimeSourceBufferedSinkDeliveryTest {
         new S3RealtimeSourceFetcher(
             sqsClient,
             new S3RegionalClientProvider(region -> mock(S3Client.class)),
+            List.of(),
             QUEUE_URL,
             10,
             0,
