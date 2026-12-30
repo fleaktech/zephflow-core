@@ -52,7 +52,8 @@ public interface CommitBarrierSink {
   /**
    * Returns, once each, the attributed writes the target system rejected for what they hold after
    * the write returned. Complete for every write made so far once {@link
-   * #awaitDeliveryConfirmation} or {@link #markDelivery} has returned.
+   * #awaitDeliveryConfirmation} has returned or the check from {@link #markDelivery} reports them
+   * delivered.
    */
   default List<RejectedWrite> takeRejectedWrites() {
     return List.of();

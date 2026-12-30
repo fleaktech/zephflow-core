@@ -126,7 +126,7 @@ notification, never a cut-off record.
 | `Failed` or `Oversized`, terminal | Added to the object's summary for its kind (an `Oversized`'s: its limit); the object ends |
 | A failed download, `SourceReadException`, or any other exception while handling the object (including resolving its region's client) | Added to the object's summary; the object ends |
 | Exception from downstream (`accept`) | A failed-record entry for each record that failed, or for every record of the batch (below); decoding goes on with the next batch |
-| A sink rejects a record after `accept` returned (a Kafka sink's late broker rejection) | A failed-record entry for that record, or for every record of the batch when a node before the sink made the rejected record; written before the message is committed |
+| A sink rejects a record after `accept` returned (a Kafka sink's late broker rejection, or a buffered sink's timed write) | A failed-record entry for that record, or for every record of the batch when a node before the sink made the rejected record; written before the message is committed |
 
 So I3 holds for the bad records whose bytes the decoder hands over and that fit in 128 KiB; the
 others are listed in their object's summary by index and position, and recovered from the object.
