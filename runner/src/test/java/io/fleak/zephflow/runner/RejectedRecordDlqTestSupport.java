@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
@@ -52,11 +53,14 @@ import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringSerializer;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
 import org.testcontainers.containers.MinIOContainer;
 import org.testcontainers.kafka.KafkaContainer;
+import org.testcontainers.lifecycle.Startables;
 import org.testcontainers.utility.DockerImageName;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.S3Object;
@@ -64,33 +68,45 @@ import software.amazon.awssdk.services.s3.model.S3Object;
 /** Runs a source to a sink that rejects a record, with an S3 dead-letter queue. */
 abstract class RejectedRecordDlqTestSupport {
 
-  private static final String INPUT_TOPIC = "rejected_input";
-  private static final String GROUP = "rejected_group";
-  static final String BUCKET = "dead-letters";
   static final String REGION = "us-east-1";
   static final String CREDENTIAL = "sink-credential";
-  private static final TopicPartition INPUT = new TopicPartition(INPUT_TOPIC, 0);
 
   record StoredDeadLetter(String key, String value, String nodeId, String errorMessage) {}
 
   private final ExecutorService pipeline = Executors.newSingleThreadExecutor();
   final AtomicLong sinkErrors = new AtomicLong();
-  final KafkaContainer broker = new KafkaContainer("apache/kafka-native:3.8.0");
-  final MinIOContainer store =
+  static final KafkaContainer broker = new KafkaContainer("apache/kafka-native:3.8.0");
+  static final MinIOContainer store =
       new MinIOContainer(
               DockerImageName.parse("pgsty/minio:RELEASE.2026-08-04T00-00-00Z")
                   .asCompatibleSubstituteFor("minio/minio"))
           .withCommand("server /data");
 
+  /** The containers serve every test of a class, so each test has its own topics and buckets. */
+  final String testId = UUID.randomUUID().toString();
+
+  private final String inputTopic = "input-" + testId;
+  private final String group = "group-" + testId;
+  private final String deadLetterBucket = "dead-letters-" + testId;
+
   @TempDir Path dir;
+
+  @BeforeAll
+  static void startContainers() {
+    Startables.deepStart(broker, store).join();
+  }
+
+  @AfterAll
+  static void stopContainers() {
+    store.stop();
+    broker.stop();
+  }
 
   @BeforeEach
   void start() throws Exception {
-    broker.start();
-    store.start();
-    createTopic(new NewTopic(INPUT_TOPIC, 1, (short) 1));
+    createTopic(new NewTopic(inputTopic, 1, (short) 1));
     try (S3Client s3 = s3()) {
-      s3.createBucket(b -> b.bucket(BUCKET));
+      s3.createBucket(b -> b.bucket(deadLetterBucket));
     }
   }
 
@@ -103,8 +119,6 @@ abstract class RejectedRecordDlqTestSupport {
   @AfterEach
   void stop() {
     pipeline.shutdownNow();
-    store.stop();
-    broker.stop();
   }
 
   /** Runs the pipeline until the source has committed every message, then drains it. */
@@ -128,7 +142,7 @@ abstract class RejectedRecordDlqTestSupport {
             new StringSerializer(),
             new StringSerializer())) {
       valueByKey.forEach(
-          (key, value) -> producer.send(new ProducerRecord<>(INPUT_TOPIC, key, value)));
+          (key, value) -> producer.send(new ProducerRecord<>(inputTopic, key, value)));
       producer.flush();
     }
     try (AdminClient admin = admin()) {
@@ -194,10 +208,10 @@ abstract class RejectedRecordDlqTestSupport {
       }
       var position =
           admin
-              .listConsumerGroupOffsets(GROUP)
+              .listConsumerGroupOffsets(group)
               .partitionsToOffsetAndMetadata()
               .get(15, TimeUnit.SECONDS)
-              .get(INPUT);
+              .get(new TopicPartition(inputTopic, 0));
       committed = position == null ? -1 : position.offset();
       if (committed >= offset) {
         return;
@@ -210,11 +224,12 @@ abstract class RejectedRecordDlqTestSupport {
   List<StoredDeadLetter> deadLetters() throws Exception {
     List<StoredDeadLetter> deadLetters = new ArrayList<>();
     try (S3Client s3 = s3()) {
-      for (S3Object object : s3.listObjectsV2(b -> b.bucket(BUCKET)).contents()) {
+      for (S3Object object : s3.listObjectsV2(b -> b.bucket(deadLetterBucket)).contents()) {
         if (!object.key().contains("/dead-letters/")) {
           continue;
         }
-        byte[] content = s3.getObjectAsBytes(b -> b.bucket(BUCKET).key(object.key())).asByteArray();
+        byte[] content =
+            s3.getObjectAsBytes(b -> b.bucket(deadLetterBucket).key(object.key())).asByteArray();
         try (DataFileReader<DeadLetter> reader =
             new DataFileReader<>(
                 new SeekableByteArrayInput(content), new SpecificDatumReader<>(DeadLetter.class))) {
@@ -267,7 +282,7 @@ abstract class RejectedRecordDlqTestSupport {
                 .dlqConfig(
                     JobContext.S3DlqConfig.builder()
                         .region(REGION)
-                        .bucket(BUCKET)
+                        .bucket(deadLetterBucket)
                         .batchSize(100)
                         .flushIntervalMillis(60_000)
                         .accessKeyId(store.getUserName())
@@ -288,9 +303,9 @@ abstract class RejectedRecordDlqTestSupport {
                 "broker",
                 broker.getBootstrapServers(),
                 "topic",
-                INPUT_TOPIC,
+                inputTopic,
                 "groupId",
-                GROUP,
+                group,
                 "decoding",
                 Map.of("format", Map.of("type", "json", "mode", "object"))))
         .outputs(List.of(output))
