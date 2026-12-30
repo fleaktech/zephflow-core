@@ -41,6 +41,7 @@ import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.parquet.example.data.Group;
@@ -50,7 +51,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
@@ -63,6 +64,8 @@ class DatabricksParkedRecordsTest {
   private final Workspace workspace = new Workspace();
   private ParkedRecords parked;
   private DatabricksSinkCommand sink;
+  private boolean cleanupAfterCopy = true;
+  private Map<String, String> copyOptions = Map.of();
 
   @BeforeEach
   void setUp() {
@@ -102,7 +105,7 @@ class DatabricksParkedRecordsTest {
     workspace.failure = null;
     awaitDrained(sink);
 
-    assertDelivered(List.of(List.of(1, 2, 3)), 0);
+    assertDelivered(List.of(1, 2, 3), 0);
     assertEquals(workspace.failures.size(), parked.count(METRIC_NAME_SINK_WRITE_FAILURE_COUNT));
   }
 
@@ -119,16 +122,27 @@ class DatabricksParkedRecordsTest {
     workspace.failure = null;
     awaitDrained(sink);
 
-    assertDelivered(List.of(List.of(1, 2, 3)), 0);
+    assertDelivered(List.of(1, 2, 3), 0);
   }
 
   @ParameterizedTest
-  @NullSource
-  @ValueSource(strings = {"42P01", "42501", "42KDG", "22005", "22KD3", "28000", "KD001", "XXKDA"})
-  void recordsStayParkedAndTheReasonIsShownWhileTheTableRefusesEveryRecord(String sqlState)
-      throws Exception {
-    workspace.refusal = sqlState;
-    workspace.refusedIds = Set.of(1, 2, 3);
+  @CsvSource({
+    ",",
+    "42P01, TABLE_OR_VIEW_NOT_FOUND",
+    "42501, INSUFFICIENT_PERMISSIONS",
+    "42KDG, COPY_INTO_SCHEMA_MISMATCH_WITH_TARGET_TABLE",
+    "22005, DELTA_FAILED_TO_MERGE_FIELDS",
+    "22000, STAGING_PATH_CURRENTLY_INACCESSIBLE",
+    "22022, INVALID_CONF_VALUE",
+    "22023, CONFIG_VALUE_REJECTED",
+    "22007, INVALID_DATETIME_PATTERN",
+    "23502, DELTA_MISSING_NOT_NULL_COLUMN_VALUE",
+    "23502,",
+    "KD001, FAILED_READ_FILE"
+  })
+  void recordsStayParkedAndTheReasonIsShownWhileTheTableRefusesEveryRecord(
+      String sqlState, String condition) throws Exception {
+    workspace.refuse(sqlState, condition, 1, 2, 3);
     parked.park(records(1, 2, 3));
     try (BoundedLogCapture logs = new BoundedLogCapture(ChronicleStoreForward.class)) {
       start();
@@ -142,30 +156,195 @@ class DatabricksParkedRecordsTest {
                       + "COPY INTO failed with state FAILED (BAD_REQUEST"
                       + (sqlState == null ? ")" : ", SQLSTATE " + sqlState + ")"))
               .isEmpty());
+      assertEquals(1, workspace.uploadedFolders.size());
     }
 
     workspace.refusedIds = Set.of();
     awaitDrained(sink);
-    assertDelivered(List.of(List.of(1, 2, 3)), 0);
+    assertDelivered(List.of(1, 2, 3), 0);
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"23001", "23502", "22003", "22018"})
-  void aRecordTheTableRefusesIsGivenUpAndTheOthersAreCopiedOnce(String sqlState) throws Exception {
-    workspace.refusal = sqlState;
-    workspace.refusedIds = Set.of(BAD);
+  @CsvSource({
+    "23001, CHECK_CONSTRAINT_VIOLATION",
+    "23001, DELTA_VIOLATE_CONSTRAINT_WITH_VALUES",
+    "23502, DELTA_NOT_NULL_CONSTRAINT_VIOLATED",
+    "22001, DELTA_EXCEED_CHAR_VARCHAR_LIMIT",
+    "22003, CAST_OVERFLOW_IN_TABLE_INSERT",
+    "22018, CAST_INVALID_INPUT",
+    "23001,"
+  })
+  void aRecordTheTableRefusesIsGivenUpAndTheOthersAreLoadedOnce(String sqlState, String condition)
+      throws Exception {
+    workspace.refuse(sqlState, condition, BAD);
     parked.park(records(1, BAD, 3, 4, 5));
     start();
     awaitDrained(sink);
 
-    assertDelivered(List.of(List.of(1, 3, 4, 5)), 1);
+    assertDelivered(List.of(1, 3, 4, 5), 1);
+  }
+
+  @Test
+  void aCopyWhoseAnswerIsLostIsSentAgainFromTheSameFolder() throws Exception {
+    workspace.loseCopyAnswers = true;
+    parked.park(records(1, 2, 3));
+    start();
+    await(() -> workspace.copySubmissions.get() > 5 || !storeOf(sink).isBuffering());
+    assertEquals(3, storeOf(sink).pendingRecords());
+    storeOf(sink).offer(records(4));
+    workspace.loseCopyAnswers = false;
+    awaitDrained(sink);
+
+    assertDelivered(List.of(1, 2, 3, 4), 0);
+    assertEquals(2, workspace.uploadedFolders.size());
+  }
+
+  @Test
+  void aCopyWhoseAnswerIsLostLoadsOnceAlthoughTheOptionsForceAReload() throws Exception {
+    copyOptions = Map.of("force", "true", "mergeSchema", "true");
+    workspace.loseCopyAnswers = true;
+    parked.park(records(1, 2, 3));
+    start();
+    await(() -> workspace.copySubmissions.get() > 5 || !storeOf(sink).isBuffering());
+    workspace.loseCopyAnswers = false;
+    awaitDrained(sink);
+
+    assertDelivered(List.of(1, 2, 3), 0);
+  }
+
+  @Test
+  void recordsStoredDuringAnOutageAreLoadedTogether() throws Exception {
+    workspace.failure = new DatabricksException("Connection refused");
+    workspace.failsOn = "COPY";
+    parked.park(records(1));
+    start();
+    for (int id = 2; id <= 5; id++) {
+      int failed = workspace.failures.size();
+      storeOf(sink).offer(records(id));
+      await(() -> workspace.failures.size() > failed + 1);
+    }
+    workspace.failure = null;
+    awaitDrained(sink);
+
+    assertDelivered(List.of(1, 2, 3, 4, 5), 0);
+    assertEquals(2, workspace.uploadedFolders.size());
+  }
+
+  @Test
+  void filesThatDisappearFromTheVolumeAreUploadedAgain() throws Exception {
+    workspace.failure = new DatabricksException("Connection refused");
+    workspace.failsOn = "COPY";
+    parked.park(records(1, 2, 3));
+    start();
+    await(() -> workspace.failures.size() > 1);
+    workspace.volume.clear();
+    workspace.failure = null;
+    awaitDrained(sink);
+
+    assertDelivered(List.of(1, 2, 3), 0);
+    assertEquals(2, workspace.uploadedFolders.size());
+  }
+
+  @Test
+  void aCopyThatMayStillRunIsAwaitedInsteadOfSentAgain() throws Exception {
+    workspace.copiesStayPending = true;
+    workspace.failure = new DatabricksError("TEMPORARILY_UNAVAILABLE", "down", 503);
+    workspace.failsOn = "STATUS";
+    parked.park(records(1, 2, 3));
+    start();
+    await(() -> workspace.failures.size() > 5 || !storeOf(sink).isBuffering());
+    assertEquals(3, storeOf(sink).pendingRecords());
+    workspace.failure = null;
+    awaitDrained(sink);
+
+    assertDelivered(List.of(1, 2, 3), 0);
+    assertEquals(1, workspace.copySubmissions.get());
+  }
+
+  @Test
+  void aStatementDatabricksNoLongerKnowsIsSentAgainFromTheSameFolder() throws Exception {
+    workspace.copiesStayPending = true;
+    workspace.failure = new DatabricksError("NOT_FOUND", "no such statement", 404);
+    workspace.failsOn = "STATUS";
+    parked.park(records(1, 2, 3));
+    start();
+    await(() -> workspace.failures.size() > 1 || !storeOf(sink).isBuffering());
+    workspace.copiesStayPending = false;
+    awaitDrained(sink);
+
+    assertDelivered(List.of(1, 2, 3), 0);
+    assertEquals(1, workspace.uploadedFolders.size());
+  }
+
+  @Test
+  void aRecordOnlyTheCopyRefusesIsGivenUpAndTheOthersAreLoadedOnce() throws Exception {
+    workspace.refuse("23001", "CHECK_CONSTRAINT_VIOLATION", BAD);
+    workspace.refusesOn = "COPY";
+    parked.park(records(1, BAD, 3, 4, 5));
+    start();
+    awaitDrained(sink);
+
+    assertDelivered(List.of(1, 3, 4, 5), 1);
+  }
+
+  @Test
+  void aCopyThatFailsForEveryRecordLeavesOneFolderInTheVolume() throws Exception {
+    workspace.refuse("42501", "INSUFFICIENT_PERMISSIONS", 1, 2, 3);
+    workspace.refusesOn = "COPY";
+    parked.park(records(1, 2, 3));
+    start();
+    await(() -> workspace.copySubmissions.get() > 5 || !storeOf(sink).isBuffering());
+    assertEquals(3, storeOf(sink).pendingRecords());
+    assertEquals(1, workspace.volume.size());
+    workspace.refusedIds = Set.of();
+    awaitDrained(sink);
+
+    assertDelivered(List.of(1, 2, 3), 0);
+  }
+
+  @Test
+  void aCopyThatFailedAfterItsCommitCountsAsLoaded() throws Exception {
+    workspace.failsAfterCommit = true;
+    parked.park(records(1, 2, 3));
+    start();
+    await(() -> workspace.copySubmissions.get() > 5 || !storeOf(sink).isBuffering());
+
+    assertDelivered(List.of(1, 2, 3), 0);
+    assertEquals(1, workspace.copySubmissions.get());
+  }
+
+  @Test
+  void anOutageLeavesNoLocalFilesWhenTheirCleanupIsOff() throws Exception {
+    cleanupAfterCopy = false;
+    workspace.failure = new DatabricksException("Connection refused");
+    workspace.failsOn = "VALIDATE";
+    parked.park(records(1, 2, 3));
+    start();
+    await(() -> workspace.failures.size() > 5 || !storeOf(sink).isBuffering());
+    workspace.failure = null;
+    awaitDrained(sink);
+
+    try (var files = Files.list(temporaryDirectory())) {
+      assertEquals(List.of(), files.toList());
+    }
+    assertEquals(List.of(1, 2, 3), workspace.loaded);
+  }
+
+  @Test
+  void findingBadRecordsGoesOnWhereAnOperationalFailureStoppedIt() throws Exception {
+    workspace.refuse("23001", "CHECK_CONSTRAINT_VIOLATION", 1, 3, 5, 7, 9);
+    workspace.failsEveryNinthValidation = true;
+    parked.park(records(IntStream.rangeClosed(1, 10).toArray()));
+    start();
+    await(() -> workspace.validationCalls.get() > 60 || !storeOf(sink).isBuffering());
+
+    assertDelivered(List.of(2, 4, 6, 8, 10), 5);
   }
 
   @Test
   void aBadRecordInAChunkThatCannotBeCopiedYetIsCountedOnceAndNothingIsCopiedTwice()
       throws Exception {
-    workspace.refusal = "23001";
-    workspace.refusedIds = Set.of(BAD);
+    workspace.refuse("23001", "CHECK_CONSTRAINT_VIOLATION", BAD);
     workspace.failure = new DatabricksError("TEMPORARILY_UNAVAILABLE", "down", 503);
     workspace.failsOn = "COPY";
     List<RecordFleakData> records = new ArrayList<>(records(1, BAD, 3));
@@ -180,18 +359,17 @@ class DatabricksParkedRecordsTest {
     workspace.failure = null;
     awaitDrained(sink);
 
-    assertDelivered(List.of(List.of(1, 3, 4, 5)), 2);
+    assertDelivered(List.of(1, 3, 4, 5), 2);
   }
 
   @Test
   void everyRecordOfAChunkRefusedForItsContentDoesNotBlockTheNextChunk() throws Exception {
-    workspace.refusal = "23001";
-    workspace.refusedIds = Set.copyOf(IntStream.rangeClosed(1, 10).boxed().toList());
+    workspace.refuse("23001", "CHECK_CONSTRAINT_VIOLATION", IntStream.rangeClosed(1, 10).toArray());
     parked.park(records(IntStream.rangeClosed(1, 12).toArray()));
     start();
     awaitDrained(sink);
 
-    assertDelivered(List.of(List.of(11, 12)), 10);
+    assertDelivered(List.of(11, 12), 10);
   }
 
   @Test
@@ -207,7 +385,7 @@ class DatabricksParkedRecordsTest {
     start();
     awaitDrained(sink);
 
-    assertDelivered(List.of(List.of(1, 2, 3)), 0);
+    assertDelivered(List.of(1, 2, 3), 0);
   }
 
   @Test
@@ -227,7 +405,7 @@ class DatabricksParkedRecordsTest {
     }
     awaitDrained(sink);
 
-    assertDelivered(List.of(List.of(1, 2, 3)), 0);
+    assertDelivered(List.of(1, 2, 3), 0);
   }
 
   @Test
@@ -244,15 +422,15 @@ class DatabricksParkedRecordsTest {
 
       workspace.failure = null;
       await(() -> !store.isBuffering());
-      assertDelivered(List.of(IntStream.rangeClosed(1, stored).boxed().toList()), 0);
+      assertDelivered(IntStream.rangeClosed(1, stored).boxed().toList(), 0);
     }
   }
 
-  private void assertDelivered(List<List<Integer>> copies, int refused) {
-    assertEquals(copies, workspace.copies);
+  private void assertDelivered(List<Integer> loaded, int refused) {
+    assertEquals(loaded, workspace.loaded);
+    assertEquals(Set.of(), workspace.volume.keySet());
     assertEquals(refused, parked.count(METRIC_NAME_SINK_ERROR_COUNT));
-    assertEquals(
-        copies.stream().mapToInt(List::size).sum(), parked.count(METRIC_NAME_SINK_OUTPUT_COUNT));
+    assertEquals(loaded.size(), parked.count(METRIC_NAME_SINK_OUTPUT_COUNT));
   }
 
   private Path temporaryDirectory() throws IllegalAccessException {
@@ -287,7 +465,8 @@ class DatabricksParkedRecordsTest {
                     "fields", List.of(Map.of("name", "id", "type", "int"))))
             .batchSize(10)
             .flushIntervalMillis(60_000)
-            .cleanupAfterCopy(true)
+            .cleanupAfterCopy(cleanupAfterCopy)
+            .copyOptions(copyOptions)
             .build();
     sink.parseAndValidateArg(OBJECT_MAPPER.convertValue(config, new TypeReference<>() {}));
     try (MockedStatic<DatabricksClientFactory> clients =
@@ -303,17 +482,27 @@ class DatabricksParkedRecordsTest {
         .toList();
   }
 
-  /** Answers the SDK calls of the sink from the uploaded files. */
+  /** Answers the SDK calls of the sink; a COPY INTO skips a folder it already loaded. */
   private static final class Workspace {
     final WorkspaceClient client = mock(WorkspaceClient.class);
-    final Map<String, List<Integer>> uploads = new ConcurrentHashMap<>();
+    final Map<String, List<Integer>> volume = new ConcurrentHashMap<>();
+    final Set<String> uploadedFolders = ConcurrentHashMap.newKeySet();
+    final Set<String> loadedFolders = ConcurrentHashMap.newKeySet();
+    final List<Integer> loaded = new CopyOnWriteArrayList<>();
     final List<String> failures = new CopyOnWriteArrayList<>();
     final List<List<Integer>> validations = new CopyOnWriteArrayList<>();
-    final List<List<Integer>> copies = new CopyOnWriteArrayList<>();
+    final AtomicInteger validationCalls = new AtomicInteger();
+    final AtomicInteger copySubmissions = new AtomicInteger();
     volatile RuntimeException failure;
     volatile String failsOn;
     volatile String refusal;
+    volatile String condition;
+    volatile String refusesOn = "VALIDATE";
     volatile Set<Integer> refusedIds = Set.of();
+    volatile boolean loseCopyAnswers;
+    volatile boolean copiesStayPending;
+    volatile boolean failsAfterCommit;
+    volatile boolean failsEveryNinthValidation;
 
     Workspace() {
       FilesAPI files = mock(FilesAPI.class);
@@ -321,9 +510,24 @@ class DatabricksParkedRecordsTest {
       when(client.files()).thenReturn(files);
       when(client.statementExecution()).thenReturn(statements);
       when(files.listDirectoryContents(any(String.class))).thenReturn(List.of());
+      doAnswer(call -> volume.remove(call.<String>getArgument(0)))
+          .when(files)
+          .deleteDirectory(any(String.class));
       doAnswer(call -> upload(call.getArgument(0))).when(files).upload(any(UploadRequest.class));
       when(statements.executeStatement(any(ExecuteStatementRequest.class)))
           .thenAnswer(call -> execute(call.<ExecuteStatementRequest>getArgument(0).getStatement()));
+      when(statements.getStatement(any(String.class)))
+          .thenAnswer(
+              ignored -> {
+                failIfDown("STATUS");
+                return answer(StatementState.SUCCEEDED, null, null);
+              });
+    }
+
+    void refuse(String sqlState, String condition, int... ids) {
+      refusal = sqlState;
+      this.condition = condition;
+      refusedIds = Set.copyOf(Arrays.stream(ids).boxed().toList());
     }
 
     private void failIfDown(String step) {
@@ -344,9 +548,9 @@ class DatabricksParkedRecordsTest {
         Group row;
         while ((row = reader.read()) != null) ids.add(row.getInteger("id", 0));
         String path = request.getFilePath();
-        uploads
-            .computeIfAbsent(path.substring(0, path.lastIndexOf('/')), ignored -> new ArrayList<>())
-            .addAll(ids);
+        String folder = path.substring(0, path.lastIndexOf('/'));
+        uploadedFolders.add(folder);
+        volume.computeIfAbsent(folder, ignored -> new ArrayList<>()).addAll(ids);
       } finally {
         Files.delete(file);
       }
@@ -354,31 +558,56 @@ class DatabricksParkedRecordsTest {
     }
 
     private StatementResponse execute(String sql) {
-      boolean validation = sql.contains("VALIDATE");
-      failIfDown(validation ? "VALIDATE" : "COPY");
+      String step = sql.contains("VALIDATE") ? "VALIDATE" : "COPY";
+      failIfDown(step);
       String from = sql.substring(sql.indexOf("FROM '") + 6);
-      List<Integer> ids = List.copyOf(uploads.get(from.substring(0, from.indexOf("/*.parquet"))));
-      (validation ? validations : copies).add(ids);
-      StatementStatus status = new StatementStatus().setState(StatementState.SUCCEEDED);
-      if (validation && !Collections.disjoint(ids, refusedIds)) {
-        status =
-            new StatementStatus()
-                .setState(StatementState.FAILED)
-                .setSqlState(refusal)
-                .setError(
-                    new ServiceError()
-                        .setErrorCode(ServiceErrorCode.BAD_REQUEST)
-                        .setMessage("refused"));
+      String folder = from.substring(0, from.indexOf("/*.parquet"));
+      List<Integer> ids = volume.get(folder);
+      if (ids == null) {
+        return answer(StatementState.FAILED, "42K03", "PATH_NOT_FOUND");
       }
-      return new StatementResponse()
-          .setStatementId("statement")
-          .setStatus(status)
+      int rows = 0;
+      boolean refused = step.equals(refusesOn) && !Collections.disjoint(ids, refusedIds);
+      if (step.equals("VALIDATE")) {
+        if (validationCalls.incrementAndGet() % 9 == 0 && failsEveryNinthValidation) {
+          throw new DatabricksError("TEMPORARILY_UNAVAILABLE", "down", 503);
+        }
+        validations.add(List.copyOf(ids));
+      } else {
+        copySubmissions.incrementAndGet();
+        if (!refused && (loadedFolders.add(folder) || sql.contains("'force' = 'true'"))) {
+          loaded.addAll(ids);
+          rows = ids.size();
+        }
+        if (loseCopyAnswers) throw new DatabricksException("Read timed out");
+        if (copiesStayPending) return answer(StatementState.PENDING, null, null);
+        if (failsAfterCommit) {
+          return answer(StatementState.FAILED, "2DKD0", "DELTA_POST_COMMIT_HOOK_FAILED");
+        }
+      }
+      return refused ? answer(StatementState.FAILED, refusal, condition) : loadedRows(rows);
+    }
+
+    private static StatementResponse loadedRows(int rows) {
+      return answer(StatementState.SUCCEEDED, null, null)
           .setManifest(
               new ResultManifest()
                   .setSchema(
                       new ResultSchema()
                           .setColumns(List.of(new ColumnInfo().setName("num_inserted_rows")))))
-          .setResult(new ResultData().setDataArray(List.of(List.of(String.valueOf(ids.size())))));
+          .setResult(new ResultData().setDataArray(List.of(List.of(String.valueOf(rows)))));
+    }
+
+    private static StatementResponse answer(
+        StatementState state, String sqlState, String condition) {
+      StatementStatus status = new StatementStatus().setState(state).setSqlState(sqlState);
+      if (state == StatementState.FAILED) {
+        status.setError(
+            new ServiceError()
+                .setErrorCode(ServiceErrorCode.BAD_REQUEST)
+                .setMessage(condition == null ? "refused" : "[" + condition + "] refused"));
+      }
+      return new StatementResponse().setStatementId("statement").setStatus(status);
     }
   }
 }
