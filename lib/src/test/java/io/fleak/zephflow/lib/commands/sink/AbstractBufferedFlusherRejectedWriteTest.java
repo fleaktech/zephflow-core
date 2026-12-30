@@ -133,7 +133,7 @@ class AbstractBufferedFlusherRejectedWriteTest {
 
   /** For a source that does not read them again. */
   @Test
-  void aRecordRejectedAtTerminationIsReportedAsTheLastAndIsNotCounted() throws Exception {
+  void aRecordRejectedAtTerminationCountsUntilItIsTakenAsTheLast() throws Exception {
     List<RecordFleakData> input = List.of(record("bad"), record("good"), record("unsent"));
     flusher.attributeWritesTo(input);
     flusher.flush(events(input.subList(0, 2)), Map.of());
@@ -141,11 +141,22 @@ class AbstractBufferedFlusherRejectedWriteTest {
 
     flusher.executeScheduledFlush();
 
-    assertEquals(0, flusher.undeliveredWrites());
+    assertEquals(1, flusher.undeliveredWrites());
     List<RejectedWrite> last = flusher.takeLastRejectedWrites();
+    assertEquals(0, flusher.undeliveredWrites());
     assertEquals(1, last.size());
     assertSame(input, last.getFirst().input());
     assertEquals(List.of(), flusher.takeLastRejectedWrites(), "each is returned once");
+  }
+
+  @Test
+  void anUnattributedRecordRejectedAtTerminationDoesNotCount() throws Exception {
+    flusher.flush(events(List.of(record("bad"), record("good"))), Map.of());
+    flusher.prepareForTermination(Instant.now().plusSeconds(5));
+
+    flusher.executeScheduledFlush();
+
+    assertEquals(0, flusher.undeliveredWrites());
   }
 
   /** Nobody hears about them without a dead-letter queue. */

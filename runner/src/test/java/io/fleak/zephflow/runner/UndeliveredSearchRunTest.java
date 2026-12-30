@@ -15,17 +15,31 @@ package io.fleak.zephflow.runner;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import io.fleak.zephflow.api.CommandFactory;
+import io.fleak.zephflow.api.CommandType;
 import io.fleak.zephflow.api.JobContext;
+import io.fleak.zephflow.api.OperatorCommand;
 import io.fleak.zephflow.api.RecordsNotDeliveredException;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
+import io.fleak.zephflow.lib.dlq.DlqWriter;
+import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
 import io.fleak.zephflow.runner.dag.AdjacencyListDagDefinition;
 import io.fleak.zephflow.runner.dag.AdjacencyListDagDefinition.DagNode;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
@@ -86,7 +100,66 @@ class UndeliveredSearchRunTest {
     }
   }
 
-  private static void assertRunFails(String sinkCommand, Map<String, Object> sinkConfig)
+  /** The rejection arrives once the run is ending, so only the last take can report it. */
+  @Test
+  void aRecordRejectedWhileTheRunEndsIsDeadLettered() throws Exception {
+    BufferingTestSink sink = new BufferingTestSink(100, "too-large");
+    NoSourceDagRunner[] runner = new NoSourceDagRunner[1];
+    sink.beforeSending = hosts -> runner[0].prepareForTermination(Instant.now().plusSeconds(10));
+    Map<String, CommandFactory> factories = new HashMap<>(DagExecutor.loadCommands());
+    factories.put(
+        "testsink",
+        new CommandFactory() {
+          @Override
+          public OperatorCommand createCommand(String nodeId, JobContext jobContext) {
+            return sink;
+          }
+
+          @Override
+          public CommandType commandType() {
+            return CommandType.SINK;
+          }
+        });
+    DlqWriter dlq = mock(DlqWriter.class);
+
+    try (var writers = mockStatic(DlqWriterFactory.class);
+        var hooks =
+            mockConstruction(
+                ShutdownFlushHook.class,
+                (hook, construction) ->
+                    runner[0] = (NoSourceDagRunner) construction.arguments().get(1))) {
+      writers
+          .when(() -> DlqWriterFactory.createDlqWriter(any(), any(), any(), any()))
+          .thenReturn(dlq);
+      run(
+          "testsink",
+          Map.of(),
+          JobContext.S3DlqConfig.builder().region("r").bucket("b").build(),
+          factories);
+    }
+
+    assertEquals(List.of(List.of("small", "too-large")), sink.sent);
+    verify(dlq, times(1)).writeToDlq(anyLong(), any(), eq("too large"), eq("sink"));
+  }
+
+  private static void assertRunFails(String sinkCommand, Map<String, Object> sinkConfig) {
+    RecordsNotDeliveredException failure =
+        assertThrows(
+            RecordsNotDeliveredException.class,
+            () -> run(sinkCommand, sinkConfig, null, DagExecutor.loadCommands()));
+
+    assertEquals(
+        "The run ended with records that were neither delivered nor dead-lettered: sink sink ("
+            + sinkCommand
+            + ") did not confirm the delivery of 2 records",
+        failure.getMessage());
+  }
+
+  private static void run(
+      String sinkCommand,
+      Map<String, Object> sinkConfig,
+      JobContext.DlqConfig dlqConfig,
+      Map<String, CommandFactory> factories)
       throws Exception {
     HttpServer elasticsearch =
         server(
@@ -96,8 +169,8 @@ class UndeliveredSearchRunTest {
               String hits =
                   first
                       ? """
-                      {"_id":"1","_index":"events","_source":{"id":1}},
-                      {"_id":"2","_index":"events","_source":{"id":2}}"""
+                      {"_id":"1","_index":"events","_source":{"host":"small"}},
+                      {"_id":"2","_index":"events","_source":{"host":"too-large"}}"""
                       : "";
               byte[] body =
                   ("{\"_scroll_id\":\"s\",\"hits\":{\"hits\":[" + hits + "]}}")
@@ -127,7 +200,14 @@ class UndeliveredSearchRunTest {
             .build();
     JobContext context =
         JobContext.builder()
-            .otherProperties(new HashMap<>(Map.of("hec", new HashMap<>(Map.of("key", "token")))))
+            .otherProperties(
+                new HashMap<>(
+                    Map.of(
+                        "hec",
+                        new HashMap<>(Map.of("key", "token")),
+                        JobContext.FLAG_SKIP_RAW_DATA_SAMPLING,
+                        true)))
+            .dlqConfig(dlqConfig)
             .build();
     JobConfig job =
         JobConfig.builder()
@@ -142,19 +222,9 @@ class UndeliveredSearchRunTest {
             .build();
 
     try {
-      RecordsNotDeliveredException failure =
-          assertThrows(
-              RecordsNotDeliveredException.class,
-              () ->
-                  DagExecutor.createDagExecutor(
-                          job, new MetricClientProvider.NoopMetricClientProvider())
-                      .executeDag());
-
-      assertEquals(
-          "The run ended with records that were neither delivered nor dead-lettered: sink sink ("
-              + sinkCommand
-              + ") did not confirm the delivery of 2 records",
-          failure.getMessage());
+      DagExecutor.createDagExecutor(
+              job, factories, new MetricClientProvider.NoopMetricClientProvider())
+          .executeDag();
     } finally {
       elasticsearch.stop(0);
     }
