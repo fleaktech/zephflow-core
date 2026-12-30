@@ -16,6 +16,7 @@ package io.fleak.zephflow.lib.commands.splunksource;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -54,6 +55,9 @@ import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SplunkSourceFetcherTest {
 
@@ -172,6 +176,55 @@ class SplunkSourceFetcherTest {
           "Not all input was read (events read: 2 of 3): Splunk answered reading the search results"
               + " with HTTP 404.",
           failure.getMessage());
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"2,false,2", "0,false,0", "2,true,2"})
+  void resultsThatStopBeforeTheTotalFailTheRunAsNotFullyRead(
+      int from, boolean withoutContent, int read) throws Exception {
+    assertEquals(
+        "Not all input was read (events read: "
+            + read
+            + " of 3): Splunk returned no results at offset "
+            + read
+            + ".",
+        runFailureOf(from, Integer.MAX_VALUE, withoutContent, new CopyOnWriteArrayList<>()));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aPageThatIsEmptyForAMomentIsAskedForAgain(boolean withoutContent) throws Exception {
+    List<Map<String, String>> read = new CopyOnWriteArrayList<>();
+
+    assertNull(runFailureOf(0, 2, withoutContent, read));
+    assertEquals(List.of(Map.of("host", "a"), Map.of("host", "b"), Map.of("host", "c")), read);
+  }
+
+  /** The message a run over three results fails with, or null when it succeeds. */
+  private static String runFailureOf(
+      int emptyFrom, int emptyPages, boolean withoutContent, List<Map<String, String>> read)
+      throws Exception {
+    try (SplunkStub stub =
+        new SplunkStub(List.of("{\"host\":\"a\"}", "{\"host\":\"b\"}", "{\"host\":\"c\"}"), 0)) {
+      stub.answerWithoutResults(emptyFrom, emptyPages, withoutContent);
+      SplunkSourceDto.Config config = config(stub);
+      config.setBatchSize(2);
+      SplunkSourceFetcher fetcher = new SplunkSourceFetcher(config, connect(stub), 1);
+      return assertTimeoutPreemptively(
+          Duration.ofSeconds(10),
+          () -> {
+            try {
+              while (!fetcher.isExhausted()) {
+                read.addAll(fetcher.fetch());
+              }
+              return null;
+            } catch (RuntimeException e) {
+              return e.getMessage();
+            } finally {
+              fetcher.close();
+            }
+          });
     }
   }
 

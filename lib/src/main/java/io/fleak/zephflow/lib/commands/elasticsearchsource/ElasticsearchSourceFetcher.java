@@ -181,15 +181,10 @@ public class ElasticsearchSourceFetcher implements Fetcher<ElasticsearchDocument
       scrollId = scrollIdNode.asText();
     }
 
-    // Elasticsearch answers 200 with the other shards' documents when only some shards fail
-    if (root.path("_shards").path("failed").asInt() > 0 || root.path("timed_out").asBoolean()) {
-      throw new InputNotReadException(
-          "Elasticsearch left out the documents of some shards",
-          new IOException("Shard failures: " + root.path("_shards")));
-    }
+    failIfIncomplete(root);
 
     JsonNode hitsNode = root.path("hits").path("hits");
-    if (!hitsNode.isArray() || hitsNode.isEmpty()) {
+    if (hitsNode.isEmpty()) {
       exhausted = true;
       clearScroll();
       return List.of();
@@ -212,6 +207,27 @@ public class ElasticsearchSourceFetcher implements Fetcher<ElasticsearchDocument
     documentsRead += docs.size();
     log.debug("Fetched {} documents from Elasticsearch scroll", docs.size());
     return docs;
+  }
+
+  /** Elasticsearch answers 200 with what it has when it could not search everything. */
+  private void failIfIncomplete(JsonNode root) {
+    if (root.path("_shards").path("failed").asInt() > 0) {
+      throw new InputNotReadException(
+          "Elasticsearch left out the documents of some shards",
+          new IOException("Shard failures: " + root.path("_shards")));
+    }
+    if (root.path("timed_out").asBoolean()) {
+      throw new InputNotReadException("the search timed out in Elasticsearch", null);
+    }
+    int skippedClusters = root.path("_clusters").path("skipped").asInt();
+    if (skippedClusters > 0) {
+      throw new InputNotReadException(
+          "Elasticsearch skipped " + skippedClusters + " remote cluster(s)",
+          new IOException("Clusters: " + root.path("_clusters")));
+    }
+    if (!root.path("hits").path("hits").isArray()) {
+      throw new InputNotReadException("Elasticsearch answered without a list of documents", null);
+    }
   }
 
   record ParsedResponse(JsonNode root, Map<JsonNode, Long> sourceSizes) {}

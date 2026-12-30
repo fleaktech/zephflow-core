@@ -20,21 +20,33 @@ import io.fleak.zephflow.lib.commands.splunksource.SplunkSearchClient.JobStatus;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
-@RequiredArgsConstructor
 public class SplunkSourceFetcher implements Fetcher<Map<String, String>> {
 
   private static final int POLL_INTERVAL_MS = 1000;
+  private static final int MAX_EMPTY_PAGE_RETRIES = 5;
 
   private final SplunkSourceDto.Config config;
   private final SplunkSearchClient client;
+  private final long pollIntervalMs;
 
   private String sid;
   private int currentOffset = 0;
+  private int emptyPages = 0;
   private long totalResultCount = -1;
+
+  SplunkSourceFetcher(SplunkSourceDto.Config config, SplunkSearchClient client) {
+    this(config, client, POLL_INTERVAL_MS);
+  }
+
+  SplunkSourceFetcher(
+      SplunkSourceDto.Config config, SplunkSearchClient client, long pollIntervalMs) {
+    this.config = config;
+    this.client = client;
+    this.pollIntervalMs = pollIntervalMs;
+  }
 
   @Override
   public List<Map<String, String>> fetch() {
@@ -50,6 +62,10 @@ public class SplunkSourceFetcher implements Fetcher<Map<String, String>> {
       log.debug("Fetching batch at offset {} (total: {})", currentOffset, totalResultCount);
       List<Map<String, String>> results = client.results(sid, currentOffset, config.getBatchSize());
 
+      if (results == null || results.isEmpty() && totalResultCount >= 0) {
+        return emptyPage();
+      }
+      emptyPages = 0;
       currentOffset += results.size();
       if (totalResultCount < 0 && results.size() < config.getBatchSize()) {
         totalResultCount = currentOffset;
@@ -57,11 +73,21 @@ public class SplunkSourceFetcher implements Fetcher<Map<String, String>> {
       log.info("Fetched {} events from Splunk (offset now: {})", results.size(), currentOffset);
       return results;
     } catch (Exception e) {
-      if (currentOffset > 0) {
+      if (currentOffset > 0 || totalResultCount > 0) {
         throw new SplunkSourceFetcherError(notAllRead(e), e);
       }
       throw new RuntimeException("Failed to fetch data from Splunk", e);
     }
+  }
+
+  /** An empty page before the end is asked for again a few times, as it can be for a moment. */
+  private List<Map<String, String>> emptyPage() {
+    if (++emptyPages > MAX_EMPTY_PAGE_RETRIES) {
+      throw new SplunkSourceFetcherError(
+          "Splunk returned no results at offset " + currentOffset + ".");
+    }
+    waitBeforeThePoll();
+    return List.of();
   }
 
   private String notAllRead(Exception failure) {
@@ -103,9 +129,9 @@ public class SplunkSourceFetcher implements Fetcher<Map<String, String>> {
   }
 
   /** Waits before the next poll; an interrupt ends the polling and stays set. */
-  private static void waitBeforeThePoll() {
+  private void waitBeforeThePoll() {
     try {
-      Thread.sleep(POLL_INTERVAL_MS);
+      Thread.sleep(pollIntervalMs);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       throw new SplunkSourceFetcherError("Polling the Splunk search job was interrupted.");
