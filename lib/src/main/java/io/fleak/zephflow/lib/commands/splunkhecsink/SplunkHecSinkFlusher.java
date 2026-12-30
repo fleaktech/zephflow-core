@@ -136,8 +136,8 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
         Optional<SimpleSinkCommand.FlushResult> stored = storeOnDestinationFailure(failed, failure);
         storeRestToKeepOrder = stored.isPresent();
         List<Pair<RecordFleakData, SplunkHecOutboundEvent>> lost = failed;
-        String reason = describeFailure(failure);
-        results.add(stored.orElseGet(() -> createCompleteFailureResult(lost, reason)));
+        Exception cause = failure;
+        results.add(stored.orElseGet(() -> failedBatch(lost, cause)));
       }
     }
     return merge(results);
@@ -263,7 +263,7 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
         if (event != pending.get(at) && SplunkHecSinkMessageProcessor.setsIndex(event.getLeft())) {
           ownIndex.add(event);
         } else {
-          delivery.fail(List.of(event), reason);
+          delivery.fail(List.of(event), reason, true);
         }
       }
       pending = ownIndex;
@@ -361,8 +361,16 @@ public class SplunkHecSinkFlusher extends AbstractBufferedFlusher<SplunkHecOutbo
     }
 
     void fail(List<Pair<RecordFleakData, SplunkHecOutboundEvent>> events, String reason) {
+      fail(events, reason, false);
+    }
+
+    void fail(
+        List<Pair<RecordFleakData, SplunkHecOutboundEvent>> events,
+        String reason,
+        boolean destinationFailure) {
       handled.addAll(events);
-      events.forEach(event -> errors.add(new ErrorOutput(event.getLeft(), reason)));
+      events.forEach(
+          event -> errors.add(new ErrorOutput(event.getLeft(), reason, destinationFailure)));
     }
 
     SimpleSinkCommand.FlushResult result(int attempted, boolean bounded) {

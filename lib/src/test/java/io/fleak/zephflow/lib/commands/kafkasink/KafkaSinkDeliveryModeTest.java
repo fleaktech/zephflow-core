@@ -588,6 +588,20 @@ class KafkaSinkDeliveryModeTest {
   }
 
   @Test
+  void deferredConfirmation_aRejectionDuringTheCloseCanStillBeTaken() throws Exception {
+    List<Callback> callbacks = captureCallbacksWithoutCompleting();
+    KafkaSinkCommand command = buildDeferredCommand(baseConfig().build());
+    command.attributeWritesTo(EVENTS);
+    command.writeToSink(EVENTS, "test_user", command.getExecutionContext());
+    command.terminate();
+
+    callbacks.getFirst().onCompletion(null, new RecordTooLargeException("too large"));
+
+    assertEquals(1, command.takeLastRejectedWrites().size());
+    assertEquals(EVENTS.size() - 1, command.undeliveredWrites());
+  }
+
+  @Test
   void deferredConfirmation_aSendReturnedAsFailedIsNotCountedAsUndelivered() {
     when(mockProducer.send(any(ProducerRecord.class), any(Callback.class)))
         .thenAnswer(

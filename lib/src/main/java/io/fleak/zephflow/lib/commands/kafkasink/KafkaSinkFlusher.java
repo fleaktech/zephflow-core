@@ -239,7 +239,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         if (rejection != null) {
           unsettledSends.decrementAndGet();
           holdCommitUnlessPermanent(rejection);
-          errorOutputs.add(new ErrorOutput(event, sendFailed(rejection)));
+          errorOutputs.add(failedSend(event, rejection));
           continue;
         }
         sentCount++;
@@ -247,7 +247,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         ack.endWait();
         unsettledSends.decrementAndGet();
         holdCommitUnlessPermanent(e);
-        errorOutputs.add(new ErrorOutput(event, sendFailed(e)));
+        errorOutputs.add(failedSend(event, e));
       }
     }
     return new SimpleSinkCommand.FlushResult(sentCount, 0, errorOutputs);
@@ -280,6 +280,10 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
     return failure.getClass() == KafkaException.class
         && failure.getMessage() != null
         && failure.getMessage().startsWith(SHARED_BATCH_WITH_INVALID_RECORD_MESSAGE);
+  }
+
+  private static ErrorOutput failedSend(RecordFleakData event, Throwable failure) {
+    return new ErrorOutput(event, sendFailed(failure), !isPermanentRecordFailure(failure));
   }
 
   /** The Kafka error name of a send or ack failure, never the producer's message. */
@@ -379,7 +383,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         sentCount++;
       } catch (Exception e) {
         log.error("Failed to send Kafka record for event: {}", toJsonString(event), e);
-        errorOutputs.add(new ErrorOutput(event, sendFailed(e)));
+        errorOutputs.add(failedSend(event, e));
       }
     }
     return new SimpleSinkCommand.FlushResult(sentCount, 0, errorOutputs);
@@ -501,7 +505,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         if (flushFailure != null) {
           break;
         }
-        errorOutputs.add(new ErrorOutput(event, sendFailed(e)));
+        errorOutputs.add(failedSend(event, e));
       }
     }
 
@@ -518,7 +522,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         asyncDeliveredSizeCounter.increase(item.size, metricTags);
       } catch (ExecutionException e) {
         flushFailure = firstFlushFailure(flushFailure, e.getCause(), onSendFailure);
-        errorOutputs.add(new ErrorOutput(item.event, sendFailed(e.getCause())));
+        errorOutputs.add(failedSend(item.event, e.getCause()));
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
         throw e;

@@ -47,6 +47,16 @@ public class DestinationErrors {
     return value != null && ERROR_CODE.matcher(value).matches() ? value : null;
   }
 
+  /** Whether an HTTP status is about the destination or its access, not about what was sent. */
+  public static boolean isDestinationStatus(int status) {
+    return status == 401
+        || status == 403
+        || status == 404
+        || status == 408
+        || status == 429
+        || status >= 500;
+  }
+
   private static String sqlState(Throwable failure) {
     for (Throwable current = failure;
         current != null && current != current.getCause();

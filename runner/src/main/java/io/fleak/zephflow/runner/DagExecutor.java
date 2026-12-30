@@ -230,6 +230,11 @@ public record DagExecutor(
             }
 
             @Override
+            public List<RejectedInput> takeLastRejectedInputs() {
+              return noSourceDagRunner.takeLastRejectedInputs();
+            }
+
+            @Override
             public Future<?> finishWrites() {
               return noSourceDagRunner.finishWrites(jobConfig.getJobId());
             }

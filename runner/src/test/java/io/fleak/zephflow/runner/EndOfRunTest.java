@@ -96,7 +96,9 @@ class EndOfRunTest {
     HEALTHY,
     SLOW,
     DEAD,
-    DOWN
+    DOWN,
+    /** Up, but answers only once the source has stopped waiting, to reject the record. */
+    REJECTS_LATE
   }
 
   private Path controlFile;
@@ -119,6 +121,8 @@ class EndOfRunTest {
           new Case(End.INPUT_ENDS, Neighbor.SLOW, true),
           new Case(End.INPUT_ENDS, Neighbor.DEAD, true),
           new Case(End.INPUT_ENDS, Neighbor.DOWN, true),
+          new Case(End.INPUT_ENDS, Neighbor.REJECTS_LATE, true),
+          new Case(End.INPUT_ENDS, Neighbor.REJECTS_LATE, false),
           new Case(End.INPUT_ENDS, Neighbor.HEALTHY, false),
           new Case(End.INPUT_ENDS, Neighbor.SLOW, false),
           new Case(End.INPUT_ENDS, Neighbor.DEAD, false),
@@ -141,6 +145,7 @@ class EndOfRunTest {
           new Case(End.FETCH_FAILS, Neighbor.DEAD, true),
           new Case(End.FETCH_FAILS, Neighbor.DOWN, true),
           new Case(End.FETCH_FAILS, Neighbor.DOWN, false),
+          new Case(End.FETCH_FAILS, Neighbor.REJECTS_LATE, true),
           new Case(End.COMMIT_FAILS, Neighbor.HEALTHY, true),
           new Case(End.COMMIT_FAILS, Neighbor.SLOW, true),
           new Case(End.COMMIT_FAILS, Neighbor.DEAD, true));
@@ -182,9 +187,11 @@ class EndOfRunTest {
   private Void check(End end, Neighbor neighborKind, boolean useDlq) throws Exception {
     this.end = end;
     // The test sink has no flush timer, and a drain waits until the buffers are empty
-    neighbor = new BufferingTestSink(end == End.DRAIN ? 1 : 100);
+    boolean rejectsLate = neighborKind == Neighbor.REJECTS_LATE;
+    neighbor =
+        new BufferingTestSink(end == End.DRAIN ? 1 : 100, rejectsLate ? HELD : "none rejected");
     neighbor.destinationDown = neighborKind == Neighbor.DOWN;
-    if (neighborKind == Neighbor.SLOW || neighborKind == Neighbor.DEAD) {
+    if (neighborKind == Neighbor.SLOW || neighborKind == Neighbor.DEAD || rejectsLate) {
       neighbor.destinationAnswers = new CountDownLatch(1);
     }
     if (neighborKind == Neighbor.SLOW) {
@@ -217,6 +224,9 @@ class EndOfRunTest {
     if (onTheDeadline && end == End.COMMIT_FAILS) {
       // The commit waits for the dead sink until the process is stopped
       hook.stopAndFlush();
+    } else if (rejectsLate) {
+      await(runner::isTerminated);
+      neighbor.destinationAnswers.countDown();
     } else if (onTheDeadline) {
       // Once the source has stopped waiting; the default deadline is two minutes away
       await(runner::isTerminated);
@@ -227,7 +237,7 @@ class EndOfRunTest {
 
     assertEquals(List.of(List.of(HELD)), sampled.sent, "the sampled record");
     assertEquals(List.of(List.of(HELD)), windowed.sent, "the window");
-    boolean neighborDelivers = neighborKind == Neighbor.HEALTHY || neighborKind == Neighbor.SLOW;
+    boolean neighborDelivers = neighborKind != Neighbor.DEAD && neighborKind != Neighbor.DOWN;
     if (neighborDelivers) {
       assertEquals(List.of(List.of(HELD)), neighbor.sent, "the neighbor's records");
       // A stop without a DLQ leaves the last write to the sink's own close
@@ -380,6 +390,11 @@ class EndOfRunTest {
       @Override
       public List<RejectedInput> takeKnownRejectedInputs() {
         return runner.takeKnownRejectedInputs();
+      }
+
+      @Override
+      public List<RejectedInput> takeLastRejectedInputs() {
+        return runner.takeLastRejectedInputs();
       }
 
       @Override

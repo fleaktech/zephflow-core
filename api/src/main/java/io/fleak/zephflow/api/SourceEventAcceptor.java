@@ -63,6 +63,14 @@ public interface SourceEventAcceptor extends Consumer<List<RecordFleakData>> {
   }
 
   /**
+   * Called after {@link #terminate} by a source that does not read its records again and that
+   * nobody stopped: the rejections that arrived while the sinks closed.
+   */
+  default List<RejectedInput> takeLastRejectedInputs() {
+    return List.of();
+  }
+
+  /**
    * Called once the source hands over no more records, while rejected ones can still be
    * dead-lettered. Starts releasing the records that nodes hold and sending what the sinks hold,
    * and returns without waiting; {@link #terminate} waits for what is still being written, as for

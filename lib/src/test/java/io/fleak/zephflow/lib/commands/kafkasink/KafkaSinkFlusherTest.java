@@ -735,7 +735,7 @@ class KafkaSinkFlusherTest {
 
     assertEquals(
         List.of(
-            List.of(new ErrorOutput(testEvents.getFirst(), "Kafka send failed")),
+            List.of(ErrorOutput.undelivered(testEvents.getFirst(), "Kafka send failed")),
             "Kafka did not acknowledge every record sent"),
         List.of(result.errorOutputList(), unconfirmed.getMessage()));
     deferredFlusher.close();

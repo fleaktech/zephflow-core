@@ -310,9 +310,9 @@ class SplunkHecSinkFlusherTest {
             0,
             0,
             List.of(
-                new ErrorOutput(
+                ErrorOutput.undelivered(
                     new RecordFleakData(Map.of("msg", new StringPrimitiveFleakData("a"))), reason),
-                new ErrorOutput(
+                ErrorOutput.undelivered(
                     new RecordFleakData(Map.of("msg", new StringPrimitiveFleakData("b"))),
                     reason))),
         result);
@@ -617,6 +617,7 @@ class SplunkHecSinkFlusherTest {
 
     assertEquals(1, hec.requests().size());
     assertEquals(3, result.errorOutputList().size());
+    assertTrue(result.errorOutputList().stream().allMatch(ErrorOutput::destinationFailure));
     assertEquals("Splunk HEC request failed (HEC code 2, HTTP 401)", failedMsg(result, 0));
   }
 
@@ -639,6 +640,7 @@ class SplunkHecSinkFlusherTest {
     assertEquals(1, hec.requests().size());
     assertEquals(0, result.successCount());
     assertEquals(3, result.errorOutputList().size());
+    assertTrue(result.errorOutputList().stream().noneMatch(ErrorOutput::destinationFailure));
     assertEquals("Splunk HEC request failed (HEC code 6, HTTP 400)", failedMsg(result, 0));
   }
 
@@ -667,7 +669,7 @@ class SplunkHecSinkFlusherTest {
             0,
             0,
             List.of(
-                new ErrorOutput(
+                ErrorOutput.undelivered(
                     new RecordFleakData(Map.of("msg", new StringPrimitiveFleakData("a"))),
                     "Splunk HEC request failed"))),
         result);
@@ -1053,7 +1055,14 @@ class SplunkHecSinkFlusherTest {
 
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            0, 0, errors(events, "Splunk HEC request failed (HEC code 4, HTTP 403)")),
+            0,
+            0,
+            events.rawAndPreparedList().stream()
+                .map(
+                    event ->
+                        ErrorOutput.undelivered(
+                            event.getLeft(), "Splunk HEC request failed (HEC code 4, HTTP 403)"))
+                .toList()),
         result);
   }
 

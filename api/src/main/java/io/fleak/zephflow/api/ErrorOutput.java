@@ -13,7 +13,23 @@
  */
 package io.fleak.zephflow.api;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 
-/** Created by bolei on 4/17/24 */
-public record ErrorOutput(RecordFleakData inputEvent, String errorMessage) {}
+/**
+ * Created by bolei on 4/17/24
+ *
+ * @param destinationFailure whether a sink could not deliver the record because of its destination,
+ *     rather than because of what the record holds
+ */
+public record ErrorOutput(
+    RecordFleakData inputEvent, String errorMessage, @JsonIgnore boolean destinationFailure) {
+
+  public ErrorOutput(RecordFleakData inputEvent, String errorMessage) {
+    this(inputEvent, errorMessage, false);
+  }
+
+  public static ErrorOutput undelivered(RecordFleakData inputEvent, String errorMessage) {
+    return new ErrorOutput(inputEvent, errorMessage, true);
+  }
+}

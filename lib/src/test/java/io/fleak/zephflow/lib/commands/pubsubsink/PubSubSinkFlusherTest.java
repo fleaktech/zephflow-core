@@ -210,6 +210,7 @@ class PubSubSinkFlusherTest {
     assertEquals(0, result.successCount());
     assertEquals(2, result.errorOutputList().size());
     assertTrue(result.errorOutputList().get(0).errorMessage().contains("Pub/Sub publish failed"));
+    assertTrue(result.errorOutputList().stream().allMatch(ErrorOutput::destinationFailure));
   }
 
   @Test
@@ -339,7 +340,7 @@ class PubSubSinkFlusherTest {
             0,
             0,
             List.of(
-                new ErrorOutput(
+                ErrorOutput.undelivered(
                     prepared.rawAndPreparedList().getFirst().getLeft(), "Pub/Sub publish failed"))),
         result);
   }

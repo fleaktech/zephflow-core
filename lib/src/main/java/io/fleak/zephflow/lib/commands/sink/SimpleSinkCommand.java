@@ -440,12 +440,21 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
   }
 
   @Override
+  public List<RejectedWrite> takeLastRejectedWrites() {
+    Flusher<?> flusher = openOrClosedFlusher();
+    return flusher == null ? List.of() : flusher.takeLastRejectedWrites();
+  }
+
+  @Override
   public long undeliveredWrites() {
-    Flusher<?> flusher =
-        executionContext instanceof SinkExecutionContext<?> sinkContext
-            ? sinkContext.flusher()
-            : closedFlusher;
+    Flusher<?> flusher = openOrClosedFlusher();
     return flusher == null ? 0 : flusher.undeliveredWrites();
+  }
+
+  private Flusher<?> openOrClosedFlusher() {
+    return executionContext instanceof SinkExecutionContext<?> sinkContext
+        ? sinkContext.flusher()
+        : closedFlusher;
   }
 
   @Override
@@ -670,13 +679,13 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     return sinkResult;
   }
 
-  /** A write that threw failed as a whole: every prepared record is an error. */
+  /** A write that threw failed as a whole, so the destination has none of the records. */
   private FlushResult failedFlush(
       PreparedInputEvents<T> preparedInputEvents, Exception failure, String message) {
     log.debug("failed to write to sink", failure);
     List<ErrorOutput> error =
         preparedInputEvents.rawAndPreparedList().stream()
-            .map(pair -> new ErrorOutput(pair.getKey(), message))
+            .map(pair -> ErrorOutput.undelivered(pair.getKey(), message))
             .toList();
     return new FlushResult(0, 0, error);
   }
@@ -699,7 +708,7 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     int stored = store.applyAsInt(raws);
     List<ErrorOutput> errors = new ArrayList<>(preprocessErrors);
     for (int i = stored; i < raws.size(); i++) {
-      errors.add(new ErrorOutput(raws.get(i), STORE_FORWARD_FULL_MSG));
+      errors.add(ErrorOutput.undelivered(raws.get(i), STORE_FORWARD_FULL_MSG));
     }
     SinkResult result = new SinkResult(batch.size(), stored, errors);
     countSinkErrors(sinkContext.sinkErrorCounter(), errors, tags);
@@ -807,6 +816,11 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     /** See {@link CommitBarrierSink#takeRejectedWrites}. */
     default List<CommitBarrierSink.RejectedWrite> takeRejectedWrites() {
       return List.of();
+    }
+
+    /** See {@link CommitBarrierSink#takeLastRejectedWrites}. */
+    default List<CommitBarrierSink.RejectedWrite> takeLastRejectedWrites() {
+      return takeRejectedWrites();
     }
 
     /** Records {@link #flush} has taken that are not delivered yet, such as ones held in memory. */

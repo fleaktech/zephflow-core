@@ -122,10 +122,13 @@ public class SmtpSinkFlusher implements SimpleSinkCommand.Flusher<PreparedEmail>
   }
 
   private static String sendFailed(Exception failure) {
-    if (failure instanceof MessagingException rejection && isAboutTheEmail(rejection)) {
-      return emailRejected(rejection);
-    }
-    return destinationFailed(failure);
+    return isRejectedEmail(failure)
+        ? emailRejected((MessagingException) failure)
+        : destinationFailed(failure);
+  }
+
+  private static boolean isRejectedEmail(Exception failure) {
+    return failure instanceof MessagingException rejection && isAboutTheEmail(rejection);
   }
 
   private static String destinationFailed(Exception failure) {
@@ -242,7 +245,7 @@ public class SmtpSinkFlusher implements SimpleSinkCommand.Flusher<PreparedEmail>
         totalSize += messageSizeBytes(email);
       } catch (Exception e) {
         if (!bounded) log.error("Failed to send email to {}", email.to(), e);
-        errorOutputs.add(new ErrorOutput(rawEvent, sendFailed(e)));
+        errorOutputs.add(new ErrorOutput(rawEvent, sendFailed(e), !isRejectedEmail(e)));
       }
     }
 

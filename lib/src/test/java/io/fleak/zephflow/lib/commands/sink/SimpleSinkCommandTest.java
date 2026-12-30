@@ -244,8 +244,8 @@ class SimpleSinkCommandTest {
             2,
             0,
             List.of(
-                new ErrorOutput(event(0), "commit state unknown"),
-                new ErrorOutput(event(3), "commit state unknown")));
+                ErrorOutput.undelivered(event(0), "commit state unknown"),
+                ErrorOutput.undelivered(event(3), "commit state unknown")));
     assertEquals(expected, result);
   }
 

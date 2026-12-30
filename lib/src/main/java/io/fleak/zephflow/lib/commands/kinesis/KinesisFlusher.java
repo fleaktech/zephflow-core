@@ -154,7 +154,9 @@ public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData
           e instanceof InvalidArgumentException || e instanceof ValidationException;
       String message = AwsErrors.describe(PUT_FAILED, e);
       errorOutputs.addAll(
-          submitted.stream().map(record -> new ErrorOutput(record, message)).toList());
+          submitted.stream()
+              .map(record -> new ErrorOutput(record, message, !invalidRequest))
+              .toList());
       if (invalidRequest) {
         return new SendOutcome(new SimpleSinkCommand.FlushResult(0, 0, errorOutputs), null, true);
       }
@@ -179,7 +181,7 @@ public class KinesisFlusher implements SimpleSinkCommand.Flusher<RecordFleakData
           entry == null
               ? "Kinesis returned no result for the record"
               : DestinationErrors.describe(PUT_FAILED, entry.errorCode());
-      errorOutputs.add(new ErrorOutput(submitted.get(i), message));
+      errorOutputs.add(ErrorOutput.undelivered(submitted.get(i), message));
       if (destinationFailure == null) {
         destinationFailure = new DestinationFailureException(message, null, recordErrors);
       }

@@ -200,7 +200,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     try {
       return boundedByTermination(() -> writeBatch(batch));
     } catch (TerminationDeadlineException cutShort) {
-      return createCompleteFailureResult(batch, cutShort.getMessage());
+      return failedBatch(batch, cutShort);
     } catch (RuntimeException failure) {
       throw failure;
     } catch (Exception unreachable) {
@@ -704,14 +704,19 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
           if (attempted[record.index()]) attemptedRejected++;
         }
       }
-      fail(records, message);
+      complete(records, message, false);
     }
 
     private void fail(List<IndexedRecord> records, String message) {
+      complete(records, message, true);
+    }
+
+    private void complete(List<IndexedRecord> records, String message, boolean destinationFailure) {
       for (IndexedRecord record : records) {
         if (!completed[record.index()]) {
           completed[record.index()] = true;
-          errors[record.index()] = new ErrorOutput(record.pair().getLeft(), message);
+          errors[record.index()] =
+              new ErrorOutput(record.pair().getLeft(), message, destinationFailure);
         }
       }
     }

@@ -34,6 +34,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
@@ -111,14 +113,16 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
     boolean finishesWrites =
         dlqWriter != null && (neverCommits || sourceEventAcceptor.holdsRecords());
     // Where no commit follows
-    Runnable deadLetterKnownRejections =
-        () -> {
+    Consumer<Supplier<List<SourceEventAcceptor.RejectedInput>>> deadLetterFrom =
+        rejections -> {
           if (dlqWriter == null) return;
-          var rejected = sourceEventAcceptor.takeKnownRejectedInputs();
-          if (batchEmitting) emittedBatches.finish(rejected);
-          else unconfirmedInputs.deadLetter(rejected, dlqWriter, encoder);
+          if (batchEmitting) emittedBatches.finish(rejections.get());
+          else unconfirmedInputs.deadLetter(rejections.get(), dlqWriter, encoder);
         };
+    Runnable deadLetterKnownRejections =
+        () -> deadLetterFrom.accept(sourceEventAcceptor::takeKnownRejectedInputs);
     boolean stopped;
+    RuntimeException lastDeadLetterFailure = null;
     try {
       rawDataSampler.open();
       recordSampler.open();
@@ -216,6 +220,14 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         log.error("failed to terminate sourceEventAcceptor", e);
       }
       stopped = stopping.get();
+      if (neverCommits && !stopped) {
+        try {
+          deadLetterFrom.accept(sourceEventAcceptor::takeLastRejectedInputs);
+        } catch (RuntimeException e) {
+          log.error("Source {} failed to dead-letter its last rejected records", nodeId, e);
+          lastDeadLetterFailure = e;
+        }
+      }
 
       try {
         terminate();
@@ -232,6 +244,9 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
       }
     }
     if (neverCommits && !stopped) {
+      if (lastDeadLetterFailure != null) {
+        throw lastDeadLetterFailure;
+      }
       sourceEventAcceptor.checkLastWrites();
     }
   }

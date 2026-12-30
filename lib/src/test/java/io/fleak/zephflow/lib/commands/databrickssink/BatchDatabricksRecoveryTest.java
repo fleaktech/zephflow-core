@@ -552,6 +552,7 @@ class BatchDatabricksRecoveryTest {
           input.stream().map(FleakData::wrap).toList(),
           result.errorOutputList().stream().map(error -> error.inputEvent()).toList());
       assertEquals(5, fixture.validations.size());
+      assertTrue(result.errorOutputList().stream().noneMatch(ErrorOutput::destinationFailure));
       assertTrue(fixture.copies.isEmpty());
       assertTrue(fixture.committed.isEmpty());
     }
@@ -578,6 +579,7 @@ class BatchDatabricksRecoveryTest {
       assertEquals(List.of(1), fixture.committed);
       assertEquals(1, result.successCount());
       assertEquals(2, result.errorOutputList().size());
+      assertTrue(result.errorOutputList().stream().allMatch(ErrorOutput::destinationFailure));
       assertEquals("Databricks upload failed", result.errorOutputList().getFirst().errorMessage());
       assertEquals(1, fixture.copies.size());
       assertEquals(fixture.committedBytes, result.flushedDataSize());
@@ -958,7 +960,8 @@ class BatchDatabricksRecoveryTest {
                 records.stream()
                     .map(
                         record ->
-                            new ErrorOutput((RecordFleakData) FleakData.wrap(record), cutShort))
+                            ErrorOutput.undelivered(
+                                (RecordFleakData) FleakData.wrap(record), cutShort))
                     .toList()),
             flush.get(5, TimeUnit.SECONDS));
       } finally {

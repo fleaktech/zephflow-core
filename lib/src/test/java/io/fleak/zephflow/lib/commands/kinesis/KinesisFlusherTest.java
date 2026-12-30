@@ -195,7 +195,7 @@ class KinesisFlusherTest {
     assertEquals(0, result.successCount());
     assertEquals(
         List.of(
-            new ErrorOutput(
+            ErrorOutput.undelivered(
                 preparedInputEvents.rawAndPreparedList().get(0).getLeft(), "Kinesis put failed")),
         result.errorOutputList());
 
@@ -310,7 +310,7 @@ class KinesisFlusherTest {
             0,
             List.of(
                 new ErrorOutput(event("a"), "Failed to process record: bad data"),
-                new ErrorOutput(event("b"), "Kinesis put failed (InternalFailure)"))),
+                ErrorOutput.undelivered(event("b"), "Kinesis put failed (InternalFailure)"))),
         result);
   }
 
@@ -546,7 +546,7 @@ class KinesisFlusherTest {
             0,
             0,
             List.of(
-                new ErrorOutput(
+                ErrorOutput.undelivered(
                     event("a"), "Kinesis put failed (ProvisionedThroughputExceededException)"))),
         result);
   }

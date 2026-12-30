@@ -280,6 +280,42 @@ class SimpleSourceCommandLateRejectionTest {
         assertThrows(RecordsNotDeliveredException.class, () -> source.execute("user", sink)));
   }
 
+  @Test
+  void aRejectionThatArrivesWhileTheSinksCloseIsDeadLettered() throws Exception {
+    sink.lastRejections = List.of(0);
+
+    source(true, dlq(), "a").execute("user", sink);
+
+    assertEquals(
+        List.of("terminate", "dlq a too large", "dlq flush", "check"),
+        calls.subList(calls.indexOf("terminate"), calls.size()));
+  }
+
+  @Test
+  void theRunFailsWhenItsLastRejectionCannotBeStored() throws Exception {
+    sink.lastRejections = List.of(0);
+    DlqWriter dlq = mock(DlqWriter.class);
+    RuntimeException down = new IllegalStateException("dlq is down");
+    doThrow(down).when(dlq).writeToDlq(anyLong(), any(), anyString(), anyString());
+    SimpleSourceCommand<String> source = source(true, dlq, "a");
+
+    assertSame(down, assertThrows(IllegalStateException.class, () -> source.execute("user", sink)));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aSourceThatReadsItsRecordsAgainLeavesTheLastRejections(boolean commits) throws Exception {
+    sink.lastRejections = List.of(0);
+    SimpleSourceCommand<String> source = source(false, commits, dlq(), "a");
+    CompletableFuture<Void> run = CompletableFuture.runAsync(() -> source.execute("user", sink));
+    await(() -> sink.accepted.size() == 1);
+
+    source.requestStop();
+    run.get(20, TimeUnit.SECONDS);
+
+    assertFalse(calls.contains("dlq a too large"), calls::toString);
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void aStoppedSourceEndsNormallyWhateverItsSinksDidNotDeliver(boolean useDlq) throws Exception {
@@ -420,6 +456,7 @@ class SimpleSourceCommandLateRejectionTest {
     final List<List<RecordFleakData>> accepted = new CopyOnWriteArrayList<>();
     private final List<RejectedInput> rejected = new ArrayList<>();
     volatile List<Integer> rejectOnConfirmation = List.of();
+    volatile List<Integer> lastRejections = List.of();
     volatile boolean holdsRecords;
     volatile DeliveryNotConfirmedException confirmationFailure;
     volatile RecordsNotDeliveredException undelivered;
@@ -480,6 +517,12 @@ class SimpleSourceCommandLateRejectionTest {
       List<RejectedInput> taken = List.copyOf(rejected);
       rejected.clear();
       return taken;
+    }
+
+    @Override
+    public List<RejectedInput> takeLastRejectedInputs() {
+      lastRejections.forEach(this::reject);
+      return takeRejectedInputs();
     }
 
     @Override
