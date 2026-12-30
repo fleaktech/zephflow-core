@@ -26,6 +26,7 @@ import com.azure.storage.blob.BlobClient;
 import com.azure.storage.blob.BlobContainerClient;
 import com.azure.storage.blob.BlobServiceClient;
 import com.azure.storage.blob.models.BlobStorageException;
+import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.azure.AzureClientFactory;
@@ -34,6 +35,7 @@ import io.fleak.zephflow.lib.commands.sink.ChronicleStoreForward;
 import io.fleak.zephflow.lib.commands.sink.ParkedRecords;
 import io.fleak.zephflow.lib.commands.sink.SinkExecutionContext;
 import io.fleak.zephflow.lib.credentials.UsernamePasswordCredential;
+import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.parquet.ParquetTestReader;
 import io.fleak.zephflow.lib.utils.BoundedLogCapture;
 import java.io.IOException;
@@ -238,6 +240,27 @@ class AzureBlobParkedRecordsTest {
           @Override
           protected long spillRetryIntervalMillis() {
             return 50;
+          }
+
+          @Override
+          BatchAzureBlobFlusher newFlusher(
+              BatchAzureBlobFlusher.Target target,
+              DlqWriter dlqWriter,
+              JobContext jobContext,
+              SinkCounters counters) {
+            return new BatchAzureBlobFlusher(
+                target,
+                dlqWriter,
+                jobContext,
+                NODE_ID,
+                counters.sinkOutputCounter(),
+                counters.outputSizeCounter(),
+                counters.sinkErrorCounter()) {
+              @Override
+              protected long retryDelayMillis(int attempt) {
+                return 1;
+              }
+            };
           }
         };
     sink.parseAndValidateArg(

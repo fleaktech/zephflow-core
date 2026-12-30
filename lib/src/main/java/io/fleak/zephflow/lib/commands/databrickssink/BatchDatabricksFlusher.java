@@ -366,7 +366,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
         return false;
       }
       phase = AttemptPhase.VALIDATE;
-      validateCopyIntoWithRetry(attemptId);
+      validateCopyIntoWithRetry(attemptId, config.getCopyOptions());
       phase = AttemptPhase.COPY;
       CopyIntoStats stats = copyIntoWithRetry(attemptId);
       long bytes = prepared.stream().mapToLong(PreparedFiles::bytes).sum();
@@ -488,7 +488,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     ParkedAttempt attempt = chunk.attempt;
     try {
       if (!attempt.validated) {
-        validateCopyIntoWithRetry(attempt.id);
+        validateCopyIntoWithRetry(attempt.id, withForceOff(config.getCopyOptions()));
         attempt.validated = true;
       }
       copyParked(attempt);
@@ -502,6 +502,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
       } else {
         if (DatabricksStatementFailures.filesAreGone(failure)) {
           chunk.attempt = null;
+          deleteRemoteBatchDirectory(attempt.id);
         }
         throw keptParked(attempt.validated ? AttemptPhase.COPY : AttemptPhase.VALIDATE, failure);
       }
@@ -525,7 +526,7 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
         sqlExecutor.executeCopyIntoWithStats(
             config.getTableName(),
             buildBatchDirectoryPath(attempt.id) + "/*.parquet",
-            withoutForce(config.getCopyOptions()),
+            withForceOff(config.getCopyOptions()),
             config.getFormatOptions());
       }
     } catch (StatementExecutionException failure) {
@@ -536,9 +537,10 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     }
   }
 
-  private static Map<String, String> withoutForce(Map<String, String> copyOptions) {
+  /** Turned off, not left out: without any option the executor would merge schemas. */
+  private static Map<String, String> withForceOff(Map<String, String> copyOptions) {
     Map<String, String> options = new LinkedHashMap<>(copyOptions);
-    options.keySet().removeIf(option -> option.equalsIgnoreCase("force"));
+    options.replaceAll((option, value) -> option.equalsIgnoreCase("force") ? "false" : value);
     return options;
   }
 
@@ -551,14 +553,14 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
   }
 
   /** Validation loads nothing, so an operational failure is safe to retry until it succeeds. */
-  private void validateCopyIntoWithRetry(String attemptId) {
+  private void validateCopyIntoWithRetry(String attemptId, Map<String, String> copyOptions) {
     for (int round = 1; ; round++) {
       if (boundedHooks != null) boundedHooks.control().checkpoint();
       try {
         sqlExecutor.validateCopyInto(
             config.getTableName(),
             buildBatchDirectoryPath(attemptId) + "/*.parquet",
-            config.getCopyOptions(),
+            copyOptions,
             config.getFormatOptions());
         return;
       } catch (RuntimeException failure) {
@@ -797,10 +799,6 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
       flushLock.lock();
       try {
         deleteTemporaryFiles();
-        // The store still holds the records, and the next run uploads them again
-        if (parkedChunk != null && parkedChunk.attempt != null) {
-          cleanupRemoteBatchDirectory(parkedChunk.attempt.id);
-        }
       } finally {
         flushLock.unlock();
       }

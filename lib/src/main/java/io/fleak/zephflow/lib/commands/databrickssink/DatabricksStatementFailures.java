@@ -64,11 +64,16 @@ final class DatabricksStatementFailures {
     if (failure.state() != StatementState.FAILED) {
       return false;
     }
+    String condition = condition(failure);
+    return condition != null
+        ? VALUE_CONDITIONS.contains(condition)
+        : failure.sqlState() != null && VALUE_STATES.contains(failure.sqlState());
+  }
+
+  private static String condition(StatementExecutionException failure) {
     Matcher condition =
         CONDITION.matcher(failure.serviceMessage() == null ? "" : failure.serviceMessage());
-    return condition.find()
-        ? VALUE_CONDITIONS.contains(condition.group(1))
-        : failure.sqlState() != null && VALUE_STATES.contains(failure.sqlState());
+    return condition.find() ? condition.group(1) : null;
   }
 
   /** DELTA_POST_COMMIT_HOOK_FAILED: the table was written before the statement failed. */
@@ -76,9 +81,9 @@ final class DatabricksStatementFailures {
     return failure.state() == StatementState.FAILED && "2DKD0".equals(failure.sqlState());
   }
 
-  /** PATH_NOT_FOUND, also used for other missing files: they have to be uploaded again. */
+  /** The files have to be uploaded again. A damaged table has the same SQLSTATE, 42K03. */
   static boolean filesAreGone(StatementExecutionException failure) {
-    return failure.state() == StatementState.FAILED && "42K03".equals(failure.sqlState());
+    return failure.state() == StatementState.FAILED && "PATH_NOT_FOUND".equals(condition(failure));
   }
 
   /** False once Databricks has forgotten the statement: its result is kept for a limited time. */

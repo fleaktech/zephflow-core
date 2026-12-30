@@ -138,7 +138,11 @@ class DatabricksParkedRecordsTest {
     "22007, INVALID_DATETIME_PATTERN",
     "23502, DELTA_MISSING_NOT_NULL_COLUMN_VALUE",
     "23502,",
-    "KD001, FAILED_READ_FILE"
+    "KD001, FAILED_READ_FILE",
+    "42K03, DELTA_LOG_FILE_NOT_FOUND",
+    "42K03, DELTA_TRUNCATED_TRANSACTION_LOG",
+    "42K03, DELTA_FILE_NOT_FOUND_DETAILED",
+    "42K03,"
   })
   void recordsStayParkedAndTheReasonIsShownWhileTheTableRefusesEveryRecord(
       String sqlState, String condition) throws Exception {
@@ -243,6 +247,21 @@ class DatabricksParkedRecordsTest {
 
     assertDelivered(List.of(1, 2, 3), 0);
     assertEquals(2, workspace.uploadedFolders.size());
+    assertEquals(workspace.uploadedFolders, workspace.deletedFolders);
+  }
+
+  @Test
+  void leavingOutForceDoesNotLetTheTableSchemaChange() throws Exception {
+    copyOptions = Map.of("FORCE", "true");
+    parked.park(records(1, 2, 3));
+    start();
+    awaitDrained(sink);
+
+    assertDelivered(List.of(1, 2, 3), 0);
+    assertEquals(2, workspace.statements.size());
+    for (String sql : workspace.statements) {
+      assertTrue(sql.contains("COPY_OPTIONS (\n  'FORCE' = 'false'\n)"), sql);
+    }
   }
 
   @Test
@@ -380,6 +399,10 @@ class DatabricksParkedRecordsTest {
     start();
     await(() -> workspace.failures.size() > 2 || !storeOf(sink).isBuffering());
     sink.terminate();
+    // A call to a workspace that is down could use up the time the other sinks have to close
+    assertEquals(Set.of(), workspace.deletedFolders);
+    assertEquals(1, workspace.volume.size());
+    workspace.volume.clear();
 
     workspace.failure = null;
     start();
@@ -487,6 +510,8 @@ class DatabricksParkedRecordsTest {
     final WorkspaceClient client = mock(WorkspaceClient.class);
     final Map<String, List<Integer>> volume = new ConcurrentHashMap<>();
     final Set<String> uploadedFolders = ConcurrentHashMap.newKeySet();
+    final Set<String> deletedFolders = ConcurrentHashMap.newKeySet();
+    final List<String> statements = new CopyOnWriteArrayList<>();
     final Set<String> loadedFolders = ConcurrentHashMap.newKeySet();
     final List<Integer> loaded = new CopyOnWriteArrayList<>();
     final List<String> failures = new CopyOnWriteArrayList<>();
@@ -506,17 +531,21 @@ class DatabricksParkedRecordsTest {
 
     Workspace() {
       FilesAPI files = mock(FilesAPI.class);
-      StatementExecutionAPI statements = mock(StatementExecutionAPI.class);
+      StatementExecutionAPI statementApi = mock(StatementExecutionAPI.class);
       when(client.files()).thenReturn(files);
-      when(client.statementExecution()).thenReturn(statements);
+      when(client.statementExecution()).thenReturn(statementApi);
       when(files.listDirectoryContents(any(String.class))).thenReturn(List.of());
-      doAnswer(call -> volume.remove(call.<String>getArgument(0)))
+      doAnswer(
+              call -> {
+                deletedFolders.add(call.getArgument(0));
+                return volume.remove(call.<String>getArgument(0));
+              })
           .when(files)
           .deleteDirectory(any(String.class));
       doAnswer(call -> upload(call.getArgument(0))).when(files).upload(any(UploadRequest.class));
-      when(statements.executeStatement(any(ExecuteStatementRequest.class)))
+      when(statementApi.executeStatement(any(ExecuteStatementRequest.class)))
           .thenAnswer(call -> execute(call.<ExecuteStatementRequest>getArgument(0).getStatement()));
-      when(statements.getStatement(any(String.class)))
+      when(statementApi.getStatement(any(String.class)))
           .thenAnswer(
               ignored -> {
                 failIfDown("STATUS");
@@ -559,6 +588,7 @@ class DatabricksParkedRecordsTest {
 
     private StatementResponse execute(String sql) {
       String step = sql.contains("VALIDATE") ? "VALIDATE" : "COPY";
+      statements.add(sql);
       failIfDown(step);
       String from = sql.substring(sql.indexOf("FROM '") + 6);
       String folder = from.substring(0, from.indexOf("/*.parquet"));
