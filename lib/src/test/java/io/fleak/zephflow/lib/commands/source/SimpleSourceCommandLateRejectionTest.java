@@ -26,6 +26,8 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
+import io.fleak.zephflow.api.DeliveryCheck;
+import io.fleak.zephflow.api.DeliveryNotConfirmedException;
 import io.fleak.zephflow.api.SourceCommand.SourceType;
 import io.fleak.zephflow.api.SourceEventAcceptor;
 import io.fleak.zephflow.api.structure.FleakData;
@@ -45,6 +47,8 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Rejections a sink reports only after the source's last fetch, for a source without commits. */
 @Timeout(60)
@@ -56,6 +60,7 @@ class SimpleSourceCommandLateRejectionTest {
   private final LateSink sink = new LateSink();
   private Duration lastWritesTimeout = Duration.ofMillis(200);
   private RuntimeException fetchFailure;
+  private boolean positions;
   private List<String> laterRecords = List.of();
 
   @Test
@@ -105,6 +110,60 @@ class SimpleSourceCommandLateRejectionTest {
     source(true, dlq(), "a").execute("user", sink);
 
     assertTrue(beforeTerminate().contains("dlq a too large"), calls::toString);
+  }
+
+  @Test
+  void aSourceThatHasCommittedStillFinishesTheWritesOfHeldRecords() throws Exception {
+    sink.holdsRecords = true;
+    sink.rejectOnConfirmation = List.of(0);
+
+    source(true, true, dlq(), "a", "b").execute("user", sink);
+
+    assertEquals(
+        List.of("confirm", "commit", "finish writes", "dlq a too large"),
+        beforeTerminate().stream().filter(call -> !call.equals("dlq flush")).toList());
+  }
+
+  /** Its input was committed before the record was released, so the next run does not read it. */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aFailedCommitDoesNotLoseTheKnownRejectionOfAReleasedRecord(boolean commitsPositions)
+      throws Exception {
+    sink.holdsRecords = true;
+    sink.accepts = records -> sink.reject(0);
+    sink.confirmationFailure =
+        new DeliveryNotConfirmedException("sink", new IllegalStateException("sink is down"));
+    positions = commitsPositions;
+    SimpleSourceCommand<String> source = source(true, true, dlq(), "a");
+
+    assertSame(
+        sink.confirmationFailure,
+        assertThrows(DeliveryNotConfirmedException.class, () -> source.execute("user", sink)));
+
+    assertTrue(beforeTerminate().contains("dlq a too large"), calls::toString);
+    assertFalse(calls.contains("commit"), calls::toString);
+  }
+
+  /** The sinks close while the commit waits, and report nothing from then on. */
+  @Test
+  void aKnownRejectionIsStoredBeforeTheLastCommitWaitsForDelivery() throws Exception {
+    sink.holdsRecords = true;
+    sink.accepts = records -> sink.reject(0);
+    positions = true;
+
+    source(true, true, dlq(), "a").execute("user", sink);
+
+    assertTrue(calls.indexOf("dlq a too large") < calls.indexOf("confirm"), calls::toString);
+    assertTrue(calls.contains("commit"), calls::toString);
+  }
+
+  @Test
+  void aSourceThatCommitsDoesNotWaitAgainWhenNoRecordsAreHeld() throws Exception {
+    source(true, true, dlq(), "a").execute("user", sink);
+
+    assertEquals(
+        List.of("confirm", "commit"),
+        beforeTerminate().stream().filter(call -> !call.equals("dlq flush")).toList());
   }
 
   @Test
@@ -230,6 +289,11 @@ class SimpleSourceCommandLateRejectionTest {
   /** Fetches the records together, then finds no more. */
   private SimpleSourceCommand<String> source(boolean finite, DlqWriter dlqWriter, String... records)
       throws Exception {
+    return source(finite, false, dlqWriter, records);
+  }
+
+  private SimpleSourceCommand<String> source(
+      boolean finite, boolean commits, DlqWriter dlqWriter, String... records) throws Exception {
     Fetcher<String> fetcher =
         new Fetcher<>() {
           private boolean fetched;
@@ -251,7 +315,25 @@ class SimpleSourceCommandLateRejectionTest {
 
           @Override
           public CommitStrategy commitStrategy() {
-            return NoCommitStrategy.INSTANCE;
+            return commits ? BatchCommitStrategy.ofBatchSize(100) : NoCommitStrategy.INSTANCE;
+          }
+
+          @Override
+          public Committer committer() {
+            if (positions) {
+              return new PositionCommitter() {
+                @Override
+                public Position positionThrough(int handledRecords) {
+                  return () -> calls.add("commit");
+                }
+
+                @Override
+                public void commit() {
+                  throw new AssertionError("expected a position");
+                }
+              };
+            }
+            return commits ? () -> calls.add("commit") : null;
           }
 
           @Override
@@ -286,6 +368,8 @@ class SimpleSourceCommandLateRejectionTest {
     final List<List<RecordFleakData>> accepted = new CopyOnWriteArrayList<>();
     private final List<RejectedInput> rejected = new ArrayList<>();
     volatile List<Integer> rejectOnConfirmation = List.of();
+    volatile boolean holdsRecords;
+    volatile DeliveryNotConfirmedException confirmationFailure;
     volatile CompletableFuture<Void> lastWrites = CompletableFuture.completedFuture(null);
     volatile Runnable onFinishWrites = () -> {};
     volatile Consumer<List<RecordFleakData>> accepts = records -> {};
@@ -308,6 +392,34 @@ class SimpleSourceCommandLateRejectionTest {
       rejectOnConfirmation.forEach(this::reject);
       rejectOnConfirmation = List.of();
       return lastWrites;
+    }
+
+    @Override
+    public DeliveryCheck markDelivery() {
+      return new DeliveryCheck() {
+        @Override
+        public boolean isDelivered() {
+          return false;
+        }
+
+        @Override
+        public void awaitDelivered() {
+          beforeCommit();
+        }
+      };
+    }
+
+    @Override
+    public void beforeCommit() {
+      calls.add("confirm");
+      if (confirmationFailure != null) {
+        throw confirmationFailure;
+      }
+    }
+
+    @Override
+    public boolean holdsRecords() {
+      return holdsRecords;
     }
 
     @Override

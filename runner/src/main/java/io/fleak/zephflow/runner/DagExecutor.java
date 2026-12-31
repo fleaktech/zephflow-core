@@ -215,13 +215,18 @@ public record DagExecutor(
             }
 
             @Override
+            public boolean holdsRecords() {
+              return noSourceDagRunner.holdsRecords();
+            }
+
+            @Override
             public List<RejectedInput> takeKnownRejectedInputs() {
               return noSourceDagRunner.takeKnownRejectedInputs();
             }
 
             @Override
             public Future<?> finishWrites() {
-              return noSourceDagRunner.finishWrites();
+              return noSourceDagRunner.finishWrites(jobConfig.getJobId());
             }
 
             @Override

@@ -107,8 +107,9 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
         batchEmitting
             ? () -> finishEmittedBatches(emittedBatches, sourceEventAcceptor, dlqWriter)
             : () -> deadLetterRejectedInputs(sourceEventAcceptor, dlqWriter, encoder);
-    // Rejections no commit waits for: those of a source without commits
-    boolean finishesWrites = dlqWriter != null && neverCommits;
+    // Rejections no commit waits for: those of a source without commits, and of released records
+    boolean finishesWrites =
+        dlqWriter != null && (neverCommits || sourceEventAcceptor.holdsRecords());
     // Where no commit follows
     Runnable deadLetterKnownRejections =
         () -> {
@@ -173,6 +174,11 @@ public abstract class SimpleSourceCommand<T> extends SourceCommand implements Pa
             convertedResults, sourceEventAcceptor, committer, dlqWriter, encoder, commitStrategy);
       }
       if (!deferredCommits.isEmpty()) {
+        if (finishesWrites) {
+          // Of inputs committed already, so not read again when the commit below fails
+          deadLetterKnownRejections.run();
+          dlqWriter.flush();
+        }
         // Before the sinks close, so the next run does not read again what they still hold
         deferredCommits.commitAll(sourceEventAcceptor, deadLetterRejections);
       }

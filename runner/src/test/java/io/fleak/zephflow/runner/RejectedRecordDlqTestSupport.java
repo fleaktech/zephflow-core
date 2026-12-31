@@ -125,9 +125,17 @@ abstract class RejectedRecordDlqTestSupport {
   void runUntilCommitted(
       DagNode sink, Map<String, String> sinkCredential, Map<String, String> valueByKey)
       throws Exception {
+    runUntilCommitted(List.of(sink), sinkCredential, valueByKey);
+  }
+
+  /** The nodes after the source, the one it feeds first. */
+  void runUntilCommitted(
+      List<DagNode> downstream, Map<String, String> sinkCredential, Map<String, String> valueByKey)
+      throws Exception {
+    List<DagNode> nodes = new ArrayList<>(downstream);
+    nodes.addFirst(kafkaSource(downstream.getFirst().getId()));
     CompletableFuture<Boolean> run =
-        CompletableFuture.supplyAsync(
-            () -> runPipeline(List.of(kafkaSource(), sink), sinkCredential), pipeline);
+        CompletableFuture.supplyAsync(() -> runPipeline(nodes, sinkCredential), pipeline);
     try (KafkaProducer<String, String> producer =
         new KafkaProducer<>(
             Map.of(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, broker.getBootstrapServers()),
@@ -145,7 +153,8 @@ abstract class RejectedRecordDlqTestSupport {
   }
 
   /** Runs an Elasticsearch source, which never commits, over one page of documents to its end. */
-  void runSearchToEnd(List<String> documents, Map<String, String> sinkCredential, DagNode sink)
+  void runSearchToEnd(
+      List<String> documents, Map<String, String> sinkCredential, DagNode... downstream)
       throws Exception {
     String page =
         "{\"_scroll_id\":\"s\",\"hits\":{\"hits\":["
@@ -177,10 +186,11 @@ abstract class RejectedRecordDlqTestSupport {
                       "http://127.0.0.1:" + elasticsearch.getAddress().getPort(),
                       "index",
                       "events"))
-              .outputs(List.of(sink.getId()))
+              .outputs(List.of(downstream[0].getId()))
               .build();
-      CompletableFuture.supplyAsync(
-              () -> runPipeline(List.of(source, sink), sinkCredential), pipeline)
+      List<DagNode> nodes = new ArrayList<>(List.of(downstream));
+      nodes.addFirst(source);
+      CompletableFuture.supplyAsync(() -> runPipeline(nodes, sinkCredential), pipeline)
           .get(120, TimeUnit.SECONDS);
     } finally {
       elasticsearch.stop(0);
@@ -284,7 +294,7 @@ abstract class RejectedRecordDlqTestSupport {
         .build();
   }
 
-  private DagNode kafkaSource() {
+  private DagNode kafkaSource(String output) {
     return DagNode.builder()
         .id("source")
         .commandName("kafkasource")
@@ -298,7 +308,7 @@ abstract class RejectedRecordDlqTestSupport {
                 group,
                 "decoding",
                 Map.of("format", Map.of("type", "json", "mode", "object"))))
-        .outputs(List.of("sink"))
+        .outputs(List.of(output))
         .build();
   }
 

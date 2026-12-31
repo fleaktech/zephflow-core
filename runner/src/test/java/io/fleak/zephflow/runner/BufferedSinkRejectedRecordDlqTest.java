@@ -132,6 +132,54 @@ class BufferedSinkRejectedRecordDlqTest extends RejectedRecordDlqTestSupport {
     }
   }
 
+  /** The rejected record shares its input with a sampled one, whose release completes the batch. */
+  @Test
+  void aRecordOfAnInputWhoseSampledRecordIsReleasedLater() throws Exception {
+    Queue<String> indexed = new ConcurrentLinkedQueue<>();
+    try (FakeDestination splunk = splunkRefusingTheBadEvent(indexed)) {
+      Map<String, Object> config = new HashMap<>(splunkConfig(splunk));
+      config.put("batchSize", 2);
+      config.put("flushIntervalMillis", 60_000);
+      DagNode sink =
+          DagNode.builder()
+              .id("sink")
+              .commandName("splunkhecsink")
+              .config(config)
+              .outputs(List.of())
+              .build();
+      DagNode unnest =
+          DagNode.builder()
+              .id("unnest")
+              .commandName("eval")
+              .config(Map.of("expression", "$.orders"))
+              .outputs(List.of("sample"))
+              .build();
+      DagNode sample =
+          DagNode.builder()
+              .id("sample")
+              .commandName("sample")
+              .config(
+                  Map.of(
+                      "rules",
+                      List.of(Map.of("condition", "$.id != '" + BAD + "'", "sampleRate", 2))))
+              .outputs(List.of("sink"))
+              .build();
+      runSearchToEnd(
+          List.of(
+              "{\"name\":\"first\",\"orders\":[{\"id\":\"" + BAD + "\"},{\"id\":\"order-000\"}]}",
+              "{\"name\":\"second\",\"orders\":[{\"id\":\"order-000\"}]}"),
+          Map.of("key", "test-token"),
+          unnest,
+          sample,
+          sink);
+
+      List<StoredDeadLetter> deadLetters = deadLetters();
+      assertEquals(List.of("order-000"), List.copyOf(indexed));
+      assertEquals(1, deadLetters.size(), deadLetters::toString);
+      assertTrue(deadLetters.getFirst().value().contains("first"));
+    }
+  }
+
   private static Map<String, Object> splunkConfig(FakeDestination splunk) {
     return Map.of(
         "hecUrl",

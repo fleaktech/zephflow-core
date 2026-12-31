@@ -64,13 +64,23 @@ public interface SourceEventAcceptor extends Consumer<List<RecordFleakData>> {
 
   /**
    * Called once the source hands over no more records, while rejected ones can still be
-   * dead-lettered. Starts sending what the sinks still hold and returns without waiting; {@link
-   * #terminate} waits for what is still being written, as for any write.
+   * dead-lettered. Starts releasing the records that nodes hold and sending what the sinks hold,
+   * and returns without waiting; {@link #terminate} waits for what is still being written, as for
+   * any write.
    *
    * @return done once every sink has delivered or rejected what it was given
    */
   default Future<?> finishWrites() {
     return CompletableFuture.completedFuture(null);
+  }
+
+  /**
+   * Whether the pipeline has nodes that can hold records of earlier inputs, holding any now or not.
+   * A source can have committed those inputs already, so it calls {@link #finishWrites} then even
+   * when it has nothing left to commit.
+   */
+  default boolean holdsRecords() {
+    return false;
   }
 
   /**

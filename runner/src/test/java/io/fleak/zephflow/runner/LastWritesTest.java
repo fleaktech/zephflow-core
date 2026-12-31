@@ -64,7 +64,7 @@ class LastWritesTest {
     runner.run(List.of(event("small")), USER, CONFIG);
     assertEquals(List.of(), runner.takeRejectedInputs());
 
-    runner.finishWrites().get(10, TimeUnit.SECONDS);
+    runner.finishWrites(USER).get(10, TimeUnit.SECONDS);
 
     List<RejectedInput> rejected = runner.takeKnownRejectedInputs();
     assertEquals(1, rejected.size());
@@ -80,7 +80,7 @@ class LastWritesTest {
     NoSourceDagRunner runner = runner(down, up);
     runner.run(List.of(event("too-large")), USER, CONFIG);
 
-    Future<?> writes = runner.finishWrites();
+    Future<?> writes = runner.finishWrites(USER);
 
     List<RejectedInput> rejected = new ArrayList<>();
     while (rejected.isEmpty()) {
@@ -101,7 +101,7 @@ class LastWritesTest {
     slow.destinationAnswers = new CountDownLatch(1);
     NoSourceDagRunner runner = runner(slow);
     runner.run(List.of(event("a")), USER, CONFIG);
-    runner.finishWrites();
+    runner.finishWrites(USER);
     assertTrue(slow.sending.await(10, TimeUnit.SECONDS));
 
     Thread terminate = Thread.ofPlatform().start(runner::terminate);
@@ -157,7 +157,7 @@ class LastWritesTest {
     if (end == End.SIGTERM) {
       runner.prepareForTermination(Instant.now().plusSeconds(2));
     }
-    runner.finishWrites();
+    runner.finishWrites(USER);
     assertTrue(dead.sending.await(10, TimeUnit.SECONDS));
 
     Thread terminate = Thread.ofPlatform().daemon().start(runner::terminate);
@@ -175,7 +175,7 @@ class LastWritesTest {
     NoSourceDagRunner runner =
         runner(List.of(node("dead", dead)), List.of(edge(SOURCE, "dead")), List.of());
     runner.run(List.of(event("a")), USER, CONFIG);
-    runner.finishWrites();
+    runner.finishWrites(USER);
     assertTrue(dead.waiting.await(10, TimeUnit.SECONDS));
 
     Thread terminate = Thread.ofPlatform().daemon().start(runner::terminate);
