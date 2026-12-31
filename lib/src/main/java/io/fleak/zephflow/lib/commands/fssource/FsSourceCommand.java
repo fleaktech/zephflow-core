@@ -39,11 +39,16 @@ import io.fleak.zephflow.lib.credentials.AwsCredential;
 import io.fleak.zephflow.lib.dlq.DeadLetterNotStoredException;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.dlq.DlqWriterFactory;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
@@ -56,6 +61,9 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
   static final String SKIP_REASON_DOWNSTREAM_ERROR = "downstream_error";
   static final int DEFAULT_MAX_FILES_PER_RUN = 10_000;
   static final String SKIP_REASON_FILE_TOO_LARGE = "file_too_large";
+
+  private static final Duration LAST_WRITES_POLL = Duration.ofMillis(100);
+  private static final Duration LAST_WRITES_TIMEOUT_AT_STOP = Duration.ofSeconds(3);
 
   private volatile boolean terminated = false;
   private volatile DlqWriter runningDlqWriter;
@@ -373,11 +381,41 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
                 executionContext.inputEventCounter,
                 executionContext.dataSizeCounter,
                 executionContext.deserializeFailureCounter));
+    boolean tracesRejections = executionContext.dlqWriter != null && eventAcceptor.holdsRecords();
+    Map<Integer, PendingFile> newestReadByBucket = new HashMap<>();
+    EmittedFiles emittedFiles =
+        new EmittedFiles(
+            eventAcceptor,
+            executionContext.dlqWriter,
+            (file, unsaved) -> {
+              int bucket = bucketOf(file);
+              Instant ceiling =
+                  unsaved.stream()
+                      .filter(other -> bucketOf(other) == bucket)
+                      .map(PendingFile::timestamp)
+                      .reduce(
+                          ceilingByBucket.getOrDefault(bucket, Instant.MAX),
+                          FsSourceCommand::holdWatermark);
+              PendingFile newest =
+                  newestReadByBucket.merge(
+                      bucket, file, (a, b) -> b.timestamp().isBefore(a.timestamp()) ? a : b);
+              // The newest too: a file read late no longer holds back the watermark
+              FsCheckpoint updated =
+                  withRead(
+                      withRead(checkpointByBucket.get(bucket), file, ceiling), newest, ceiling);
+              checkpointByBucket.put(bucket, updated);
+              FsCheckpointStore.save(
+                  executionContext.checkpointClient, sourceIdByBucket.get(bucket), updated);
+            });
     Emitter emitter =
         new Emitter() {
           @Override
           public void accept(List<RecordFleakData> batch) {
-            eventAcceptor.accept(batch);
+            if (tracesRejections) {
+              emittedFiles.accept(batch);
+            } else {
+              eventAcceptor.accept(batch);
+            }
           }
 
           // A file is read to its end once started, as before; terminate() is checked between
@@ -396,9 +434,19 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
             executionContext.localSpoolMaxBytes)) {
       for (PendingFile pending : pendingFiles) {
         if (terminated) break;
-        deferredCheckpoints.saveDelivered();
+        if (tracesRejections) {
+          emittedFiles.saveHandled();
+        } else {
+          deferredCheckpoints.saveDelivered();
+        }
         if (pause.requested()) {
-          deferredCheckpoints.saveAll(eventAcceptor);
+          if (tracesRejections) {
+            // A file whose record a node still holds is not saved
+            eventAcceptor.markDelivery().awaitDelivered();
+            emittedFiles.saveHandled();
+          } else {
+            deferredCheckpoints.saveAll(eventAcceptor);
+          }
           log.info("fs_source paused");
           if (!pause.hold(() -> terminated)) break;
           log.info("fs_source resumed");
@@ -407,6 +455,7 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
         int bucket = bucketOf(pending);
 
         FsFileDecoder.Result result;
+        emittedFiles.start(pending);
         try {
           result = fileDecoder.decode(fileEntry, access, emitter);
           // The file's dead letters are stored before the checkpoint passes it
@@ -425,6 +474,7 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
             abandonedFileCount++;
           }
           case READ_ERROR, DOWNSTREAM_ERROR -> {
+            emittedFiles.readCurrentAgain();
             ceilingByBucket.merge(bucket, pending.timestamp(), FsSourceCommand::holdWatermark);
             skippedFileCount +=
                 countSkip(
@@ -438,19 +488,28 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
         }
 
         // Saved once the sinks have delivered the file, so a retry neither loses nor re-emits it.
+        if (tracesRejections) {
+          emittedFiles.finishCurrent();
+          continue;
+        }
         FsCheckpoint updated =
-            checkpointByBucket
-                .get(bucket)
-                .withEmitted(
-                    fileEntry.key().urn(),
-                    pending.timestamp(),
-                    ceilingByBucket.getOrDefault(bucket, Instant.MAX));
+            withRead(
+                checkpointByBucket.get(bucket),
+                pending,
+                ceilingByBucket.getOrDefault(bucket, Instant.MAX));
         checkpointByBucket.put(bucket, updated);
         deferredCheckpoints.add(
             eventAcceptor.markDelivery(), sourceIdByBucket.get(bucket), updated);
       }
+    } catch (DeadLetterNotStoredException e) {
+      if (!terminated) throw e;
+      log.warn("fs_source stopped; files are read again: {}", e.getMessage());
     }
-    deferredCheckpoints.saveAll(eventAcceptor);
+    if (tracesRejections) {
+      saveLastFiles(emittedFiles, eventAcceptor);
+    } else {
+      deferredCheckpoints.saveAll(eventAcceptor);
+    }
 
     if (abandonedFileCount > 0) {
       log.error(
@@ -494,12 +553,70 @@ public final class FsSourceCommand extends SourceCommand implements PausableSour
   }
 
   /**
+   * Has the nodes release what they hold and saves the files whose records were all delivered or
+   * dead-lettered. A stop does not wait long for them: the others are read again.
+   */
+  private void saveLastFiles(EmittedFiles emittedFiles, SourceEventAcceptor eventAcceptor)
+      throws Exception {
+    if (emittedFiles.allSaved()) {
+      return;
+    }
+    try {
+      try {
+        if (awaitLastWrites(eventAcceptor.finishWrites())) {
+          eventAcceptor.markDelivery().awaitDelivered();
+        }
+      } catch (ExecutionException | DeliveryNotConfirmedException e) {
+        if (!terminated) throw e;
+        log.warn("fs_source stopped before its last records were delivered", e);
+      }
+      emittedFiles.saveHandled();
+    } catch (DeadLetterNotStoredException | DeliveryNotConfirmedException e) {
+      if (!terminated) throw e;
+      log.warn("fs_source stopped before its last rejected records were stored", e);
+    }
+    if (!emittedFiles.allSaved()) {
+      log.warn("fs_source stopped; the files whose records were not all handled are read again");
+    }
+  }
+
+  private boolean awaitLastWrites(Future<?> writes) throws Exception {
+    long stoppedNanos = 0;
+    while (true) {
+      try {
+        writes.get(LAST_WRITES_POLL.toMillis(), TimeUnit.MILLISECONDS);
+        return true;
+      } catch (TimeoutException e) {
+        if (!terminated) {
+          continue;
+        }
+        if (stoppedNanos == 0) {
+          stoppedNanos = System.nanoTime();
+        }
+        if (System.nanoTime() - stoppedNanos > LAST_WRITES_TIMEOUT_AT_STOP.toNanos()) {
+          return false;
+        }
+      }
+    }
+  }
+
+  @Override
+  public boolean takesRejectionsOfHeldRecords() {
+    return true;
+  }
+
+  /**
    * Lowers the watermark ceiling to {@code timestamp} when it is older. Files are processed oldest
    * first, so the first skip already carries the oldest unresolved timestamp, but taking the
    * minimum keeps this correct regardless of iteration order.
    */
   private static Instant holdWatermark(Instant watermarkCeiling, Instant timestamp) {
     return timestamp.isBefore(watermarkCeiling) ? timestamp : watermarkCeiling;
+  }
+
+  private static FsCheckpoint withRead(
+      FsCheckpoint checkpoint, PendingFile file, Instant watermarkCeiling) {
+    return checkpoint.withEmitted(file.entry().key().urn(), file.timestamp(), watermarkCeiling);
   }
 
   private static int bucketOf(PendingFile pending) {

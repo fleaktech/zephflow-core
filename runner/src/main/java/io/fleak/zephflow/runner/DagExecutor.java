@@ -161,6 +161,8 @@ public record DagExecutor(
       shutdownFlushHook.install();
       if (sourceCommand.confirmsDeliveryBeforeCommit()) {
         noSourceDagRunner.deferDeliveryConfirmation();
+      } else if (sourceCommand.takesRejectionsOfHeldRecords()) {
+        noSourceDagRunner.reportRejectionsOfHeldRecords();
       }
       if (statsFile != null || controlFile != null) {
         // Sinks find a previous run's store-and-forward backlog only once initialized.
@@ -212,6 +214,11 @@ public record DagExecutor(
             @Override
             public DeliveryCheck markDelivery() {
               return noSourceDagRunner.markDelivery();
+            }
+
+            @Override
+            public DeliveryCheck markHandled(Collection<List<RecordFleakData>> inputs) {
+              return noSourceDagRunner.markHandled(inputs);
             }
 
             @Override

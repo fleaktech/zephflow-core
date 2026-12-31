@@ -22,6 +22,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.MinIOContainer;
+import org.testcontainers.lifecycle.Startable;
 import org.testcontainers.utility.DockerImageName;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.S3Object;
@@ -38,9 +39,13 @@ class S3SinkCrashTest extends SinkCrashTestSupport {
           .withCommand("server /data");
   private S3Client s3;
 
+  @Override
+  List<Startable> containers() {
+    return List.of(source, store);
+  }
+
   @BeforeEach
-  void startStore() {
-    store.start();
+  void createClient() {
     s3 =
         new AwsClientFactory()
             .createS3Client(
