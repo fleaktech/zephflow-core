@@ -616,7 +616,7 @@ class SimpleSinkSpillTest {
     }
 
     @Override
-    long spillRetryIntervalMillis() {
+    protected long spillRetryIntervalMillis() {
       return 50;
     }
 

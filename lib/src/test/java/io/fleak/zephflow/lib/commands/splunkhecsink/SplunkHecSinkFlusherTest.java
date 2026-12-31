@@ -1066,6 +1066,31 @@ class SplunkHecSinkFlusherTest {
         result);
   }
 
+  @ParameterizedTest
+  @ValueSource(ints = {401, 403, 404, 405, 408, 415})
+  void otherClientErrors_withNoopStore_areGivenUpAfterOneRequest(int status) throws Exception {
+    hec = FakeHec.replying(lines -> new Reply(status, "refused"));
+    SplunkHecSinkFlusher flusher = fastRetryingFlusher(2);
+    flusher.enableStoreForward(SinkStoreForward.noop(), new HecDestinationFailureClassifier());
+
+    SimpleSinkCommand.FlushResult result = flusher.flush(events("a", "b"), Map.of());
+
+    assertEquals(2, result.errorOutputList().size());
+    assertEquals(List.of(2), hec.requestSizes());
+  }
+
+  @Test
+  void notFound_withStore_isStored() throws Exception {
+    hec = FakeHec.replying(lines -> new Reply(404, "not found"));
+    SplunkHecSinkFlusher flusher = flusher(2);
+    enableStore(flusher);
+
+    SimpleSinkCommand.FlushResult result = flusher.flush(events("a", "b"), Map.of());
+
+    assertTrue(result.errorOutputList().isEmpty());
+    assertTrue(store.isBuffering());
+  }
+
   @Test
   void flushNow_throwsOnDestinationFailureAndFailsRecordProblems() throws Exception {
     AtomicReference<Reply> reply = new AtomicReference<>(Reply.hec(403, 4, "Invalid token"));
