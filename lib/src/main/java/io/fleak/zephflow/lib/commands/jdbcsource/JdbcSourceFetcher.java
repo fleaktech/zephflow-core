@@ -123,10 +123,12 @@ public class JdbcSourceFetcher implements Fetcher<Map<String, Object>> {
           e);
       closeConnection();
       if (consecutiveFailures >= maxConsecutiveFailures) {
-        log.error(
-            "JDBC source has failed {} times consecutively; marking as exhausted",
-            consecutiveFailures);
-        exhausted = true;
+        throw new IllegalStateException(
+            "JDBC source failed "
+                + consecutiveFailures
+                + " times in a row, last error: "
+                + e.getMessage(),
+            e);
       }
       return List.of();
     }

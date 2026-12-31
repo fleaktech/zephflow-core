@@ -396,14 +396,14 @@ class SimpleSourceCommandBatchEmittingTest {
   }
 
   @Test
-  void aRejectedRecordTheDlqCannotTakeStopsTheCommitWithoutFailingTheNextBatch() {
+  void aRejectedRecordTheDlqCannotTakeFailsTheRunWithoutFailingTheNextBatch() {
     fetchOneRecordWithAPositionCommitter();
     rejectOnTake(batches -> List.of(rejected(batches.get(0), batches.get(0).getFirst())));
     doThrow(new IllegalStateException("DLQ unavailable"))
         .when(dlqWriter)
         .writeToDlq(anyLong(), any(), anyString(), anyString());
 
-    run(new TwoBatches());
+    assertThrows(IllegalStateException.class, () -> run(new TwoBatches()));
 
     assertEquals(List.of("accept a-1", "accept a-2", "ack a", "delivered"), events);
   }
@@ -519,7 +519,7 @@ class SimpleSourceCommandBatchEmittingTest {
   }
 
   @Test
-  void aFailedDlqWriteEndsTheSourceWithNothingAcknowledged() {
+  void aFailedDlqWriteFailsTheRunWithNothingAcknowledged() {
     when(fetcher.fetch()).thenReturn(List.of("a", "b"), List.of("c"));
     // Bounded, so a regression that keeps going fails the assertions instead of looping.
     when(fetcher.isExhausted()).thenReturn(false, true);
@@ -527,14 +527,16 @@ class SimpleSourceCommandBatchEmittingTest {
         .when(dlqWriter)
         .writeToDlq(anyLong(), any(), anyString(), anyString());
 
-    run(
+    var converter =
         converter(
             (sourceRecord, emitter) -> {
               if (sourceRecord.equals("a")) {
                 throw new IllegalStateException("bug");
               }
               emitter.accept(List.of(record(sourceRecord)));
-            }));
+            });
+
+    assertThrows(IllegalStateException.class, () -> run(converter));
 
     assertEquals(List.of(), events);
     verify(fetcher, times(1)).fetch();

@@ -50,12 +50,14 @@ class SimpleSourceCommandDeliveryFailureTest {
   }
 
   @Test
-  void anyOtherFailureAtTheBarrierStillEndsTheSourceNormally() {
-    runOneFetch(
+  void anyOtherFailureAtTheBarrierFailsTheRunToo() {
+    SourceEventAcceptor acceptor =
         acceptor(
             () -> {
               throw new IllegalStateException("not a delivery failure");
-            }));
+            });
+
+    assertThrows(IllegalStateException.class, () -> runOneFetch(acceptor));
 
     assertEquals(0, commits.get());
     assertEquals(1, terminations.get());

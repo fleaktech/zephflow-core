@@ -14,6 +14,7 @@
 package io.fleak.zephflow.lib.commands.kafkasink;
 
 import static io.fleak.zephflow.lib.utils.MiscUtils.COMMAND_NAME_KAFKA_SINK;
+import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_NAME_SINK_WRITE_FAILURE_COUNT;
 import static io.fleak.zephflow.lib.utils.MiscUtils.basicCommandMetricTags;
 
 import io.fleak.zephflow.api.*;
@@ -39,6 +40,7 @@ import java.util.Optional;
 import java.util.Properties;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.PartitionInfo;
 
 public class KafkaSinkCommand extends SimpleSinkCommand<RecordFleakData> {
@@ -91,6 +93,14 @@ public class KafkaSinkCommand extends SimpleSinkCommand<RecordFleakData> {
     KafkaConnectionFailureClassifier connectionFailureClassifier =
         waitForBrokerAcks ? new KafkaConnectionFailureClassifier() : null;
 
+    StalledSendReporter stalledSends =
+        new StalledSendReporter(
+            config.getTopic(),
+            metricClientProvider.counter(
+                METRIC_NAME_SINK_WRITE_FAILURE_COUNT,
+                basicCommandMetricTags(jobContext.getMetricTags(), commandName(), nodeId)),
+            System::nanoTime);
+
     SimpleSinkCommand.Flusher<RecordFleakData> flusher =
         createKafkaFlusher(
             config,
@@ -100,7 +110,8 @@ public class KafkaSinkCommand extends SimpleSinkCommand<RecordFleakData> {
             counters.sinkOutputCounter(),
             counters.outputSizeCounter(),
             counters.sinkErrorCounter(),
-            connectionFailureClassifier);
+            connectionFailureClassifier,
+            stalledSends);
 
     SimpleSinkCommand.SinkMessagePreProcessor<RecordFleakData> messagePreProcessor =
         new PassThroughMessagePreProcessor();
@@ -136,9 +147,13 @@ public class KafkaSinkCommand extends SimpleSinkCommand<RecordFleakData> {
       FleakCounter asyncDeliveredCountCounter,
       FleakCounter asyncDeliveredSizeCounter,
       FleakCounter asyncErrorCounter,
-      KafkaConnectionFailureClassifier connectionFailureClassifier) {
+      KafkaConnectionFailureClassifier connectionFailureClassifier,
+      StalledSendReporter stalledSends) {
     Properties props = KafkaClientProperties.sink(config, jobContext);
     boolean isTestMode = isTestMode(jobContext);
+    if (deferredConfirmation && !isTestMode) {
+      waitOutBrokerOutages(props);
+    }
 
     RecordEncoder recordEncoder = recordEncoder(config);
 
@@ -154,6 +169,10 @@ public class KafkaSinkCommand extends SimpleSinkCommand<RecordFleakData> {
       verifyConnectivity(producer, config);
     }
 
+    if (deferredConfirmation) {
+      stalledSends.start();
+    }
+
     return new KafkaSinkFlusher(
         producer,
         config.getTopic(),
@@ -165,7 +184,20 @@ public class KafkaSinkCommand extends SimpleSinkCommand<RecordFleakData> {
         waitForBrokerAcks && !deferredConfirmation,
         deferredConfirmation,
         connectionFailureClassifier,
-        storeAndForwardEnabled);
+        storeAndForwardEnabled,
+        stalledSends);
+  }
+
+  /**
+   * The producer keeps its records in order while it retries, which a resend by the sink would not.
+   * A node that sets its own delivery timeout keeps Kafka's limits.
+   */
+  private static void waitOutBrokerOutages(Properties props) {
+    if (props.containsKey(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG)) {
+      return;
+    }
+    props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, Integer.toString(Integer.MAX_VALUE));
+    props.putIfAbsent(ProducerConfig.MAX_BLOCK_MS_CONFIG, Long.toString(Long.MAX_VALUE));
   }
 
   private static RecordEncoder recordEncoder(KafkaSinkDto.Config config) {

@@ -320,8 +320,28 @@ class SimpleSourceCommandTest {
   }
 
   @Test
-  void anyOtherFetchFailureEndsTheRunWithoutFailingIt() throws Exception {
+  void anyOtherFetchFailureFailsTheRunAfterClosingTheSinks() throws Exception {
     when(mockFetcher.fetch()).thenThrow(new IllegalStateException("the connection failed"));
+
+    command.initialize(mockMetricClientProvider);
+    IllegalStateException failure =
+        assertThrows(
+            IllegalStateException.class,
+            () -> command.execute("testUser", mockSourceEventAcceptor));
+
+    assertEquals("the connection failed", failure.getMessage());
+    verify(mockSourceEventAcceptor).terminate();
+    verify(mockCommitter, never()).commitThrough(anyInt());
+  }
+
+  @Test
+  void anyOtherFetchFailureWhileStoppingDoesNotFailTheRun() throws Exception {
+    when(mockFetcher.fetch())
+        .thenAnswer(
+            call -> {
+              command.requestStop();
+              throw new IllegalStateException("the client is closed");
+            });
 
     command.initialize(mockMetricClientProvider);
     command.execute("testUser", mockSourceEventAcceptor);
