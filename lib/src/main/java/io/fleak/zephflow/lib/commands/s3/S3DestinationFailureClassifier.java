@@ -15,13 +15,14 @@ package io.fleak.zephflow.lib.commands.s3;
 
 import io.fleak.zephflow.lib.commands.sink.DestinationFailureClassifier;
 import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
+import io.fleak.zephflow.lib.commands.sink.TempFileWriteException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 
 public class S3DestinationFailureClassifier implements DestinationFailureClassifier {
   @Override
   public boolean isDestinationFailure(Throwable t) {
-    return !(unwrap(t) instanceof BatchS3Flusher.TempFileWriteException);
+    return !(unwrap(t) instanceof TempFileWriteException);
   }
 
   private static Throwable unwrap(Throwable t) {

@@ -16,6 +16,7 @@ package io.fleak.zephflow.lib.commands.s3;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
+import io.fleak.zephflow.lib.commands.sink.TempFileWriteException;
 import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -46,7 +47,7 @@ class S3DestinationFailureClassifierTest {
             List.of()));
     failures.put(
         "temp file",
-        new BatchS3Flusher.TempFileWriteException(new IOException("No space left on device")));
+        new TempFileWriteException("temp file", new IOException("No space left on device")));
 
     S3DestinationFailureClassifier classifier = new S3DestinationFailureClassifier();
     Map<String, Boolean> actual = new LinkedHashMap<>();
