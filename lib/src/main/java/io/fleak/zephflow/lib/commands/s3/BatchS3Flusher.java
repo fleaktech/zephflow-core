@@ -23,10 +23,12 @@ import io.fleak.zephflow.lib.aws.AwsClientFactory;
 import io.fleak.zephflow.lib.aws.AwsErrors;
 import io.fleak.zephflow.lib.commands.FleakErrorText;
 import io.fleak.zephflow.lib.commands.sink.AbstractBufferedFlusher;
+import io.fleak.zephflow.lib.commands.sink.BatchTempFiles;
 import io.fleak.zephflow.lib.commands.sink.BlobFileWriter;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
 import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import io.fleak.zephflow.lib.commands.sink.TempFileWriteException;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import java.io.File;
 import java.io.IOException;
@@ -56,6 +58,8 @@ import software.amazon.awssdk.transfer.s3.model.UploadFileRequest;
 @Slf4j
 public class BatchS3Flusher extends AbstractBufferedFlusher<RecordFleakData> {
   private static final String UPLOAD_FAILED = "S3 upload failed";
+  private static final String TEMP_FILE_FAILED =
+      "S3 sink could not write the batch to a temporary file";
 
   private final AwsClientFactory.S3TransferResources s3TransferResources;
   private final String bucketName;
@@ -64,6 +68,12 @@ public class BatchS3Flusher extends AbstractBufferedFlusher<RecordFleakData> {
   private final int batchSize;
   private final long flushIntervalMs;
   private Path tempDirectory;
+
+  /** The records a batch will upload, the ones it cannot, and the temp files, null without any. */
+  private record Prepared(
+      List<Pair<RecordFleakData, RecordFleakData>> valid,
+      List<ErrorOutput> rejected,
+      BatchTempFiles tempFiles) {}
 
   public BatchS3Flusher(
       AwsClientFactory.S3TransferResources s3TransferResources,
@@ -123,27 +133,20 @@ public class BatchS3Flusher extends AbstractBufferedFlusher<RecordFleakData> {
   @Override
   protected SimpleSinkCommand.FlushResult doFlushWithRetry(
       List<Pair<RecordFleakData, RecordFleakData>> batch) throws Exception {
-    List<Pair<RecordFleakData, RecordFleakData>> valid = batch;
-    List<ErrorOutput> rejected = new ArrayList<>();
-    List<File> tempFiles;
-    try {
-      tempFiles = writeTempFiles(valid);
-    } catch (Exception e) {
-      valid = validRecords(batch, rejected);
-      if (rejected.isEmpty()) {
-        throw e;
-      }
-      if (valid.isEmpty()) {
-        return withRejected(
-            new SimpleSinkCommand.FlushResult(0, 0, List.of()), rejected, batch.size());
-      }
-      tempFiles = writeTempFiles(valid);
+    Prepared prepared = writeTempFilesWithRetry(() -> prepare(batch));
+    List<Pair<RecordFleakData, RecordFleakData>> valid = prepared.valid();
+    List<ErrorOutput> rejected = prepared.rejected();
+    if (valid.isEmpty()) {
+      return withRejected(
+          new SimpleSinkCommand.FlushResult(0, 0, List.of()), rejected, batch.size());
     }
     String baseKey = generateS3KeyBase();
 
     try {
       return withRejected(
-          uploadWithRetry(tempFiles, baseKey, valid.size()), rejected, batch.size());
+          uploadWithRetry(prepared.tempFiles().files(), baseKey, valid.size()),
+          rejected,
+          batch.size());
     } catch (ExecutionStoppedException stopped) {
       if (boundedHooks == null || rejected.isEmpty()) {
         throw stopped;
@@ -161,11 +164,24 @@ public class BatchS3Flusher extends AbstractBufferedFlusher<RecordFleakData> {
       valid.forEach(pair -> errors.add(new ErrorOutput(pair.getLeft(), message)));
       return unsent(valid.size(), errors, rejected.size());
     } finally {
-      for (File tempFile : tempFiles) {
-        if (!tempFile.delete()) {
-          log.warn("Failed to delete temp file: {}", tempFile);
-        }
+      prepared.tempFiles().close();
+    }
+  }
+
+  /**
+   * Encodes the batch. When that fails because some records cannot be written, those are rejected
+   * and the rest are encoded on their own.
+   */
+  private Prepared prepare(List<Pair<RecordFleakData, RecordFleakData>> batch) throws Exception {
+    List<ErrorOutput> rejected = new ArrayList<>();
+    try {
+      return new Prepared(batch, rejected, writeTempFiles(batch));
+    } catch (Exception e) {
+      List<Pair<RecordFleakData, RecordFleakData>> valid = validRecords(batch, rejected);
+      if (rejected.isEmpty()) {
+        throw e;
       }
+      return new Prepared(valid, rejected, valid.isEmpty() ? null : writeTempFiles(valid));
     }
   }
 
@@ -179,19 +195,12 @@ public class BatchS3Flusher extends AbstractBufferedFlusher<RecordFleakData> {
     return failure instanceof TempFileWriteException;
   }
 
-  /** A local write of the batch failed; its cause names the local path, so the message does not. */
-  static final class TempFileWriteException extends Exception {
-    TempFileWriteException(Throwable cause) {
-      super("S3 sink could not write the batch to a temporary file", cause);
-    }
-  }
-
-  private List<File> writeTempFiles(List<Pair<RecordFleakData, RecordFleakData>> pairs)
+  private BatchTempFiles writeTempFiles(List<Pair<RecordFleakData, RecordFleakData>> pairs)
       throws Exception {
     try {
-      return fileWriter.writeToTempFiles(rights(pairs), tempDirectory);
+      return BatchTempFiles.write(fileWriter, rights(pairs), tempDirectory);
     } catch (Exception e) {
-      throw boundedHooks == null ? new TempFileWriteException(e) : e;
+      throw boundedHooks == null ? new TempFileWriteException(TEMP_FILE_FAILED, e) : e;
     }
   }
 
