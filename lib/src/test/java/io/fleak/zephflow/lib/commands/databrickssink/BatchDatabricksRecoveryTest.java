@@ -14,6 +14,7 @@
 package io.fleak.zephflow.lib.commands.databrickssink;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -33,8 +34,12 @@ import io.fleak.zephflow.lib.parquet.ParquetTestReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.reflect.InvocationTargetException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileSystem;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.spi.FileSystemProvider;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.CountDownLatch;
@@ -45,6 +50,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.stream.Stream;
+import org.apache.commons.io.FileUtils;
 import org.apache.parquet.example.data.Group;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -1010,6 +1017,86 @@ class BatchDatabricksRecoveryTest {
     }
   }
 
+  @Test
+  void anAttemptFolderDeletedWhileCloseListsItDoesNotFailTheClose() throws Exception {
+    try (Fixture fixture = new Fixture(3, true)) {
+      Path directory = Files.createTempDirectory(temporaryDirectory, "closing-");
+      Path left = attemptFolder(directory, "attempt-left");
+      Path deletedMeanwhile = attemptFolder(directory, "attempt-deleted-meanwhile");
+
+      fixture.flusherIn(deletesOnceListed(directory, deletedMeanwhile)).close();
+
+      assertEquals(
+          List.of(false, false, false),
+          Stream.of(deletedMeanwhile, left, directory).map(Files::exists).toList());
+      verify(fixture.dlq).close();
+    }
+  }
+
+  @Test
+  void theDeadLetterWriterIsClosedWhenTheLastFlushFails() throws Exception {
+    try (Fixture fixture = new Fixture(3, true)) {
+      BatchDatabricksFlusher flusher =
+          fixture.flusherIn(Files.createTempDirectory(temporaryDirectory, "closing-"));
+      flusher.initialize();
+      SimpleSinkCommand.PreparedInputEvents<Map<String, Object>> events =
+          new SimpleSinkCommand.PreparedInputEvents<>();
+      events.add((RecordFleakData) FleakData.wrap(record(1, 1)), record(1, 1));
+      flusher.flush(events, Map.of());
+      IllegalStateException failure = new IllegalStateException("metrics are down");
+      doThrow(failure).when(fixture.outputCounter).increase(anyLong(), anyMap());
+
+      assertSame(failure, assertThrows(IllegalStateException.class, flusher::close));
+      reset(fixture.outputCounter);
+      verify(fixture.dlq).close();
+    }
+  }
+
+  private static Path attemptFolder(Path parent, String name) throws IOException {
+    Path folder = Files.createDirectory(parent.resolve(name));
+    Files.writeString(folder.resolve("part-0.parquet"), "rows");
+    return folder;
+  }
+
+  /**
+   * {@code directory}, whose listing still names {@code victim} after another thread deleted it.
+   */
+  private static Path deletesOnceListed(Path directory, Path victim) throws IOException {
+    FileSystemProvider files = directory.getFileSystem().provider();
+    Path listed = mock(Path.class, delegatesTo(directory));
+    FileSystem fileSystem = mock(FileSystem.class);
+    FileSystemProvider provider =
+        mock(
+            FileSystemProvider.class,
+            call -> {
+              Object[] arguments =
+                  Arrays.stream(call.getRawArguments())
+                      .map(argument -> argument == listed ? directory : argument)
+                      .toArray();
+              Object result;
+              try {
+                result = call.getMethod().invoke(files, arguments);
+              } catch (InvocationTargetException failure) {
+                throw failure.getCause();
+              }
+              if (call.getMethod().getName().equals("newDirectoryStream")) {
+                DirectoryStream<?> entries = (DirectoryStream<?>) result;
+                List<Object> names = new ArrayList<>();
+                entries.forEach(names::add);
+                names.sort(Comparator.comparing(Object::toString));
+                entries.close();
+                FileUtils.deleteDirectory(victim.toFile());
+                DirectoryStream<?> stale = mock(DirectoryStream.class);
+                doReturn(names.iterator()).when(stale).iterator();
+                return stale;
+              }
+              return result;
+            });
+    doReturn(fileSystem).when(listed).getFileSystem();
+    when(fileSystem.provider()).thenReturn(provider);
+    return listed;
+  }
+
   private static void awaitIgnoringInterrupts(CountDownLatch latch) {
     while (true) {
       try {
@@ -1094,6 +1181,8 @@ class BatchDatabricksRecoveryTest {
     final List<String> deletedDirectories = new ArrayList<>();
     final List<Integer> committed = new ArrayList<>();
     final BatchDatabricksFlusher flusher;
+    private final DatabricksSinkDto.Config config;
+    private final StructType schema;
     long committedBytes;
     Function<List<Integer>, CopyIntoStats> copyBehavior = ids -> stats(ids.size());
     Consumer<List<Integer>> validationBehavior = ids -> {};
@@ -1113,9 +1202,10 @@ class BatchDatabricksRecoveryTest {
 
     Fixture(int batchSize, boolean cleanup, StructType schema, Map<String, String> copyOptions)
         throws Exception {
+      this.schema = schema;
       writer = spy(new DatabricksParquetWriter(schema));
       Path directory = Files.createTempDirectory(temporaryDirectory, "flusher-");
-      var config =
+      config =
           DatabricksSinkDto.Config.builder()
               .volumePath("/Volumes/test/schema/volume")
               .tableName("test.schema.table")
@@ -1125,24 +1215,7 @@ class BatchDatabricksRecoveryTest {
               .cleanupAfterCopy(cleanup)
               .copyOptions(copyOptions)
               .build();
-      flusher =
-          new BatchDatabricksFlusher(
-              config,
-              writer,
-              uploader,
-              sql,
-              directory,
-              dlq,
-              schema,
-              outputCounter,
-              mock(FleakCounter.class),
-              errorCounter,
-              "sink") {
-            @Override
-            protected long retryDelayMillis(int attempt) {
-              return 1;
-            }
-          };
+      flusher = flusherIn(directory);
       doAnswer(
               invocation -> {
                 attemptDirectories.add(invocation.getArgument(1));
@@ -1194,6 +1267,26 @@ class BatchDatabricksRecoveryTest {
                 committedBytes += uploadedBytes.get(directoryPath);
                 return result;
               });
+    }
+
+    BatchDatabricksFlusher flusherIn(Path directory) {
+      return new BatchDatabricksFlusher(
+          config,
+          writer,
+          uploader,
+          sql,
+          directory,
+          dlq,
+          schema,
+          outputCounter,
+          mock(FleakCounter.class),
+          errorCounter,
+          "sink") {
+        @Override
+        protected long retryDelayMillis(int attempt) {
+          return 1;
+        }
+      };
     }
 
     void recordUpload(File file, String path) throws IOException {

@@ -28,6 +28,7 @@ import io.fleak.zephflow.lib.commands.sink.BatchTempFiles;
 import io.fleak.zephflow.lib.commands.sink.BlobFileWriter;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
 import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
+import io.fleak.zephflow.lib.commands.sink.DestinationFailureClassifier;
 import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.TempFileWriteException;
@@ -127,6 +128,12 @@ public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakDa
     return "azure-blob-batch-flusher-timer";
   }
 
+  /** The service never looks into a blob, so only the encoding can refuse a record. */
+  @Override
+  protected DestinationFailureClassifier replayFailureClassifier() {
+    return failure -> !(failure instanceof TempFileWriteException);
+  }
+
   @Override
   protected SimpleSinkCommand.FlushResult doFlush(
       List<Pair<RecordFleakData, RecordFleakData>> batch) throws Exception {
@@ -159,10 +166,22 @@ public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakDa
       return new Prepared(batch, rejected, writeTempFiles(batch));
     } catch (Exception e) {
       List<Pair<RecordFleakData, RecordFleakData>> valid = validRecords(batch, rejected);
-      if (rejected.isEmpty()) {
-        throw e;
+      Exception unwritable = e;
+      if (!rejected.isEmpty()) {
+        try {
+          return new Prepared(valid, rejected, valid.isEmpty() ? null : writeTempFiles(valid));
+        } catch (TempFileWriteException stillUnwritable) {
+          unwritable = stillUnwritable;
+        }
       }
-      return new Prepared(valid, rejected, valid.isEmpty() ? null : writeTempFiles(valid));
+      if (!isReplaying() || TempFileWriteException.storageFailure(unwritable).isPresent()) {
+        throw unwritable;
+      }
+      List<Pair<RecordFleakData, RecordFleakData>> writable = writableRecords(valid, rejected);
+      if (writable.size() == valid.size()) {
+        throw unwritable;
+      }
+      return new Prepared(writable, rejected, writable.isEmpty() ? null : writeTempFiles(writable));
     }
   }
 
@@ -180,7 +199,7 @@ public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakDa
       }
       throw new BoundedFlushException(unsent(validCount, rejected), stopped);
     } catch (RuntimeException failure) {
-      if (rejected.isEmpty()) {
+      if (rejected.isEmpty() && !isReplaying()) {
         throw failure;
       }
       String message = uploadFailed(failure);
@@ -249,6 +268,30 @@ public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakDa
     return valid;
   }
 
+  /**
+   * Writes each record to a file of its own, for a parked batch the writer refuses although every
+   * record passed its validation, as some Parquet values do.
+   */
+  private List<Pair<RecordFleakData, RecordFleakData>> writableRecords(
+      List<Pair<RecordFleakData, RecordFleakData>> batch, List<ErrorOutput> rejected)
+      throws Exception {
+    List<Pair<RecordFleakData, RecordFleakData>> writable = new ArrayList<>();
+    for (Pair<RecordFleakData, RecordFleakData> pair : batch) {
+      try {
+        writeTempFiles(List.of(pair)).close();
+        writable.add(pair);
+      } catch (TempFileWriteException e) {
+        if (TempFileWriteException.storageFailure(e).isPresent()) {
+          throw e;
+        }
+        rejected.add(
+            new ErrorOutput(
+                pair.getLeft(), "Record could not be written: " + e.getCause().getMessage()));
+      }
+    }
+    return writable;
+  }
+
   private SimpleSinkCommand.FlushResult withRejected(
       SimpleSinkCommand.FlushResult uploaded, List<ErrorOutput> rejected, int attempted) {
     if (rejected.isEmpty()) {
@@ -294,6 +337,7 @@ public class BatchAzureBlobFlusher extends AbstractBufferedFlusher<RecordFleakDa
         }
         return new SimpleSinkCommand.FlushResult(recordCount, totalSize, List.of());
       } catch (RuntimeException e) {
+        if (isReplaying()) countFailedAttempt(e);
         if (boundedHooks != null || !shouldRetry(attempt, e)) {
           throw e;
         }
