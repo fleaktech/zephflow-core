@@ -18,6 +18,7 @@ import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_NAME_INPUT_DESER_ERR_
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.SourceCommand.SourceType;
 import io.fleak.zephflow.api.SourceEventAcceptor;
@@ -318,7 +319,8 @@ class S3RealtimeSourceCommandTest {
     logger.addAppender(appender);
     try {
       SourceEventAcceptor acceptor = mock(SourceEventAcceptor.class);
-      command.execute("test", acceptor);
+      when(acceptor.markDelivery()).thenReturn(DeliveryCheck.DELIVERED);
+      assertThrows(IllegalStateException.class, () -> command.execute("test", acceptor));
       ArgumentCaptor<List<RecordFleakData>> batches = ArgumentCaptor.captor();
       verify(acceptor, times(2)).accept(batches.capture());
       assertEquals(

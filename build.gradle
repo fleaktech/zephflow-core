@@ -57,8 +57,11 @@ allprojects {
   }
 
   test {
-    environment "AWS_ACCESS_KEY_ID", "test"
-    environment "AWS_SECRET_ACCESS_KEY", "test"
+    // The opt-in real-AWS role test signs as whoever runs it.
+    if (!System.getenv('AWS_ROLE_TEST_ROLE_ARN')) {
+      environment "AWS_ACCESS_KEY_ID", "test"
+      environment "AWS_SECRET_ACCESS_KEY", "test"
+    }
   }
 
   jacocoTestReport {

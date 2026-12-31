@@ -17,6 +17,8 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
+import com.google.api.gax.grpc.GrpcStatusCode;
+import com.google.api.gax.rpc.DeadlineExceededException;
 import com.google.api.gax.rpc.UnaryCallable;
 import com.google.cloud.pubsub.v1.stub.SubscriberStub;
 import com.google.protobuf.ByteString;
@@ -27,6 +29,7 @@ import com.google.pubsub.v1.PullRequest;
 import com.google.pubsub.v1.PullResponse;
 import com.google.pubsub.v1.ReceivedMessage;
 import io.fleak.zephflow.lib.commands.source.BatchCommitStrategy;
+import io.grpc.Status;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -103,6 +106,17 @@ class PubSubSourceFetcherTest {
 
     assertTrue(result.isEmpty());
     verify(modAckCallable, never()).call(any());
+  }
+
+  @Test
+  void aPullThatTimesOutOnAnIdleSubscriptionReadsNothing() {
+    PubSubSourceFetcher fetcher = new PubSubSourceFetcher(stub, SUBSCRIPTION_PATH, 10, false, 0);
+    when(pullCallable.call(any(PullRequest.class)))
+        .thenThrow(
+            new DeadlineExceededException(
+                null, GrpcStatusCode.of(Status.Code.DEADLINE_EXCEEDED), false));
+
+    assertTrue(fetcher.fetch().isEmpty());
   }
 
   @Test

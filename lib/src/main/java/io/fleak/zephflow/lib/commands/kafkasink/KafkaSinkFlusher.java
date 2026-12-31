@@ -18,6 +18,7 @@ import static io.fleak.zephflow.lib.utils.JsonUtils.toJsonString;
 import io.fleak.zephflow.api.CommitBarrierSink.RejectedWrite;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.metric.FleakCounter;
+import io.fleak.zephflow.api.metric.MetricClientProvider.NoopMetricClientProvider.NoopFleakCounter;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sink.ConnectionFailureClassifier;
 import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
@@ -95,6 +96,8 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
   // misreported as failed.
   private final boolean bufferBatchOnConnectivityFailure;
 
+  private final StalledSendReporter stalledSends;
+
   private volatile boolean closed = false;
 
   public KafkaSinkFlusher(
@@ -119,7 +122,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         false);
   }
 
-  public KafkaSinkFlusher(
+  KafkaSinkFlusher(
       @NonNull KafkaProducer<byte[], byte[]> producer,
       @NonNull String topic,
       @NonNull RecordEncoder recordEncoder,
@@ -131,6 +134,34 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
       boolean deferredConfirmation,
       ConnectionFailureClassifier connectionFailureClassifier,
       boolean bufferBatchOnConnectivityFailure) {
+    this(
+        producer,
+        topic,
+        recordEncoder,
+        partitionKeyExpression,
+        asyncDeliveredCountCounter,
+        asyncDeliveredSizeCounter,
+        asyncErrorCounter,
+        synchronousDelivery,
+        deferredConfirmation,
+        connectionFailureClassifier,
+        bufferBatchOnConnectivityFailure,
+        new StalledSendReporter(topic, new NoopFleakCounter(), System::nanoTime));
+  }
+
+  public KafkaSinkFlusher(
+      @NonNull KafkaProducer<byte[], byte[]> producer,
+      @NonNull String topic,
+      @NonNull RecordEncoder recordEncoder,
+      PathExpression partitionKeyExpression,
+      @NonNull FleakCounter asyncDeliveredCountCounter,
+      @NonNull FleakCounter asyncDeliveredSizeCounter,
+      @NonNull FleakCounter asyncErrorCounter,
+      boolean synchronousDelivery,
+      boolean deferredConfirmation,
+      ConnectionFailureClassifier connectionFailureClassifier,
+      boolean bufferBatchOnConnectivityFailure,
+      StalledSendReporter stalledSends) {
     this.producer = producer;
     this.topic = topic;
     this.recordEncoder = recordEncoder;
@@ -142,6 +173,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
     this.deferredConfirmation = deferredConfirmation;
     this.connectionFailureClassifier = connectionFailureClassifier;
     this.bufferBatchOnConnectivityFailure = bufferBatchOnConnectivityFailure;
+    this.stalledSends = stalledSends;
   }
 
   @Override
@@ -169,11 +201,14 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
 
   private SimpleSinkCommand.FlushResult flushDeferringConfirmation(
       List<RecordFleakData> events, Map<String, String> metricTags) {
+    stalledSends.started();
     try {
       ensureBrokerReachable();
     } catch (RuntimeException e) {
       holdCommitUnlessPermanent(e);
       throw e;
+    } finally {
+      stalledSends.ended();
     }
 
     List<ErrorOutput> errorOutputs = new ArrayList<>();
@@ -192,8 +227,9 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         errorOutputs.add(new ErrorOutput(event, NO_RECORD_ERROR));
         continue;
       }
+      PendingAck ack = new PendingAck(event, eventValue.length, metricTags, writeInput);
+      stalledSends.started();
       try {
-        PendingAck ack = new PendingAck(event, eventValue.length, metricTags, writeInput);
         producer.send(new ProducerRecord<>(topic, eventKey, eventValue), ack);
         Exception rejection = ack.rejectionDuringSend();
         if (rejection != null) {
@@ -203,6 +239,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         }
         sentCount++;
       } catch (Exception e) {
+        ack.endWait();
         holdCommitUnlessPermanent(e);
         errorOutputs.add(new ErrorOutput(event, sendFailed(e)));
       }
@@ -377,6 +414,16 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
     if (events.isEmpty()) {
       return new SimpleSinkCommand.FlushResult(0, 0, List.of());
     }
+    stalledSends.started();
+    try {
+      return sendUntilStored(events, metricTags);
+    } finally {
+      stalledSends.ended();
+    }
+  }
+
+  private SimpleSinkCommand.FlushResult sendUntilStored(
+      List<RecordFleakData> events, Map<String, String> metricTags) throws InterruptedException {
     ensureBrokerReachable();
     Consumer<Throwable> throwUnlessAboutTheRecord =
         failure -> {
@@ -607,6 +654,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
       return;
     }
     closed = true;
+    stalledSends.close();
     // Bound shutdown: a wedged producer (e.g. broker unreachable) must not hang terminate()
     // indefinitely while it retries to flush undelivered records.
     if (bounded) producer.close();
@@ -620,6 +668,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
    */
   private final class PendingAck implements Callback {
     private final AtomicBoolean settled = new AtomicBoolean();
+    private final AtomicBoolean waiting = new AtomicBoolean(true);
     private final RecordFleakData event;
     private final int size;
     private final Map<String, String> metricTags;
@@ -641,10 +690,14 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
     @Override
     public void onCompletion(RecordMetadata metadata, Exception exception) {
       if (exception == null) {
+        if (waiting.compareAndSet(true, false)) {
+          stalledSends.acknowledged();
+        }
         asyncDeliveredCountCounter.increase(metricTags);
         asyncDeliveredSizeCounter.increase(size, metricTags);
         return;
       }
+      endWait();
       rejection = exception;
       if (settled.compareAndSet(false, true)) {
         return;
@@ -655,6 +708,13 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
       holdCommitUnlessPermanent(exception);
       if (input != null && isPermanentRecordFailure(exception)) {
         rejectedWrites.add(new RejectedWrite(input, event, sendFailed(exception)));
+      }
+    }
+
+    /** A send that throws may or may not have called back. */
+    void endWait() {
+      if (waiting.compareAndSet(true, false)) {
+        stalledSends.ended();
       }
     }
 

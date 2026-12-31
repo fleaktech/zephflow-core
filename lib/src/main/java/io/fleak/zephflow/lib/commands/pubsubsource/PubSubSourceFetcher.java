@@ -13,6 +13,7 @@
  */
 package io.fleak.zephflow.lib.commands.pubsubsource;
 
+import com.google.api.gax.rpc.DeadlineExceededException;
 import com.google.cloud.pubsub.v1.stub.SubscriberStub;
 import com.google.common.collect.Lists;
 import com.google.pubsub.v1.AcknowledgeRequest;
@@ -101,7 +102,7 @@ public class PubSubSourceFetcher implements Fetcher<PubSubReceivedMessage> {
             .setReturnImmediately(returnImmediately)
             .build();
 
-    PullResponse response = subscriberStub.pullCallable().call(request);
+    PullResponse response = pull(request);
     List<ReceivedMessage> received = response.getReceivedMessagesList();
 
     if (received.isEmpty()) {
@@ -129,6 +130,15 @@ public class PubSubSourceFetcher implements Fetcher<PubSubReceivedMessage> {
 
     log.debug("Fetched {} messages from Pub/Sub subscription: {}", result.size(), subscriptionPath);
     return result;
+  }
+
+  // The server may hold a pull on an idle subscription until the client's deadline
+  private PullResponse pull(PullRequest request) {
+    try {
+      return subscriberStub.pullCallable().call(request);
+    } catch (DeadlineExceededException e) {
+      return PullResponse.getDefaultInstance();
+    }
   }
 
   @Override
