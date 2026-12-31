@@ -17,6 +17,7 @@ import static io.fleak.zephflow.lib.utils.MiscUtils.*;
 
 import com.azure.storage.blob.BlobContainerClient;
 import com.azure.storage.blob.BlobServiceClient;
+import com.google.common.annotations.VisibleForTesting;
 import io.fleak.zephflow.api.*;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.RecordFleakData;
@@ -106,7 +107,7 @@ public class AzureBlobSinkCommand extends SimpleSinkCommand<RecordFleakData> {
               metricClientProvider,
               basicCommandMetricTags(jobContext.getMetricTags(), commandName(), nodeId));
     }
-    return new BatchAzureBlobFlusher(
+    return newFlusher(
         new BatchAzureBlobFlusher.Target(
             containerClient,
             blobNamePrefix(config.getBlobNamePrefix()),
@@ -117,6 +118,19 @@ public class AzureBlobSinkCommand extends SimpleSinkCommand<RecordFleakData> {
             config.getFlushIntervalMillis() != null
                 ? config.getFlushIntervalMillis()
                 : AzureBlobSinkDto.DEFAULT_FLUSH_INTERVAL_MILLIS),
+        dlqWriter,
+        jobContext,
+        counters);
+  }
+
+  @VisibleForTesting
+  BatchAzureBlobFlusher newFlusher(
+      BatchAzureBlobFlusher.Target target,
+      DlqWriter dlqWriter,
+      JobContext jobContext,
+      SinkCounters counters) {
+    return new BatchAzureBlobFlusher(
+        target,
         dlqWriter,
         jobContext,
         nodeId,

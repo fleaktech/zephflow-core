@@ -92,7 +92,7 @@ public class PubSubSinkFlusher implements SimpleSinkCommand.Flusher<PubSubOutbou
       publisherStub.publishCallable().call(request);
       return new SimpleSinkCommand.FlushResult(messages.size(), bodyBytes(messages), List.of());
     } catch (ApiException e) {
-      if (e.getStatusCode().getCode() != StatusCode.Code.INVALID_ARGUMENT) {
+      if (isDestinationFailure(e)) {
         throw new DestinationFailureException(publishFailed(e), e, List.of());
       }
       if (messages.size() > 1) {
@@ -148,12 +148,18 @@ public class PubSubSinkFlusher implements SimpleSinkCommand.Flusher<PubSubOutbou
       SimpleSinkCommand.PreparedInputEvents<PubSubOutboundMessage> preparedInputEvents,
       Exception failure) {
     String message = publishFailed(failure);
+    boolean destinationFailure = isDestinationFailure(failure);
     List<ErrorOutput> errorOutputs = new ArrayList<>();
     for (Pair<RecordFleakData, PubSubOutboundMessage> pair :
         preparedInputEvents.rawAndPreparedList()) {
-      errorOutputs.add(new ErrorOutput(pair.getLeft(), message));
+      errorOutputs.add(new ErrorOutput(pair.getLeft(), message, destinationFailure));
     }
     return new SimpleSinkCommand.FlushResult(0, 0, errorOutputs);
+  }
+
+  private static boolean isDestinationFailure(Exception failure) {
+    return !(failure instanceof ApiException answered)
+        || answered.getStatusCode().getCode() != StatusCode.Code.INVALID_ARGUMENT;
   }
 
   /** The status code when Pub/Sub answered, never its message. */

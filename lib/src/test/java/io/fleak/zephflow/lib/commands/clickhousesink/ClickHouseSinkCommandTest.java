@@ -183,7 +183,9 @@ class ClickHouseSinkCommandTest {
     var result = command.writeToSink(List.of(record), "test_user", command.getExecutionContext());
 
     assertEquals(
-        List.of(new ErrorOutput(record, "ClickHouse insert failed (ClickHouse code 60, HTTP 404)")),
+        List.of(
+            ErrorOutput.undelivered(
+                record, "ClickHouse insert failed (ClickHouse code 60, HTTP 404)")),
         result.getFailureEvents());
   }
 }

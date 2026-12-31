@@ -112,9 +112,10 @@ public class AzureMonitorSinkFlusher
         log.error("Azure Monitor API returned status {}: {}", statusCode, response.body());
       String message =
           DestinationErrors.describe(REQUEST_FAILED, errorCode(response.body()), statusCode);
+      boolean destinationFailure = DestinationErrors.isDestinationStatus(statusCode);
       List<ErrorOutput> errors =
           preparedInputEvents.rawAndPreparedList().stream()
-              .map(p -> new ErrorOutput(p.getLeft(), message))
+              .map(p -> new ErrorOutput(p.getLeft(), message, destinationFailure))
               .toList();
       if (bounded && statusCode >= 400 && statusCode < 500 && statusCode != 408) {
         return new SimpleSinkCommand.FlushResult(
@@ -131,7 +132,7 @@ public class AzureMonitorSinkFlusher
           FleakErrorText.of(e).map(text -> SEND_FAILED + ": " + text).orElse(SEND_FAILED);
       List<ErrorOutput> errors =
           preparedInputEvents.rawAndPreparedList().stream()
-              .map(p -> new ErrorOutput(p.getLeft(), errorMessage))
+              .map(p -> ErrorOutput.undelivered(p.getLeft(), errorMessage))
               .toList();
       return new SimpleSinkCommand.FlushResult(0, 0, errors);
     }

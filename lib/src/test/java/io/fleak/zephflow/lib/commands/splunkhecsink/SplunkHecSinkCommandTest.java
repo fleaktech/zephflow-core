@@ -667,7 +667,11 @@ class SplunkHecSinkCommandTest {
       String reason = "Splunk HEC request failed (HEC code 4, HTTP 403)";
       assertEquals(
           new SinkResult(
-              2, 0, List.of(new ErrorOutput(EVENT_A, reason), new ErrorOutput(EVENT_B, reason))),
+              2,
+              0,
+              List.of(
+                  ErrorOutput.undelivered(EVENT_A, reason),
+                  ErrorOutput.undelivered(EVENT_B, reason))),
           result);
       assertSame(SinkStoreForward.noop(), store);
       assertFalse(Files.exists(storeBase()));

@@ -15,6 +15,7 @@ package io.fleak.zephflow.lib.commands.sample;
 
 import static io.fleak.zephflow.lib.utils.MiscUtils.*;
 
+import com.google.common.collect.MapMaker;
 import io.fleak.zephflow.api.*;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.FleakData;
@@ -24,6 +25,7 @@ import io.fleak.zephflow.lib.commands.sample.SampleExecutionContext.RuleState;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Random;
 import java.util.random.RandomGenerator;
 
@@ -34,11 +36,14 @@ import java.util.random.RandomGenerator;
  * Per-rule state relies on single-threaded delivery (or the runner's pipeline lock) and is rejected
  * on the reused request/response runner (see {@code DagRunnerService}).
  */
-public class SampleCommand extends ScalarCommand implements EndOfInputFlushable, RandomAware {
+public class SampleCommand extends ScalarCommand implements RecordHolder, RandomAware {
 
   private static final String SAMPLE_DROPPED_COUNT = "sample_dropped_count";
 
   private RandomGenerator random = new Random();
+  private List<RecordFleakData> input;
+  // Weak keys compare by identity and hold an origin only while a sink may still reject its record
+  private final Map<RecordFleakData, Origin> originByReleased = new MapMaker().weakKeys().makeMap();
 
   public SampleCommand(
       String nodeId,
@@ -56,6 +61,22 @@ public class SampleCommand extends ScalarCommand implements EndOfInputFlushable,
   @Override
   public void setRandom(RandomGenerator rng) {
     this.random = rng;
+  }
+
+  @Override
+  public void holdFor(List<RecordFleakData> input) {
+    this.input = input;
+  }
+
+  @Override
+  public Origin originOf(RecordFleakData released) {
+    return originByReleased.get(released);
+  }
+
+  @Override
+  public List<List<RecordFleakData>> heldInputs() {
+    return ((SampleExecutionContext) getExecutionContext())
+        .getRules().stream().map(rule -> rule.candidateInput).filter(Objects::nonNull).toList();
   }
 
   @Override
@@ -113,10 +134,10 @@ public class SampleCommand extends ScalarCommand implements EndOfInputFlushable,
 
     int k = ++rule.count;
     if (k == 1) {
-      rule.candidate = event;
+      keep(rule, event);
     } else if (random.nextInt(k) == 0) {
       ctx.getDroppedCounter().increase(getCallingUserTagAndEventTags(callingUser, rule.candidate));
-      rule.candidate = event;
+      keep(rule, event);
     } else {
       ctx.getDroppedCounter().increase(tags);
     }
@@ -139,13 +160,24 @@ public class SampleCommand extends ScalarCommand implements EndOfInputFlushable,
     return output;
   }
 
-  private static RecordFleakData emit(
-      RuleState rule, String callingUser, SampleExecutionContext ctx) {
+  private void keep(RuleState rule, RecordFleakData event) {
+    rule.candidate = event;
+    rule.candidateInput = input;
+  }
+
+  private RecordFleakData emit(RuleState rule, String callingUser, SampleExecutionContext ctx) {
     RecordFleakData kept = rule.candidate;
     int groupSize = rule.count;
+    List<RecordFleakData> keptInput = rule.candidateInput;
     rule.candidate = null;
+    rule.candidateInput = null;
     rule.count = 0;
     ctx.getOutputMessageCounter().increase(getCallingUserTagAndEventTags(callingUser, kept));
-    return kept.copyAndMerge(Map.of(ctx.getSampleRateField(), FleakData.wrap(groupSize)));
+    RecordFleakData released =
+        kept.copyAndMerge(Map.of(ctx.getSampleRateField(), FleakData.wrap(groupSize)));
+    if (keptInput != null) {
+      originByReleased.put(released, new Origin(keptInput, kept));
+    }
+    return released;
   }
 }

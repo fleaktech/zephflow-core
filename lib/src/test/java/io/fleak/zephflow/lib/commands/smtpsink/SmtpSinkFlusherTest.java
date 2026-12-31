@@ -189,6 +189,7 @@ class SmtpSinkFlusherTest {
     SimpleSinkCommand.FlushResult result = flusher.flush(events, Map.of("callingUser", "test"));
 
     assertEquals(1, result.errorOutputList().size());
+    assertTrue(result.errorOutputList().stream().allMatch(ErrorOutput::destinationFailure));
     assertEquals(0, result.successCount());
   }
 

@@ -14,7 +14,10 @@
 package io.fleak.zephflow.api;
 
 import io.fleak.zephflow.api.structure.RecordFleakData;
+import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
 import java.util.function.Consumer;
 
 /**
@@ -43,6 +46,15 @@ public interface SourceEventAcceptor extends Consumer<List<RecordFleakData>> {
   }
 
   /**
+   * As {@link #markDelivery}, but reports delivery only once no node holds a record of {@code
+   * inputs}: lists given to {@link #accept}, by identity. Never does for a record still held when
+   * the pipeline starts to terminate.
+   */
+  default DeliveryCheck markHandled(Collection<List<RecordFleakData>> inputs) {
+    return markDelivery();
+  }
+
+  /**
    * Returns, once each, the inputs a sink rejected a record of after {@link #accept} returned. The
    * source calls it after {@link #beforeCommit}, or once the check from {@link #markDelivery}
    * reports delivery, and dead-letters the source records behind these inputs before it commits
@@ -50,6 +62,50 @@ public interface SourceEventAcceptor extends Consumer<List<RecordFleakData>> {
    */
   default List<RejectedInput> takeRejectedInputs() {
     return List.of();
+  }
+
+  /**
+   * As {@link #takeRejectedInputs}, for a source with no commit to hold back: the rejections known
+   * so far, also once the sinks are closed.
+   */
+  default List<RejectedInput> takeKnownRejectedInputs() {
+    return takeRejectedInputs();
+  }
+
+  /**
+   * Called after {@link #terminate} by a source that does not read its records again and that
+   * nobody stopped: the rejections that arrived while the sinks closed.
+   */
+  default List<RejectedInput> takeLastRejectedInputs() {
+    return List.of();
+  }
+
+  /**
+   * Called once the source hands over no more records, while rejected ones can still be
+   * dead-lettered. Starts releasing the records that nodes hold and sending what the sinks hold,
+   * and returns without waiting; {@link #terminate} waits for what is still being written, as for
+   * any write.
+   *
+   * @return done once every sink has delivered or rejected what it was given
+   */
+  default Future<?> finishWrites() {
+    return CompletableFuture.completedFuture(null);
+  }
+
+  /**
+   * Called after {@link #terminate} by a source that does not read its records again and that
+   * nobody stopped. Throws {@link RecordsNotDeliveredException} if a sink took records that it
+   * neither delivered nor reported as rejected.
+   */
+  default void checkLastWrites() {}
+
+  /**
+   * Whether the pipeline has nodes that can hold records of earlier inputs, holding any now or not.
+   * A source can have committed those inputs already, so it calls {@link #finishWrites} then even
+   * when it has nothing left to commit.
+   */
+  default boolean holdsRecords() {
+    return false;
   }
 
   /**

@@ -118,7 +118,7 @@ public class ElasticsearchSinkFlusher
     }
     int status = response.statusCode();
     if (status != 200) {
-      if (isDestinationStatus(status)) {
+      if (DestinationErrors.isDestinationStatus(status)) {
         throw new DestinationFailureException(bulkFailed(response), null, List.of());
       }
       return failedBulkResponse(preparedInputEvents, response, false);
@@ -139,7 +139,7 @@ public class ElasticsearchSinkFlusher
     for (JsonNode item : items) {
       JsonNode indexResult = item.path("index");
       int documentStatus = indexResult.path("status").asInt(200);
-      if (isDestinationStatus(documentStatus)) {
+      if (DestinationErrors.isDestinationStatus(documentStatus)) {
         throw new DestinationFailureException(
             DestinationErrors.describe(
                 "Elasticsearch could not index a document", errorType(indexResult), documentStatus),
@@ -169,15 +169,6 @@ public class ElasticsearchSinkFlusher
   /** The {@code error.type} of a response or of a document's result, or null. */
   private static String errorType(JsonNode result) {
     return result.path("error").path("type").textValue();
-  }
-
-  private static boolean isDestinationStatus(int status) {
-    return status == 401
-        || status == 403
-        || status == 404
-        || status == 408
-        || status == 429
-        || status >= 500;
   }
 
   private SimpleSinkCommand.FlushResult flushInternal(
@@ -277,9 +268,10 @@ public class ElasticsearchSinkFlusher
           response.statusCode(),
           response.body());
     String message = bulkFailed(response);
+    boolean destinationFailure = DestinationErrors.isDestinationStatus(response.statusCode());
     List<ErrorOutput> errors =
         preparedInputEvents.rawAndPreparedList().stream()
-            .map(p -> new ErrorOutput(p.getLeft(), message))
+            .map(p -> new ErrorOutput(p.getLeft(), message, destinationFailure))
             .toList();
     if (bounded) {
       boolean rejected =
@@ -326,7 +318,9 @@ public class ElasticsearchSinkFlusher
       } else if (i < rawAndPrepared.size()) {
         errors.add(
             new ErrorOutput(
-                rawAndPrepared.get(i).getLeft(), documentRejected(indexResult, status)));
+                rawAndPrepared.get(i).getLeft(),
+                documentRejected(indexResult, status),
+                DestinationErrors.isDestinationStatus(status)));
       }
     }
 

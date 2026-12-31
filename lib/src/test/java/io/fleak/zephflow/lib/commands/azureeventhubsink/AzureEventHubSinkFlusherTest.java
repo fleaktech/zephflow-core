@@ -301,7 +301,8 @@ class AzureEventHubSinkFlusherTest {
             null);
 
     assertEquals(
-        List.of(new ErrorOutput(event, "Event Hubs send failed (amqp:unauthorized-access)")),
+        List.of(
+            ErrorOutput.undelivered(event, "Event Hubs send failed (amqp:unauthorized-access)")),
         result.getFailureEvents());
   }
 }

@@ -45,7 +45,7 @@ class BufferedSinkRejectedRecordDlqTest extends RejectedRecordDlqTestSupport {
 
   @Test
   void s3Sink() throws Exception {
-    String output = "output";
+    String output = "output-" + testId;
     try (S3Client s3 = s3()) {
       s3.createBucket(b -> b.bucket(output));
       run(
@@ -100,35 +100,112 @@ class BufferedSinkRejectedRecordDlqTest extends RejectedRecordDlqTestSupport {
   @Test
   void splunkHecSink() throws Exception {
     Queue<String> indexed = new ConcurrentLinkedQueue<>();
-    try (FakeDestination splunk =
-        new FakeDestination(
-            request -> {
-              List<String> ids = FakeDestination.idsIn(request.text());
-              if (ids.contains(BAD)) {
-                // HEC indexes the events ahead of the one it refuses
-                indexed.addAll(ids.subList(0, ids.indexOf(BAD)));
-                return new FakeDestination.Response(
-                    400,
-                    "{\"text\":\"Invalid data format\",\"code\":6,\"invalid-event-number\":"
-                        + ids.indexOf(BAD)
-                        + "}");
-              }
-              indexed.addAll(ids);
-              return new FakeDestination.Response(200, "{\"text\":\"Success\",\"code\":0}");
-            })) {
-      run(
-          "splunkhecsink",
-          Map.of(
-              "hecUrl",
-              splunk.url() + "/services/collector/event",
-              "credentialId",
-              CREDENTIAL,
-              "encoding",
-              Map.of("format", Map.of("type", "json", "mode", "object"))),
-          Map.of("key", "test-token"));
+    try (FakeDestination splunk = splunkRefusingTheBadEvent(indexed)) {
+      run("splunkhecsink", splunkConfig(splunk), Map.of("key", "test-token"));
 
       assertOnlyTheBadRecordIsDeadLettered(indexed);
     }
+  }
+
+  @Test
+  void aSourceWithoutCommitsThatEndsWithAPartialBatch() throws Exception {
+    Queue<String> indexed = new ConcurrentLinkedQueue<>();
+    try (FakeDestination splunk = splunkRefusingTheBadEvent(indexed)) {
+      Map<String, Object> config = new HashMap<>(splunkConfig(splunk));
+      config.put("batchSize", 500);
+      config.put("flushIntervalMillis", 60_000);
+      runSearchToEnd(
+          List.copyOf(messages().values()),
+          Map.of("key", "test-token"),
+          DagNode.builder()
+              .id("sink")
+              .commandName("splunkhecsink")
+              .config(config)
+              .outputs(List.of())
+              .build());
+
+      List<StoredDeadLetter> deadLetters = deadLetters();
+      assertEquals(List.of("order-000", "order-002"), List.copyOf(new TreeSet<>(indexed)));
+      assertEquals(1, deadLetters.size(), deadLetters::toString);
+      assertTrue(deadLetters.getFirst().value().contains(BAD));
+      assertEquals("sink", deadLetters.getFirst().nodeId());
+    }
+  }
+
+  /** The rejected record shares its input with a sampled one, whose release completes the batch. */
+  @Test
+  void aRecordOfAnInputWhoseSampledRecordIsReleasedLater() throws Exception {
+    Queue<String> indexed = new ConcurrentLinkedQueue<>();
+    try (FakeDestination splunk = splunkRefusingTheBadEvent(indexed)) {
+      Map<String, Object> config = new HashMap<>(splunkConfig(splunk));
+      config.put("batchSize", 2);
+      config.put("flushIntervalMillis", 60_000);
+      DagNode sink =
+          DagNode.builder()
+              .id("sink")
+              .commandName("splunkhecsink")
+              .config(config)
+              .outputs(List.of())
+              .build();
+      DagNode unnest =
+          DagNode.builder()
+              .id("unnest")
+              .commandName("eval")
+              .config(Map.of("expression", "$.orders"))
+              .outputs(List.of("sample"))
+              .build();
+      DagNode sample =
+          DagNode.builder()
+              .id("sample")
+              .commandName("sample")
+              .config(
+                  Map.of(
+                      "rules",
+                      List.of(Map.of("condition", "$.id != '" + BAD + "'", "sampleRate", 2))))
+              .outputs(List.of("sink"))
+              .build();
+      runSearchToEnd(
+          List.of(
+              "{\"name\":\"first\",\"orders\":[{\"id\":\"" + BAD + "\"},{\"id\":\"order-000\"}]}",
+              "{\"name\":\"second\",\"orders\":[{\"id\":\"order-000\"}]}"),
+          Map.of("key", "test-token"),
+          unnest,
+          sample,
+          sink);
+
+      List<StoredDeadLetter> deadLetters = deadLetters();
+      assertEquals(List.of("order-000"), List.copyOf(indexed));
+      assertEquals(1, deadLetters.size(), deadLetters::toString);
+      assertTrue(deadLetters.getFirst().value().contains("first"));
+    }
+  }
+
+  private static Map<String, Object> splunkConfig(FakeDestination splunk) {
+    return Map.of(
+        "hecUrl",
+        splunk.url() + "/services/collector/event",
+        "credentialId",
+        CREDENTIAL,
+        "encoding",
+        Map.of("format", Map.of("type", "json", "mode", "object")));
+  }
+
+  private static FakeDestination splunkRefusingTheBadEvent(Queue<String> indexed) throws Exception {
+    return new FakeDestination(
+        request -> {
+          List<String> ids = FakeDestination.idsIn(request.text());
+          if (ids.contains(BAD)) {
+            // HEC indexes the events ahead of the one it refuses
+            indexed.addAll(ids.subList(0, ids.indexOf(BAD)));
+            return new FakeDestination.Response(
+                400,
+                "{\"text\":\"Invalid data format\",\"code\":6,\"invalid-event-number\":"
+                    + ids.indexOf(BAD)
+                    + "}");
+          }
+          indexed.addAll(ids);
+          return new FakeDestination.Response(200, "{\"text\":\"Success\",\"code\":0}");
+        });
   }
 
   private void run(String command, Map<String, Object> config, Map<String, String> credential)

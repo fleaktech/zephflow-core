@@ -27,6 +27,7 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 
 class SinkDeliveryContractTest {
@@ -58,6 +59,37 @@ class SinkDeliveryContractTest {
   }
 
   @Test
+  void theSplunkAndKafkaModesListEveryAnswerTheyGiveRecordsUpOn() {
+    assertEquals(
+        Map.of(
+            "default",
+            "a refusal other than 429 or 5xx that is not about one record or the batch's size, such as"
+                + " a refused token (401, 403), a wrong URL (404) or a refused index (400)",
+            "storeAndForwardEnabled",
+            "a refused data channel (400 with code 10 or 11), or an index the record itself sets"),
+        knownGaps("splunkhecsink"));
+    assertEquals(
+        Map.of(
+            "WAIT_FOR_ACK, acks=0 or 1 in properties",
+            "a record a broker accepts and then loses; with acks=0 also one it refuses or never"
+                + " receives",
+            "WAIT_FOR_ACK, storeAndForwardEnabled",
+            "an error Kafka does not retry, such as a refused login or topic; with acks=0 or 1 in"
+                + " properties also a record a broker accepts and then loses, and with acks=0 one it"
+                + " refuses or never receives",
+            "FIRE_AND_FORGET",
+            "any failed send, a record a broker accepts and then loses (acks=1 by default), or a"
+                + " record in memory when the worker crashes, or stops before it is sent"),
+        knownGaps("kafkasink"));
+  }
+
+  private static Map<String, String> knownGaps(String sink) {
+    return COMMANDS.get(sink).deliveryContracts().stream()
+        .filter(contract -> contract.knownGap() != null)
+        .collect(Collectors.toMap(SinkDeliveryContract::mode, SinkDeliveryContract::knownGap));
+  }
+
+  @Test
   void theCheckedInTableMatchesTheDeclarations() throws Exception {
     String table = SinkDeliveryTable.markdown(COMMANDS);
     if (Boolean.getBoolean("sinkDelivery.update")) {
@@ -82,6 +114,16 @@ class SinkDeliveryContractTest {
 
         A job that sets `SINK_SPILL_AFTER_MS` gives every sink without store-and-forward a local disk
         queue; this table describes sinks without it.
+
+        The last column lists failures of the worker, the network or the destination. Every sink also
+        gives up on a record that can't be encoded or that the destination refuses for its content. On
+        an at-least-once row, an empty cell means that no such failure is known. On a "not yet
+        verified" row, it means that the sink has not been checked, not that it is safe.
+
+        Giving up means that the sink reports the record as an error, which a dead-letter queue can
+        keep if one is configured. These records never get there: what `FIRE_AND_FORGET` loses after
+        the sink has returned, what a broker loses with `acks` 0 or 1, and what is rejected while
+        store-and-forward replays it.
 
         """
         + table;

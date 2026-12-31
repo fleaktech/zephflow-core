@@ -15,6 +15,7 @@ package io.fleak.zephflow.runner;
 
 import static io.fleak.zephflow.lib.utils.MiscUtils.METRIC_NAME_SINK_ERROR_COUNT;
 
+import com.sun.net.httpserver.HttpServer;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
@@ -24,6 +25,8 @@ import io.fleak.zephflow.lib.deadletter.DeadLetter;
 import io.fleak.zephflow.runner.dag.AdjacencyListDagDefinition;
 import io.fleak.zephflow.runner.dag.AdjacencyListDagDefinition.DagNode;
 import java.io.Serializable;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -32,12 +35,14 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
 import org.apache.avro.file.DataFileReader;
 import org.apache.avro.file.SeekableByteArrayInput;
 import org.apache.avro.specific.SpecificDatumReader;
@@ -48,45 +53,60 @@ import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringSerializer;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
 import org.testcontainers.containers.MinIOContainer;
 import org.testcontainers.kafka.KafkaContainer;
+import org.testcontainers.lifecycle.Startables;
 import org.testcontainers.utility.DockerImageName;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
-/** Runs Kafka to a sink that rejects a record, with an S3 dead-letter queue. */
+/** Runs a source to a sink that rejects a record, with an S3 dead-letter queue. */
 abstract class RejectedRecordDlqTestSupport {
 
-  private static final String INPUT_TOPIC = "rejected_input";
-  private static final String GROUP = "rejected_group";
-  static final String BUCKET = "dead-letters";
   static final String REGION = "us-east-1";
   static final String CREDENTIAL = "sink-credential";
-  private static final TopicPartition INPUT = new TopicPartition(INPUT_TOPIC, 0);
 
   record StoredDeadLetter(String key, String value, String nodeId, String errorMessage) {}
 
   private final ExecutorService pipeline = Executors.newSingleThreadExecutor();
   final AtomicLong sinkErrors = new AtomicLong();
-  final KafkaContainer broker = new KafkaContainer("apache/kafka-native:3.8.0");
-  final MinIOContainer store =
+  static final KafkaContainer broker = new KafkaContainer("apache/kafka-native:3.8.0");
+  static final MinIOContainer store =
       new MinIOContainer(
               DockerImageName.parse("pgsty/minio:RELEASE.2026-08-04T00-00-00Z")
                   .asCompatibleSubstituteFor("minio/minio"))
           .withCommand("server /data");
 
+  /** The containers serve every test of a class, so each test has its own topics and buckets. */
+  final String testId = UUID.randomUUID().toString();
+
+  private final String inputTopic = "input-" + testId;
+  private final String group = "group-" + testId;
+  private final String deadLetterBucket = "dead-letters-" + testId;
+
   @TempDir Path dir;
+
+  @BeforeAll
+  static void startContainers() {
+    Startables.deepStart(broker, store).join();
+  }
+
+  @AfterAll
+  static void stopContainers() {
+    store.stop();
+    broker.stop();
+  }
 
   @BeforeEach
   void start() throws Exception {
-    broker.start();
-    store.start();
-    createTopic(new NewTopic(INPUT_TOPIC, 1, (short) 1));
+    createTopic(new NewTopic(inputTopic, 1, (short) 1));
     try (S3Client s3 = s3()) {
-      s3.createBucket(b -> b.bucket(BUCKET));
+      s3.createBucket(b -> b.bucket(deadLetterBucket));
     }
   }
 
@@ -99,23 +119,30 @@ abstract class RejectedRecordDlqTestSupport {
   @AfterEach
   void stop() {
     pipeline.shutdownNow();
-    store.stop();
-    broker.stop();
   }
 
   /** Runs the pipeline until the source has committed every message, then drains it. */
   void runUntilCommitted(
       DagNode sink, Map<String, String> sinkCredential, Map<String, String> valueByKey)
       throws Exception {
+    runUntilCommitted(List.of(sink), sinkCredential, valueByKey);
+  }
+
+  /** The nodes after the source, the one it feeds first. */
+  void runUntilCommitted(
+      List<DagNode> downstream, Map<String, String> sinkCredential, Map<String, String> valueByKey)
+      throws Exception {
+    List<DagNode> nodes = new ArrayList<>(downstream);
+    nodes.addFirst(kafkaSource(downstream.getFirst().getId()));
     CompletableFuture<Boolean> run =
-        CompletableFuture.supplyAsync(() -> runPipeline(sink, sinkCredential), pipeline);
+        CompletableFuture.supplyAsync(() -> runPipeline(nodes, sinkCredential), pipeline);
     try (KafkaProducer<String, String> producer =
         new KafkaProducer<>(
             Map.of(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, broker.getBootstrapServers()),
             new StringSerializer(),
             new StringSerializer())) {
       valueByKey.forEach(
-          (key, value) -> producer.send(new ProducerRecord<>(INPUT_TOPIC, key, value)));
+          (key, value) -> producer.send(new ProducerRecord<>(inputTopic, key, value)));
       producer.flush();
     }
     try (AdminClient admin = admin()) {
@@ -123,6 +150,51 @@ abstract class RejectedRecordDlqTestSupport {
     }
     Files.writeString(controlFile(), "drain");
     run.get(60, TimeUnit.SECONDS);
+  }
+
+  /** Runs an Elasticsearch source, which never commits, over one page of documents to its end. */
+  void runSearchToEnd(
+      List<String> documents, Map<String, String> sinkCredential, DagNode... downstream)
+      throws Exception {
+    String page =
+        "{\"_scroll_id\":\"s\",\"hits\":{\"hits\":["
+            + documents.stream()
+                .map(source -> "{\"_id\":\"1\",\"_index\":\"events\",\"_source\":" + source + "}")
+                .collect(Collectors.joining(","))
+            + "]}}";
+    String lastPage = "{\"_scroll_id\":\"s\",\"hits\":{\"hits\":[]}}";
+    HttpServer elasticsearch = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    elasticsearch.createContext(
+        "/",
+        exchange -> {
+          exchange.getRequestBody().readAllBytes();
+          boolean first = exchange.getRequestURI().getPath().startsWith("/events/");
+          byte[] body = (first ? page : lastPage).getBytes(StandardCharsets.UTF_8);
+          exchange.sendResponseHeaders(200, body.length);
+          exchange.getResponseBody().write(body);
+          exchange.close();
+        });
+    elasticsearch.start();
+    try {
+      DagNode source =
+          DagNode.builder()
+              .id("source")
+              .commandName("elasticsearchsource")
+              .config(
+                  Map.of(
+                      "host",
+                      "http://127.0.0.1:" + elasticsearch.getAddress().getPort(),
+                      "index",
+                      "events"))
+              .outputs(List.of(downstream[0].getId()))
+              .build();
+      List<DagNode> nodes = new ArrayList<>(List.of(downstream));
+      nodes.addFirst(source);
+      CompletableFuture.supplyAsync(() -> runPipeline(nodes, sinkCredential), pipeline)
+          .get(120, TimeUnit.SECONDS);
+    } finally {
+      elasticsearch.stop(0);
+    }
   }
 
   private void awaitCommittedThrough(AdminClient admin, CompletableFuture<Boolean> run, long offset)
@@ -136,10 +208,10 @@ abstract class RejectedRecordDlqTestSupport {
       }
       var position =
           admin
-              .listConsumerGroupOffsets(GROUP)
+              .listConsumerGroupOffsets(group)
               .partitionsToOffsetAndMetadata()
               .get(15, TimeUnit.SECONDS)
-              .get(INPUT);
+              .get(new TopicPartition(inputTopic, 0));
       committed = position == null ? -1 : position.offset();
       if (committed >= offset) {
         return;
@@ -152,11 +224,12 @@ abstract class RejectedRecordDlqTestSupport {
   List<StoredDeadLetter> deadLetters() throws Exception {
     List<StoredDeadLetter> deadLetters = new ArrayList<>();
     try (S3Client s3 = s3()) {
-      for (S3Object object : s3.listObjectsV2(b -> b.bucket(BUCKET)).contents()) {
+      for (S3Object object : s3.listObjectsV2(b -> b.bucket(deadLetterBucket)).contents()) {
         if (!object.key().contains("/dead-letters/")) {
           continue;
         }
-        byte[] content = s3.getObjectAsBytes(b -> b.bucket(BUCKET).key(object.key())).asByteArray();
+        byte[] content =
+            s3.getObjectAsBytes(b -> b.bucket(deadLetterBucket).key(object.key())).asByteArray();
         try (DataFileReader<DeadLetter> reader =
             new DataFileReader<>(
                 new SeekableByteArrayInput(content), new SpecificDatumReader<>(DeadLetter.class))) {
@@ -164,8 +237,8 @@ abstract class RejectedRecordDlqTestSupport {
             DeadLetter deadLetter = reader.next();
             deadLetters.add(
                 new StoredDeadLetter(
-                    StandardCharsets.UTF_8.decode(deadLetter.getKey()).toString(),
-                    StandardCharsets.UTF_8.decode(deadLetter.getValue()).toString(),
+                    text(deadLetter.getKey()),
+                    text(deadLetter.getValue()),
                     deadLetter.getNodeId().toString(),
                     deadLetter.getErrorMessage().toString()));
           }
@@ -175,10 +248,14 @@ abstract class RejectedRecordDlqTestSupport {
     return deadLetters;
   }
 
-  private boolean runPipeline(DagNode sink, Map<String, String> sinkCredential) {
+  private static String text(ByteBuffer bytes) {
+    return bytes == null ? null : StandardCharsets.UTF_8.decode(bytes).toString();
+  }
+
+  private boolean runPipeline(List<DagNode> nodes, Map<String, String> sinkCredential) {
     JobConfig jobConfig =
         JobConfig.builder()
-            .dagDefinition(pipelineDefinition(sink, sinkCredential))
+            .dagDefinition(pipelineDefinition(nodes, sinkCredential))
             .jobId("rejected_record_job")
             .environment("test_env")
             .service("test_service")
@@ -193,7 +270,7 @@ abstract class RejectedRecordDlqTestSupport {
   }
 
   private AdjacencyListDagDefinition pipelineDefinition(
-      DagNode sink, Map<String, String> sinkCredential) {
+      List<DagNode> nodes, Map<String, String> sinkCredential) {
     Map<String, Serializable> otherProperties = new HashMap<>();
     otherProperties.put(JobContext.DATA_KEY_PREFIX, "pipeline");
     otherProperties.put(JobContext.FLAG_SKIP_RAW_DATA_SAMPLING, true);
@@ -205,7 +282,7 @@ abstract class RejectedRecordDlqTestSupport {
                 .dlqConfig(
                     JobContext.S3DlqConfig.builder()
                         .region(REGION)
-                        .bucket(BUCKET)
+                        .bucket(deadLetterBucket)
                         .batchSize(100)
                         .flushIntervalMillis(60_000)
                         .accessKeyId(store.getUserName())
@@ -213,24 +290,25 @@ abstract class RejectedRecordDlqTestSupport {
                         .s3EndpointOverride(store.getS3URL())
                         .build())
                 .build())
-        .dag(
-            List.of(
-                DagNode.builder()
-                    .id("source")
-                    .commandName("kafkasource")
-                    .config(
-                        Map.of(
-                            "broker",
-                            broker.getBootstrapServers(),
-                            "topic",
-                            INPUT_TOPIC,
-                            "groupId",
-                            GROUP,
-                            "decoding",
-                            Map.of("format", Map.of("type", "json", "mode", "object"))))
-                    .outputs(List.of("sink"))
-                    .build(),
-                sink))
+        .dag(nodes)
+        .build();
+  }
+
+  private DagNode kafkaSource(String output) {
+    return DagNode.builder()
+        .id("source")
+        .commandName("kafkasource")
+        .config(
+            Map.of(
+                "broker",
+                broker.getBootstrapServers(),
+                "topic",
+                inputTopic,
+                "groupId",
+                group,
+                "decoding",
+                Map.of("format", Map.of("type", "json", "mode", "object"))))
+        .outputs(List.of(output))
         .build();
   }
 

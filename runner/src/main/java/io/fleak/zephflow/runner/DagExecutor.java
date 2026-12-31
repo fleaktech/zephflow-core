@@ -30,6 +30,7 @@ import io.fleak.zephflow.runner.spi.CommandProvider;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
@@ -160,6 +161,8 @@ public record DagExecutor(
       shutdownFlushHook.install();
       if (sourceCommand.confirmsDeliveryBeforeCommit()) {
         noSourceDagRunner.deferDeliveryConfirmation();
+      } else if (sourceCommand.takesRejectionsOfHeldRecords()) {
+        noSourceDagRunner.reportRejectionsOfHeldRecords();
       }
       if (statsFile != null || controlFile != null) {
         // Sinks find a previous run's store-and-forward backlog only once initialized.
@@ -199,6 +202,11 @@ public record DagExecutor(
             }
 
             @Override
+            public void checkLastWrites() {
+              noSourceDagRunner.checkLastWrites();
+            }
+
+            @Override
             public void beforeCommit() {
               noSourceDagRunner.awaitDeliveryConfirmation();
             }
@@ -209,8 +217,33 @@ public record DagExecutor(
             }
 
             @Override
+            public DeliveryCheck markHandled(Collection<List<RecordFleakData>> inputs) {
+              return noSourceDagRunner.markHandled(inputs);
+            }
+
+            @Override
             public List<RejectedInput> takeRejectedInputs() {
               return noSourceDagRunner.takeRejectedInputs();
+            }
+
+            @Override
+            public boolean holdsRecords() {
+              return noSourceDagRunner.holdsRecords();
+            }
+
+            @Override
+            public List<RejectedInput> takeKnownRejectedInputs() {
+              return noSourceDagRunner.takeKnownRejectedInputs();
+            }
+
+            @Override
+            public List<RejectedInput> takeLastRejectedInputs() {
+              return noSourceDagRunner.takeLastRejectedInputs();
+            }
+
+            @Override
+            public Future<?> finishWrites() {
+              return noSourceDagRunner.finishWrites(jobConfig.getJobId());
             }
 
             @Override
