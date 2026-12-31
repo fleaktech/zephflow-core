@@ -44,6 +44,14 @@ public interface CommitBarrierSink {
   }
 
   /**
+   * Whether closing the sink cuts off a write that another thread is waiting for, instead of giving
+   * it time to end. Such a write must have ended before the sink closes.
+   */
+  default boolean closeCutsOffWrites() {
+    return false;
+  }
+
+  /**
    * Names the input behind the writes that follow, so a write rejected after it returned can be
    * traced to that input. Null for writes no input stands behind.
    */

@@ -209,7 +209,7 @@ class SimpleSourceCommandCommitTest {
   void aSourceThatNeverCommitsStillTakesRejectedInputsSoTheyDoNotPileUp() throws Exception {
     new TestSourceCommand().testProcessFetchedData(createTestData(2), NoCommitStrategy.INSTANCE);
 
-    verify(sourceEventAcceptor).takeRejectedInputs();
+    verify(sourceEventAcceptor).takeKnownRejectedInputs();
     verify(dlqWriter, never()).writeToDlq(anyLong(), any(), anyString(), anyString());
   }
 
@@ -217,7 +217,7 @@ class SimpleSourceCommandCommitTest {
   void aFetchThatIsNotCommittedStillTakesRejectedInputsSoTheyDoNotPileUp() throws Exception {
     committedThrough(2, BatchCommitStrategy.ofBatchSize(1), 1, 2);
 
-    verify(sourceEventAcceptor).takeRejectedInputs();
+    verify(sourceEventAcceptor).takeKnownRejectedInputs();
     verify(dlqWriter, times(2)).writeToDlq(anyLong(), any(), anyString(), anyString());
   }
 
