@@ -30,6 +30,7 @@ import io.fleak.zephflow.lib.commands.sink.AbstractBufferedFlusher;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
 import io.fleak.zephflow.lib.commands.sink.DestinationErrors;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
+import io.fleak.zephflow.lib.commands.sink.TempFileWriteException;
 import io.fleak.zephflow.lib.commands.sink.TerminationBound.TerminationDeadlineException;
 import io.fleak.zephflow.lib.dlq.DlqWriter;
 import io.fleak.zephflow.lib.parquet.ColumnarBatchConverter;
@@ -253,27 +254,10 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
   private void generateParquet(
       List<IndexedRecord> records, List<PreparedFiles> prepared, FlushAccumulator accumulator)
       throws Exception {
-    Files.createDirectories(tempDirectory);
-    Path attemptDirectory = Files.createTempDirectory(tempDirectory, "attempt-");
     try {
-      List<Map<String, Object>> values =
-          records.stream().map(record -> record.pair().getRight()).toList();
-      List<File> files = List.copyOf(parquetWriter.writeParquetFiles(values, attemptDirectory));
-      if (files.isEmpty()) {
-        throw new IOException("Parquet writer produced no files for a nonempty group");
-      }
-      long bytes = 0;
-      for (File file : files) {
-        bytes += Files.size(file.toPath());
-      }
-      prepared.add(new PreparedFiles(attemptDirectory, files, records, bytes));
+      prepared.add(writeTempFilesWithRetry(() -> writeParquet(records)));
       return;
     } catch (Exception failure) {
-      try {
-        deleteLocalDirectory(attemptDirectory);
-      } catch (Exception cleanupFailure) {
-        failure.addSuppressed(cleanupFailure);
-      }
       if (!isRecordFailure(failure)) {
         throw failure;
       }
@@ -287,26 +271,40 @@ public class BatchDatabricksFlusher extends AbstractBufferedFlusher<Map<String, 
     generateParquet(records.subList(midpoint, records.size()), prepared, accumulator);
   }
 
-  private static boolean isRecordFailure(Throwable failure) {
-    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-    Deque<Throwable> pending = new ArrayDeque<>();
-    pending.add(failure);
-    boolean invalidRecord = false;
-    while (!pending.isEmpty()) {
-      Throwable current = pending.removeFirst();
-      if (!seen.add(current)) {
-        continue;
+  private PreparedFiles writeParquet(List<IndexedRecord> records) throws Exception {
+    Path attemptDirectory = null;
+    try {
+      Files.createDirectories(tempDirectory);
+      attemptDirectory = Files.createTempDirectory(tempDirectory, "attempt-");
+      List<Map<String, Object>> values =
+          records.stream().map(record -> record.pair().getRight()).toList();
+      List<File> files = List.copyOf(parquetWriter.writeParquetFiles(values, attemptDirectory));
+      if (files.isEmpty()) {
+        throw new IllegalStateException("Parquet writer produced no files for a nonempty group");
       }
-      if (current instanceof IOException || current instanceof java.io.UncheckedIOException) {
-        return false;
+      long bytes = 0;
+      for (File file : files) {
+        bytes += Files.size(file.toPath());
       }
-      invalidRecord |= current instanceof InvalidRecordException;
-      if (current.getCause() != null) {
-        pending.add(current.getCause());
+      return new PreparedFiles(attemptDirectory, files, records, bytes);
+    } catch (Exception failure) {
+      try {
+        if (attemptDirectory != null) deleteLocalDirectory(attemptDirectory);
+      } catch (Exception cleanupFailure) {
+        // Not suppressed in the failure, where it would read as a disk that refused the write
+        if (boundedHooks != null) log.warn("Bounded Databricks local cleanup failed");
+        else
+          log.warn("Failed to clean local attempt directory {}", attemptDirectory, cleanupFailure);
       }
-      Collections.addAll(pending, current.getSuppressed());
+      throw isRecordFailure(failure)
+          ? failure
+          : new TempFileWriteException("Parquet generation failed", failure);
     }
-    return invalidRecord;
+  }
+
+  private static boolean isRecordFailure(Throwable failure) {
+    return ExceptionUtils.indexOfType(failure, InvalidRecordException.class) >= 0
+        && TempFileWriteException.storageFailure(failure).isEmpty();
   }
 
   private boolean deliverPrepared(
