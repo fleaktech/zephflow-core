@@ -72,6 +72,10 @@ final class DeadLetterRetry {
     this.limit = limit;
   }
 
+  boolean isLimited() {
+    return limit != null;
+  }
+
   void allowDropping() {
     mayDrop = true;
   }
