@@ -16,11 +16,14 @@ package io.fleak.zephflow.lib.commands.elasticsearchsource;
 import static io.fleak.zephflow.lib.commands.elasticsearchsource.ElasticsearchStub.json;
 import static io.fleak.zephflow.lib.utils.JsonUtils.OBJECT_MAPPER;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.fleak.zephflow.lib.commands.elasticsearchsource.ElasticsearchStub.Response;
+import io.fleak.zephflow.lib.commands.source.SourceLoopHarness;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -31,6 +34,7 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -98,6 +102,16 @@ class ElasticsearchSourceFetcherTest {
                 .toList()));
   }
 
+  static Stream<Body> bodiesWithHits() throws IOException {
+    List<Body> withHits = new ArrayList<>();
+    for (Body body : bodies().toList()) {
+      if (OBJECT_MAPPER.readTree(body.body()).path("hits").path("hits").isArray()) {
+        withHits.add(body);
+      }
+    }
+    return withHits.stream();
+  }
+
   /** A page whose hits carry these {@code _source} texts as they are. */
   private static Body hitsBody(List<String> sources) {
     StringBuilder body = new StringBuilder(json("{'_scroll_id':'S','hits':{'hits':["));
@@ -121,7 +135,7 @@ class ElasticsearchSourceFetcherTest {
   }
 
   @ParameterizedTest
-  @MethodSource("bodies")
+  @MethodSource("bodiesWithHits")
   void documentsAreTodaysWithTheirSourceSizes(Body body) throws Exception {
     try (var stub = new ElasticsearchStub(new Response(200, body.body()));
         var fetcher = fetcher(stub)) {
@@ -154,21 +168,82 @@ class ElasticsearchSourceFetcherTest {
     }
   }
 
+  private static final String FIRST_PAGE =
+      json("{'_scroll_id':'S1','hits':{'hits':[{'_id':'1','_source':{}}]}}");
+  private static final String LAST_PAGE = json("{'_scroll_id':'S1','hits':{'hits':[]}}");
+
   @Test
-  void aFailedScrollFailsTheFetch() throws Exception {
-    try (var stub =
-            new ElasticsearchStub(
-                new Response(
-                    200, json("{'_scroll_id':'S1','hits':{'hits':[{'_id':'1','_source':{}}]}}")),
-                new Response(503, "busy"));
-        var fetcher = fetcher(stub)) {
-      fetcher.fetch();
-      RuntimeException e = assertThrows(RuntimeException.class, fetcher::fetch);
-      assertEquals(
-          List.of(
-              "Failed to fetch from Elasticsearch",
-              "Elasticsearch scroll failed with status 503: busy"),
-          List.of(e.getMessage(), e.getCause().getMessage()));
+  void aSearchThatExpiredBetweenPagesFailsTheRunAsNotFullyRead() throws Exception {
+    assertEquals(
+        "Not all input was read (documents read: 1): Elasticsearch no longer holds the search, which"
+            + " it keeps open for 1m between pages (scrollTimeout)",
+        runFailure(new Response(200, FIRST_PAGE), new Response(404, "no search context")));
+  }
+
+  @Test
+  void aPageRefusedForAnotherReasonFailsTheRunAsNotFullyRead() throws Exception {
+    assertEquals(
+        "Not all input was read (documents read: 1): Elasticsearch answered with HTTP 503",
+        runFailure(new Response(200, FIRST_PAGE), new Response(503, "busy")));
+  }
+
+  static Stream<Arguments> incompletePages() {
+    return Stream.of(
+        arguments(
+            "'_shards':{'total':3,'failed':1},'hits':{'hits':[]}",
+            "Elasticsearch left out the documents of some shards"),
+        arguments("'timed_out':true,'hits':{'hits':[]}", "the search timed out in Elasticsearch"),
+        arguments(
+            "'_clusters':{'total':3,'successful':1,'skipped':2},'hits':{'hits':[]}",
+            "Elasticsearch skipped 2 remote cluster(s)"),
+        arguments("'took':1", "Elasticsearch answered without a list of documents"),
+        arguments("'hits':{'total':3}", "Elasticsearch answered without a list of documents"),
+        arguments("'hits':{'hits':{}}", "Elasticsearch answered without a list of documents"));
+  }
+
+  @ParameterizedTest
+  @MethodSource("incompletePages")
+  void aPageWithoutAllItsDocumentsFailsTheRunAsNotFullyRead(String fields, String reason)
+      throws Exception {
+    Response page = new Response(200, json("{'_scroll_id':'S1'," + fields + "}"));
+
+    assertEquals(
+        List.of(
+            "Not all input was read (documents read: 1): " + reason,
+            "Not all input was read (documents read: 0): " + reason),
+        List.of(
+            String.valueOf(runFailure(new Response(200, FIRST_PAGE), page)),
+            String.valueOf(runFailure(page))));
+  }
+
+  @Test
+  void aSearchThatReachedAllItsClustersDoesNotFailTheRun() throws Exception {
+    String complete =
+        "'timed_out':false,'_shards':{'total':3,'skipped':1,'failed':0},"
+            + "'_clusters':{'total':2,'successful':2,'skipped':0}";
+
+    assertNull(
+        runFailure(
+            new Response(
+                200, json("{'_scroll_id':'S1'," + complete + ",'hits':{'hits':[{'_id':'1'}]}}")),
+            new Response(200, LAST_PAGE)));
+  }
+
+  @Test
+  void aSearchReadToItsEndDoesNotFailTheRun() throws Exception {
+    assertNull(runFailure(new Response(200, FIRST_PAGE), new Response(200, LAST_PAGE)));
+  }
+
+  /** The message a run over these pages fails with, or null when it succeeds. */
+  private static String runFailure(Response... pages) throws Exception {
+    try (var stub = new ElasticsearchStub(pages)) {
+      var source =
+          SourceLoopHarness.source(
+              fetcher(stub), SourceLoopHarness.<ElasticsearchDocument>oneEventPerRecord(), null);
+      source.execute("user", SourceLoopHarness.failing(record -> false));
+      return null;
+    } catch (RuntimeException e) {
+      return e.getMessage();
     }
   }
 
@@ -180,9 +255,6 @@ class ElasticsearchSourceFetcherTest {
   @SuppressWarnings("unchecked")
   private static List<ElasticsearchDocument> referenceDocuments(Body body) throws IOException {
     JsonNode hitsNode = OBJECT_MAPPER.readTree(body.body()).path("hits").path("hits");
-    if (!hitsNode.isArray() || hitsNode.isEmpty()) {
-      return List.of();
-    }
     List<ElasticsearchDocument> docs = new ArrayList<>();
     for (JsonNode hit : hitsNode) {
       JsonNode sourceNode = hit.path("_source");

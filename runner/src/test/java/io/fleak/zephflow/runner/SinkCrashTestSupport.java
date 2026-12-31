@@ -49,6 +49,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
 import org.testcontainers.kafka.KafkaContainer;
+import org.testcontainers.lifecycle.Startable;
+import org.testcontainers.lifecycle.Startables;
 
 /**
  * Runs Kafka to a sink in a worker process of its own. The destination stops answering, the process
@@ -73,9 +75,14 @@ abstract class SinkCrashTestSupport {
   /** The ids the destination holds, with an entry for each copy. */
   abstract Collection<String> delivered() throws Exception;
 
+  /** Started together, because creating a container can take long on a busy machine. */
+  List<Startable> containers() {
+    return List.of(source);
+  }
+
   @BeforeEach
   void startSource() throws Exception {
-    source.start();
+    Startables.deepStart(containers()).join();
     try (AdminClient admin = admin()) {
       admin
           .createTopics(List.of(new NewTopic(INPUT_TOPIC, 1, (short) 1)))

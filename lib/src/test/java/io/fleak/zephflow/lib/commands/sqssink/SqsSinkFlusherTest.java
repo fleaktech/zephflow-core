@@ -160,6 +160,7 @@ class SqsSinkFlusherTest {
     assertEquals(1, result.successCount());
     assertEquals(1, result.errorOutputList().size());
     assertTrue(result.errorOutputList().get(0).errorMessage().contains("InternalError"));
+    assertTrue(result.errorOutputList().stream().allMatch(ErrorOutput::destinationFailure));
   }
 
   @Test
@@ -190,7 +191,7 @@ class SqsSinkFlusherTest {
 
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            0, 0, List.of(new ErrorOutput(record, "SQS send failed"))),
+            0, 0, List.of(ErrorOutput.undelivered(record, "SQS send failed"))),
         result);
   }
 
@@ -345,8 +346,8 @@ class SqsSinkFlusherTest {
             1,
             600_000,
             List.of(
-                new ErrorOutput(event("b"), "SQS send failed"),
-                new ErrorOutput(event("c"), "SQS send failed"))),
+                ErrorOutput.undelivered(event("b"), "SQS send failed"),
+                ErrorOutput.undelivered(event("c"), "SQS send failed"))),
         result);
     verify(sqsClient, times(2)).sendMessageBatch(any(SendMessageBatchRequest.class));
   }
@@ -747,7 +748,7 @@ class SqsSinkFlusherTest {
 
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            0, 0, List.of(new ErrorOutput(event("a"), "SQS send failed (InternalError)"))),
+            0, 0, List.of(ErrorOutput.undelivered(event("a"), "SQS send failed (InternalError)"))),
         result);
   }
 

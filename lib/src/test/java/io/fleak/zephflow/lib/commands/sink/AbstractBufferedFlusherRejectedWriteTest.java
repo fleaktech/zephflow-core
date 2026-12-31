@@ -131,6 +131,76 @@ class AbstractBufferedFlusherRejectedWriteTest {
     assertEquals(1, flusher.undeliveredRecords());
   }
 
+  /** For a source that does not read them again. */
+  @Test
+  void aRecordRejectedAtTerminationCountsUntilItIsTakenAsTheLast() throws Exception {
+    List<RecordFleakData> input = List.of(record("bad"), record("good"), record("unsent"));
+    flusher.attributeWritesTo(input);
+    flusher.flush(events(input.subList(0, 2)), Map.of());
+    flusher.prepareForTermination(Instant.now().plusSeconds(5));
+
+    flusher.executeScheduledFlush();
+
+    assertEquals(1, flusher.undeliveredWrites());
+    List<RejectedWrite> last = flusher.takeLastRejectedWrites();
+    assertEquals(0, flusher.undeliveredWrites());
+    assertEquals(1, last.size());
+    assertSame(input, last.getFirst().input());
+    assertEquals(List.of(), flusher.takeLastRejectedWrites(), "each is returned once");
+  }
+
+  @Test
+  void anUnattributedRecordRejectedAtTerminationDoesNotCount() throws Exception {
+    flusher.flush(events(List.of(record("bad"), record("good"))), Map.of());
+    flusher.prepareForTermination(Instant.now().plusSeconds(5));
+
+    flusher.executeScheduledFlush();
+
+    assertEquals(0, flusher.undeliveredWrites());
+  }
+
+  /** Nobody hears about them without a dead-letter queue. */
+  @Test
+  void unattributedRecordsLostToTheDestinationStayCounted() throws Exception {
+    flusher.flush(events(List.of(record("bad"), record("unsent"))), Map.of());
+
+    flusher.executeScheduledFlush();
+
+    assertEquals(1, flusher.undeliveredWrites());
+  }
+
+  @Test
+  void attributedRecordsLostToTheDestinationAreReportedInstead() throws Exception {
+    write(List.of(record("unsent")));
+
+    flusher.executeScheduledFlush();
+
+    assertEquals(1, flusher.takeRejectedWrites().size());
+    assertEquals(0, flusher.undeliveredWrites());
+  }
+
+  @Test
+  void onlyTheRecordsOfAGivenUpBatchThatWereNotSentCountAsUndelivered() throws Exception {
+    write(List.of(record("unsent"), record("good")));
+    flusher.prepareForTermination(Instant.now().plusSeconds(5));
+
+    flusher.executeScheduledFlush();
+
+    assertEquals(1, flusher.undeliveredWrites());
+  }
+
+  @Test
+  void aRejectionCountsAsUndeliveredUntilTheSourceTakesIt() throws Exception {
+    write(List.of(record("bad"), record("good")));
+    assertEquals(2, flusher.undeliveredWrites());
+    flusher.executeScheduledFlush();
+    assertEquals(1, flusher.undeliveredWrites());
+
+    flusher.takeRejectedWrites();
+
+    assertEquals(0, flusher.undeliveredWrites());
+  }
+
   @Test
   void writesWithoutAnInputAreNotKept() throws Exception {
     flusher.flush(events(List.of(record("bad"))), Map.of());
@@ -187,8 +257,11 @@ class AbstractBufferedFlusherRejectedWriteTest {
       List<ErrorOutput> errors =
           batch.stream()
               .map(Pair::getLeft)
-              .filter(record -> "bad".equals(record.unwrap().get("kind")))
-              .map(record -> new ErrorOutput(record, REFUSED))
+              .filter(record -> !"good".equals(record.unwrap().get("kind")))
+              .map(
+                  record ->
+                      new ErrorOutput(
+                          record, REFUSED, "unsent".equals(record.unwrap().get("kind"))))
               .toList();
       return new SimpleSinkCommand.FlushResult(batch.size() - errors.size(), 0, errors);
     }

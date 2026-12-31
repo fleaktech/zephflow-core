@@ -103,7 +103,7 @@ public class GcsSinkFlusher implements SimpleSinkCommand.Flusher<GcsOutboundMess
       if (!bounded) log.error("Failed to upload to GCS bucket {}", bucketName, e);
       List<ErrorOutput> errors =
           preparedInputEvents.rawAndPreparedList().stream()
-              .map(p -> new ErrorOutput(p.getLeft(), uploadFailed(e)))
+              .map(p -> ErrorOutput.undelivered(p.getLeft(), uploadFailed(e)))
               .collect(Collectors.toList());
       return new SimpleSinkCommand.FlushResult(0, 0, errors);
     }

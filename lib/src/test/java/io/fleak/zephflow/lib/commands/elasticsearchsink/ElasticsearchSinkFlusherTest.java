@@ -381,6 +381,18 @@ class ElasticsearchSinkFlusherTest {
   }
 
   @Test
+  void aServerErrorIsTheDestinationsAndNotTheDocuments() throws Exception {
+    try (FakeEs es = FakeEs.serving(503, "{}")) {
+      ElasticsearchSinkFlusher flusher =
+          new ElasticsearchSinkFlusher(es.host(), "idx", null, null, Map.of());
+
+      List<ErrorOutput> errors = flusher.flush(twoDocs(), Map.of()).errorOutputList();
+
+      assertEquals(2, errors.stream().filter(ErrorOutput::destinationFailure).count());
+    }
+  }
+
+  @Test
   void aFailedBulkRequestNamesTheStatusInsteadOfTheResponseBody() throws Exception {
     try (FakeEs es =
         FakeEs.serving(400, "<html>Bad request from proxy.collector.internal.example</html>")) {

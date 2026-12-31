@@ -463,7 +463,7 @@ class BatchDatabricksFlusherTest {
 
       when(parquetWriter.writeParquetFiles(anyList(), any(Path.class)))
           .thenThrow(
-              new IOException("No space left on device: /tmp/databricks/attempt-1/part-0.parquet"));
+              new IllegalStateException("cannot write /tmp/databricks/attempt-1/part-0.parquet"));
 
       SimpleSinkCommand.PreparedInputEvents<Map<String, Object>> events =
           new SimpleSinkCommand.PreparedInputEvents<>();
@@ -477,7 +477,7 @@ class BatchDatabricksFlusherTest {
       assertEquals(1, result.errorOutputList().size());
       assertEquals(
           List.of(
-              new ErrorOutput(
+              ErrorOutput.undelivered(
                   events.rawAndPreparedList().getFirst().getLeft(), "Parquet generation failed")),
           result.errorOutputList());
 
@@ -534,7 +534,7 @@ class BatchDatabricksFlusherTest {
       assertEquals(1, result.errorOutputList().size());
       assertEquals(
           List.of(
-              new ErrorOutput(
+              ErrorOutput.undelivered(
                   events.rawAndPreparedList().getFirst().getLeft(), "Databricks upload failed")),
           result.errorOutputList());
 
@@ -595,7 +595,7 @@ class BatchDatabricksFlusherTest {
       assertEquals(1, result.errorOutputList().size());
       assertEquals(
           List.of(
-              new ErrorOutput(
+              ErrorOutput.undelivered(
                   events.rawAndPreparedList().getFirst().getLeft(),
                   "Databricks upload failed (PERMISSION_DENIED, HTTP 403)")),
           result.errorOutputList());
@@ -658,7 +658,7 @@ class BatchDatabricksFlusherTest {
       assertEquals(1, result.errorOutputList().size());
       assertEquals(
           List.of(
-              new ErrorOutput(
+              ErrorOutput.undelivered(
                   events.rawAndPreparedList().getFirst().getLeft(),
                   "COPY INTO delivery outcome unknown: COPY INTO failed with state FAILED"
                       + " (PERMISSION_DENIED, SQLSTATE 42501)")),

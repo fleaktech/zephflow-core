@@ -49,7 +49,7 @@ class SinkFailureTextTest {
 
     assertEquals(
         new ScalarSinkCommand.SinkResult(
-            1, 0, List.of(new ErrorOutput(RECORD, "Write to the destination failed"))),
+            1, 0, List.of(ErrorOutput.undelivered(RECORD, "Write to the destination failed"))),
         result);
   }
 
@@ -68,7 +68,9 @@ class SinkFailureTextTest {
         new ScalarSinkCommand.SinkResult(
             1,
             0,
-            List.of(new ErrorOutput(RECORD, "Write to the destination failed (SQLSTATE 28000)"))),
+            List.of(
+                ErrorOutput.undelivered(
+                    RECORD, "Write to the destination failed (SQLSTATE 28000)"))),
         result);
   }
 
@@ -79,7 +81,7 @@ class SinkFailureTextTest {
 
     assertEquals(
         new ScalarSinkCommand.SinkResult(
-            1, 0, List.of(new ErrorOutput(RECORD, "Write to the destination failed"))),
+            1, 0, List.of(ErrorOutput.undelivered(RECORD, "Write to the destination failed"))),
         result);
   }
 
@@ -90,7 +92,7 @@ class SinkFailureTextTest {
 
     assertEquals(
         new ScalarSinkCommand.SinkResult(
-            1, 0, List.of(new ErrorOutput(RECORD, "Webhook endpoint refused the request"))),
+            1, 0, List.of(ErrorOutput.undelivered(RECORD, "Webhook endpoint refused the request"))),
         result);
   }
 
@@ -114,7 +116,7 @@ class SinkFailureTextTest {
 
       assertEquals(
           new SimpleSinkCommand.FlushResult(
-              0, 0, List.of(new ErrorOutput(RECORD, "Write to the destination failed"))),
+              0, 0, List.of(ErrorOutput.undelivered(RECORD, "Write to the destination failed"))),
           result);
     }
   }

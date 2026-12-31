@@ -69,6 +69,10 @@ final class SplunkStub implements AutoCloseable {
   private volatile long statusStallMillis;
   private volatile long cancelStallMillis;
   private volatile String doneStatusContent;
+  private volatile int expiredFromOffset = Integer.MAX_VALUE;
+  private volatile int emptyFromOffset = Integer.MAX_VALUE;
+  private volatile boolean emptyWithoutContent;
+  private final AtomicInteger emptyPages = new AtomicInteger();
 
   /**
    * @param results the results of the job, each a JSON object
@@ -140,6 +144,18 @@ final class SplunkStub implements AutoCloseable {
     doneStatusContent = content;
   }
 
+  /** Answers for the results from this offset on as for a job Splunk no longer knows. */
+  void expireTheJobAt(int offset) {
+    expiredFromOffset = offset;
+  }
+
+  /** Answers with no results from this offset on: with an empty page, or with 204 and no body. */
+  void answerWithoutResults(int fromOffset, int times, boolean withoutContent) {
+    emptyFromOffset = fromOffset;
+    emptyPages.set(times);
+    emptyWithoutContent = withoutContent;
+  }
+
   void stallStatusFor(long millis) {
     statusStallMillis = millis;
   }
@@ -202,7 +218,17 @@ final class SplunkStub implements AutoCloseable {
       } else if (path.equals(jobPath) && method.equals("GET")) {
         status(exchange);
       } else if (path.equals(jobPath + "/results") && method.equals(v2() ? "POST" : "GET")) {
-        answer(exchange, 200, page(parameters));
+        if (Integer.parseInt(parameters.get("offset")) >= emptyFromOffset
+            && emptyPages.getAndDecrement() > 0) {
+          if (emptyWithoutContent) {
+            exchange.sendResponseHeaders(204, -1);
+          } else {
+            answer(exchange, 200, "{\"preview\":false,\"results\":[]}");
+          }
+          return;
+        }
+        boolean expired = Integer.parseInt(parameters.get("offset")) >= expiredFromOffset;
+        answer(exchange, expired ? 404 : 200, expired ? BODY_MARKER : page(parameters));
       } else if (path.equals(jobPath + "/control") && method.equals("POST")) {
         sleep(cancelStallMillis);
         answer(exchange, cancelStatus, cancelStatus == 200 ? "{}" : BODY_MARKER);

@@ -62,6 +62,9 @@ public class DagResult {
 
   @JsonIgnore Map<String, Long> failedRecordsByNode = new LinkedHashMap<>();
 
+  /** By sink: the failed records its destination could not take, whatever they hold. */
+  @JsonIgnore Map<String, Long> undeliveredRecordsByNode = new LinkedHashMap<>();
+
   @JsonIgnore String sourceNodeId;
   @JsonIgnore List<FailedRecord> failedRecords = new ArrayList<>();
 
@@ -90,6 +93,8 @@ public class DagResult {
     if (CollectionUtils.isNotEmpty(failureEvents)) {
       recordFailure(
           nodeId, commandName, failureEvents.getFirst().errorMessage(), failureEvents.size());
+      recordUndelivered(
+          nodeId, failureEvents.stream().filter(ErrorOutput::destinationFailure).count());
       if (upstreamNodeId.equals(sourceNodeId)) {
         for (ErrorOutput failure : failureEvents) {
           if (failedInputs.add(failure.inputEvent())) {
@@ -126,6 +131,12 @@ public class DagResult {
     failedRecordsByNode.merge(nodeId, failedRecords, Long::sum);
     if (firstFailure == null) {
       firstFailure = new NodeFailure(nodeId, commandName, errorMessage);
+    }
+  }
+
+  void recordUndelivered(String nodeId, long records) {
+    if (records > 0) {
+      undeliveredRecordsByNode.merge(nodeId, records, Long::sum);
     }
   }
 

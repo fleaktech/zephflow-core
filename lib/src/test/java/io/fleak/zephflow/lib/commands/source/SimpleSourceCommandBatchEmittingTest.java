@@ -412,6 +412,7 @@ class SimpleSourceCommandBatchEmittingTest {
   void rejectedRecordsAreTakenBetweenBatchesSoTheyDoNotPileUpWhileARecordIsEmitted() {
     when(fetcher.fetch()).thenReturn(List.of("a"));
     when(fetcher.isExhausted()).thenReturn(true);
+    when(acceptor.takeKnownRejectedInputs()).thenCallRealMethod();
     when(acceptor.takeRejectedInputs())
         .thenAnswer(
             invocation -> {
@@ -478,6 +479,7 @@ class SimpleSourceCommandBatchEmittingTest {
         .when(acceptor)
         .accept(anyList());
     AtomicInteger taken = new AtomicInteger();
+    when(acceptor.takeKnownRejectedInputs()).thenCallRealMethod();
     when(acceptor.takeRejectedInputs())
         .thenAnswer(
             invocation -> {

@@ -81,7 +81,7 @@ class SimpleSinkCommandStoreForwardTest {
             2,
             1,
             List.of(
-                new ErrorOutput(
+                ErrorOutput.undelivered(
                     record(3), "store-and-forward local buffer is full; record dropped")));
     assertEquals(expected, result);
   }

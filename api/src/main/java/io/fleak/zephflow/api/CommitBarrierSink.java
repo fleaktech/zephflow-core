@@ -44,6 +44,14 @@ public interface CommitBarrierSink {
   }
 
   /**
+   * Whether closing the sink cuts off a write that another thread is waiting for, instead of giving
+   * it time to end. Such a write must have ended before the sink closes.
+   */
+  default boolean closeCutsOffWrites() {
+    return false;
+  }
+
+  /**
    * Names the input behind the writes that follow, so a write rejected after it returned can be
    * traced to that input. Null for writes no input stands behind.
    */
@@ -57,6 +65,23 @@ public interface CommitBarrierSink {
    */
   default List<RejectedWrite> takeRejectedWrites() {
     return List.of();
+  }
+
+  /**
+   * As {@link #takeRejectedWrites}, also once the sink is closed and with the writes rejected after
+   * termination started. Only for a source that will not read their inputs again.
+   */
+  default List<RejectedWrite> takeLastRejectedWrites() {
+    return takeRejectedWrites();
+  }
+
+  /**
+   * How many records the sink took and neither delivered, returned as failed nor handed out as
+   * rejected. Records rejected for what they hold do not count unless they can still be taken.
+   * Final once the sink is closed: until then it may still deliver them.
+   */
+  default long undeliveredWrites() {
+    return 0;
   }
 
   /**

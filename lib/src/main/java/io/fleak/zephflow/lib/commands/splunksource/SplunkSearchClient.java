@@ -235,7 +235,8 @@ final class SplunkSearchClient implements AutoCloseable {
 
   /**
    * Reads up to {@code count} results from {@code offset}, flattened by the Splunk SDK reader. A
-   * value that is not text is read as its text first, since the reader reads text only.
+   * value that is not text is read as its text first, since the reader reads text only. Null when
+   * Splunk answers without content.
    */
   List<Map<String, String>> results(String sid, int offset, int count) throws IOException {
     Map<String, String> parameters = new LinkedHashMap<>();
@@ -243,11 +244,14 @@ final class SplunkSearchClient implements AutoCloseable {
     parameters.put("count", String.valueOf(count));
     parameters.put("output_mode", "json");
     parameters.put("segmentation", "none");
-    byte[] page =
-        textValues(
-            body(
-                send(v2SearchApi ? "POST" : "GET", jobPath(sid) + "/results", parameters),
-                "reading the search results"));
+    byte[] body =
+        body(
+            send(v2SearchApi ? "POST" : "GET", jobPath(sid) + "/results", parameters),
+            "reading the search results");
+    if (body.length == 0) {
+      return null;
+    }
+    byte[] page = textValues(body);
     try {
       ResultsReaderJson reader = new ResultsReaderJson(new ByteArrayInputStream(page));
       List<Map<String, String>> results = new ArrayList<>();

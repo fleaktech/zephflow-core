@@ -98,6 +98,22 @@ class KafkaSinkStoreForwardReplayTest {
     command.terminate();
   }
 
+  @Test
+  void anErrorKafkaDoesNotRetryFailsTheRecordInsteadOfStoringIt() throws Exception {
+    doReturn(List.of(new PartitionInfo(TOPIC, 0, null, null, null)))
+        .when(producer)
+        .partitionsFor(TOPIC);
+    sendsInOrder(rejects(new TopicAuthorizationException("not authorized")), delivers());
+    KafkaSinkCommand command = storeAndForwardCommand();
+
+    var result = command.writeToSink(EVENTS, "user", command.getExecutionContext());
+
+    assertEquals(1, result.errorCount());
+    assertEquals(List.of("{\"num\":2}"), delivered);
+    assertEquals(0, count("store_forward_buffered_count"));
+    command.terminate();
+  }
+
   private record Replay(long buffered, List<String> delivered, long sinkOutputs, long sinkErrors) {}
 
   private Replay replayed() {

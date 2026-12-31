@@ -36,6 +36,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -89,6 +90,8 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
   private final ConnectionFailureClassifier connectionFailureClassifier;
   private final AtomicReference<Exception> undeliveredFailure = new AtomicReference<>();
   private final Queue<RejectedWrite> rejectedWrites = new ConcurrentLinkedQueue<>();
+  // Neither acknowledged, returned as failed nor rejected for what they hold
+  private final AtomicLong unsettledSends = new AtomicLong();
   private volatile List<RecordFleakData> writeInput;
 
   // Mid-batch connectivity failures are rethrown only when store-and-forward can buffer and
@@ -229,19 +232,22 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
       }
       PendingAck ack = new PendingAck(event, eventValue.length, metricTags, writeInput);
       stalledSends.started();
+      unsettledSends.incrementAndGet();
       try {
         producer.send(new ProducerRecord<>(topic, eventKey, eventValue), ack);
         Exception rejection = ack.rejectionDuringSend();
         if (rejection != null) {
+          unsettledSends.decrementAndGet();
           holdCommitUnlessPermanent(rejection);
-          errorOutputs.add(new ErrorOutput(event, sendFailed(rejection)));
+          errorOutputs.add(failedSend(event, rejection));
           continue;
         }
         sentCount++;
       } catch (Exception e) {
         ack.endWait();
+        unsettledSends.decrementAndGet();
         holdCommitUnlessPermanent(e);
-        errorOutputs.add(new ErrorOutput(event, sendFailed(e)));
+        errorOutputs.add(failedSend(event, e));
       }
     }
     return new SimpleSinkCommand.FlushResult(sentCount, 0, errorOutputs);
@@ -274,6 +280,10 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
     return failure.getClass() == KafkaException.class
         && failure.getMessage() != null
         && failure.getMessage().startsWith(SHARED_BATCH_WITH_INVALID_RECORD_MESSAGE);
+  }
+
+  private static ErrorOutput failedSend(RecordFleakData event, Throwable failure) {
+    return new ErrorOutput(event, sendFailed(failure), !isPermanentRecordFailure(failure));
   }
 
   /** The Kafka error name of a send or ack failure, never the producer's message. */
@@ -332,6 +342,11 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
     return taken;
   }
 
+  @Override
+  public long undeliveredWrites() {
+    return unsettledSends.get() + rejectedWrites.size();
+  }
+
   private SimpleSinkCommand.FlushResult flushFireAndForget(
       List<RecordFleakData> events, Map<String, String> metricTags) {
     List<ErrorOutput> errorOutputs = new ArrayList<>();
@@ -368,7 +383,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         sentCount++;
       } catch (Exception e) {
         log.error("Failed to send Kafka record for event: {}", toJsonString(event), e);
-        errorOutputs.add(new ErrorOutput(event, sendFailed(e)));
+        errorOutputs.add(failedSend(event, e));
       }
     }
     return new SimpleSinkCommand.FlushResult(sentCount, 0, errorOutputs);
@@ -490,7 +505,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         if (flushFailure != null) {
           break;
         }
-        errorOutputs.add(new ErrorOutput(event, sendFailed(e)));
+        errorOutputs.add(failedSend(event, e));
       }
     }
 
@@ -507,7 +522,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         asyncDeliveredSizeCounter.increase(item.size, metricTags);
       } catch (ExecutionException e) {
         flushFailure = firstFlushFailure(flushFailure, e.getCause(), onSendFailure);
-        errorOutputs.add(new ErrorOutput(item.event, sendFailed(e.getCause())));
+        errorOutputs.add(failedSend(item.event, e.getCause()));
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
         throw e;
@@ -693,6 +708,7 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
         if (waiting.compareAndSet(true, false)) {
           stalledSends.acknowledged();
         }
+        unsettledSends.decrementAndGet();
         asyncDeliveredCountCounter.increase(metricTags);
         asyncDeliveredSizeCounter.increase(size, metricTags);
         return;
@@ -706,8 +722,11 @@ public class KafkaSinkFlusher implements SimpleSinkCommand.Flusher<RecordFleakDa
       asyncErrorCounter.increase(metricTags);
       asyncErrorCounter.recordErrorSample(sendFailed(exception));
       holdCommitUnlessPermanent(exception);
-      if (input != null && isPermanentRecordFailure(exception)) {
-        rejectedWrites.add(new RejectedWrite(input, event, sendFailed(exception)));
+      if (isPermanentRecordFailure(exception)) {
+        if (input != null) {
+          rejectedWrites.add(new RejectedWrite(input, event, sendFailed(exception)));
+        }
+        unsettledSends.decrementAndGet();
       }
     }
 
