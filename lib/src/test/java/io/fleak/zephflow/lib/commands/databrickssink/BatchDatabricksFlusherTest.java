@@ -463,7 +463,7 @@ class BatchDatabricksFlusherTest {
 
       when(parquetWriter.writeParquetFiles(anyList(), any(Path.class)))
           .thenThrow(
-              new IOException("No space left on device: /tmp/databricks/attempt-1/part-0.parquet"));
+              new IllegalStateException("cannot write /tmp/databricks/attempt-1/part-0.parquet"));
 
       SimpleSinkCommand.PreparedInputEvents<Map<String, Object>> events =
           new SimpleSinkCommand.PreparedInputEvents<>();

@@ -148,8 +148,7 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
     int drainChunk = batchSize();
     if (context.flusher() instanceof AbstractBufferedFlusher<?> buffered) {
       drainChunk = buffered.getBatchSize();
-      DestinationFailureClassifier destinationClassifier = buffered.destinationFailureClassifier();
-      if (destinationClassifier != null) {
+      if (buffered.replayFailureClassifier() != null) {
         classifier = buffered::keepsForReplay;
         maxRetries = ChronicleStoreForward.Config.UNLIMITED_RETRIES;
       }
@@ -220,7 +219,7 @@ public abstract class SimpleSinkCommand<T> extends ScalarSinkCommand implements 
         && !jobContext.isBoundedExecution();
   }
 
-  long spillRetryIntervalMillis() {
+  protected long spillRetryIntervalMillis() {
     return SPILL_RETRY_INTERVAL_MS;
   }
 
