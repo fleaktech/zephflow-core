@@ -45,6 +45,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.commons.lang3.tuple.Pair;
 
 /**
@@ -115,8 +116,19 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     this.destinationFailureClassifier = classifier;
   }
 
-  final DestinationFailureClassifier destinationFailureClassifier() {
+  /**
+   * Tells the failures of {@link #flushNow} that keep the replayed records in the store from those
+   * that give them up. Without one the store gives a chunk up after its own retries. Override it to
+   * classify replays only: {@link #enableStoreForward} also makes direct writes retry until they
+   * are delivered.
+   */
+  protected DestinationFailureClassifier replayFailureClassifier() {
     return destinationFailureClassifier;
+  }
+
+  /** Whether this thread runs {@link #flushNow}. */
+  protected final boolean isReplaying() {
+    return replaying.get();
   }
 
   protected final boolean isSyncMode() {
@@ -380,10 +392,13 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
 
   /**
    * Whether a failure of {@link #flushNow} must leave the replayed records in the store: a
-   * destination problem, a shutdown interrupt, or a failure the subclass retries on replay.
+   * destination problem, a full local disk, a shutdown interrupt, or a failure the subclass retries
+   * on replay. Only failures {@link #flushNow} throws get here: records it returns as failed are
+   * given up, so a subclass returns only those refused for their content.
    */
   public final boolean keepsForReplay(Throwable failure) {
-    return isDestinationFailure(failure)
+    return isDestinationFailure(failure, replayFailureClassifier())
+        || isStorageFailure(failure)
         || isInterrupt(failure)
         || failure instanceof TerminationDeadlineException
         || retryOnReplay(failure);
@@ -756,7 +771,10 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
    * The exception's own message for logs, falling back to the cause's message or the class name.
    * Users see {@link #describeFailure} instead, which never carries a client's text.
    */
-  private static String getExceptionMessage(Throwable e) {
+  static String getExceptionMessage(Throwable e) {
+    if (e instanceof TempFileWriteException tempFile && tempFile.storageFailure().isPresent()) {
+      return e.getMessage() + ": " + ExceptionUtils.getMessage(tempFile.storageFailure().get());
+    }
     if (e.getMessage() != null) {
       return e.getMessage();
     }
@@ -816,7 +834,11 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   }
 
   private boolean isDestinationFailure(Throwable failure) {
-    DestinationFailureClassifier classifier = destinationFailureClassifier;
+    return isDestinationFailure(failure, destinationFailureClassifier);
+  }
+
+  private static boolean isDestinationFailure(
+      Throwable failure, DestinationFailureClassifier classifier) {
     return failure instanceof DestinationFailureException
         || classifier == null
         || classifier.isDestinationFailure(failure);
@@ -899,7 +921,8 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   /**
    * Whether a send that failed on {@code attempt} is tried again. A streaming flush that fails
    * because the destination is down, with no local store to keep the records, retries until it is
-   * delivered: the pipeline waits and the data stays at the source instead of being dropped.
+   * delivered: the pipeline waits and the data stays at the source instead of being dropped. So
+   * does one the local disk refused, with a store too, since the store is on a disk as well.
    * Everything else gets {@link #MAX_WRITE_RETRIES}.
    */
   protected final boolean shouldRetry(int attempt, Throwable failure) {
@@ -918,13 +941,34 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
   }
 
   private boolean retriesUntilDelivered(Throwable failure) {
+    if (boundedHooks != null || testMode || replaying.get()) {
+      return false;
+    }
+    if (failure instanceof TempFileWriteException) {
+      return isStorageFailure(failure);
+    }
     DestinationFailureClassifier classifier = destinationFailureClassifier;
-    return boundedHooks == null
-        && !testMode
-        && !replaying.get()
-        && !storesFailures()
-        && classifier != null
-        && classifier.isDestinationFailure(failure);
+    return !storesFailures() && classifier != null && classifier.isDestinationFailure(failure);
+  }
+
+  private static boolean isStorageFailure(Throwable failure) {
+    return failure instanceof TempFileWriteException tempFile
+        && tempFile.storageFailure().isPresent();
+  }
+
+  /** Writes a batch's temporary files, trying again for as long as the disk refuses them. */
+  protected final <R> R writeTempFilesWithRetry(Callable<R> write) throws Exception {
+    for (int attempt = 1; ; attempt++) {
+      try {
+        return write.call();
+      } catch (TempFileWriteException failure) {
+        countFailedAttempt(failure);
+        if (!keepsRetryingUntilDelivered(failure)) {
+          throw failure;
+        }
+        awaitRetry(attempt, failure);
+      }
+    }
   }
 
   /** Backoff before the next attempt: doubles from one second and caps at thirty. */
@@ -941,7 +985,9 @@ public abstract class AbstractBufferedFlusher<T> implements SimpleSinkCommand.Fl
     if (writeFailures == null
         || boundedHooks != null
         || isInterrupt(failure)
-        || !isDestinationFailure(failure)) {
+        || !(failure instanceof TempFileWriteException
+            ? isStorageFailure(failure)
+            : isDestinationFailure(failure))) {
       return;
     }
     writeFailures.increase(1, Map.of());

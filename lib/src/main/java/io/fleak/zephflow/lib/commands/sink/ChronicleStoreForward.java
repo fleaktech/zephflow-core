@@ -610,9 +610,10 @@ public class ChronicleStoreForward implements SinkStoreForward {
         tailer.moveToIndex(chunk.startIndex); // rewind; keep the records for the next attempt
         stopWaitingForSpace();
         log.warn(
-            "store-and-forward [{}] replay hit a connectivity failure, will retry: {}",
+            "store-and-forward [{}] replay failed, keeping {} records and retrying: {}",
             nodeId,
-            e.getMessage());
+            chunk.records.size(),
+            AbstractBufferedFlusher.getExceptionMessage(e));
         return DrainOutcome.CONN_FAILURE;
       }
       // Permanent failure: these records can never be delivered. The tailer has already advanced

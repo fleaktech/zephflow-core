@@ -24,11 +24,13 @@ import com.azure.core.http.HttpResponse;
 import com.azure.storage.blob.BlobClient;
 import com.azure.storage.blob.BlobContainerClient;
 import com.azure.storage.blob.models.BlobStorageException;
+import io.fleak.zephflow.api.DeliveryCheck;
 import io.fleak.zephflow.api.ErrorOutput;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.execution.EffectOutcome;
 import io.fleak.zephflow.api.execution.ExecutionHooks;
 import io.fleak.zephflow.api.execution.ExecutionStoppedException;
+import io.fleak.zephflow.api.metric.FleakCounter;
 import io.fleak.zephflow.api.structure.FleakData;
 import io.fleak.zephflow.api.structure.RecordFleakData;
 import io.fleak.zephflow.lib.commands.sink.BoundedFlushException;
@@ -43,9 +45,14 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** The flusher against a mocked container: blob naming, partial rejects, retries, bounded runs. */
 class BatchAzureBlobFlusherTest {
@@ -259,6 +266,19 @@ class BatchAzureBlobFlusherTest {
     verify(blob, times(2)).uploadFromFile(anyString(), eq(true));
   }
 
+  @ParameterizedTest
+  @ValueSource(ints = {0, 400, 401, 403, 404, 408, 409, 412, 413, 429, 500, 503})
+  void aReplayThatCannotUploadKeepsItsRecordsWhateverTheReason(int status) {
+    uploadsFailWith(
+        status == 0 ? new IllegalStateException("connection refused") : serviceFailure(status));
+    BatchAzureBlobFlusher sink = unbounded(TEXT_LINE, 1);
+
+    Exception thrown =
+        assertThrows(Exception.class, () -> sink.flushNow(events(List.of(raw("a"))), Map.of()));
+
+    assertTrue(sink.keepsForReplay(thrown));
+  }
+
   @Test
   void anUploadFailureWithARejectedRecordCarriesItInTheDestinationFailure() {
     IllegalStateException down = new IllegalStateException("upload down");
@@ -335,8 +355,12 @@ class BatchAzureBlobFlusherTest {
   }
 
   private static BlobStorageException containerNotFound() {
+    return serviceFailure(404);
+  }
+
+  private static BlobStorageException serviceFailure(int status) {
     HttpResponse response = mock(HttpResponse.class);
-    when(response.getStatusCode()).thenReturn(404);
+    when(response.getStatusCode()).thenReturn(status);
     when(response.getHeaders())
         .thenReturn(
             new HttpHeaders()
@@ -394,5 +418,29 @@ class BatchAzureBlobFlusherTest {
             List.of(
                 new ErrorOutput(records.get(0), failed), new ErrorOutput(records.get(1), failed))),
         result);
+  }
+
+  @Test
+  @Timeout(30)
+  void aTemporaryDirectoryThatCannotBeWrittenHoldsTheBatchUntilItCan() throws Exception {
+    uploadsSucceed();
+    BatchAzureBlobFlusher sink = unbounded(TEXT_LINE, 100);
+    sink.flush(events(List.of(raw("a"))), Map.of());
+    DeliveryCheck delivery = sink.markDelivery();
+    AtomicInteger refused = new AtomicInteger();
+    FleakCounter failures = mock(FleakCounter.class);
+    doAnswer(call -> refused.incrementAndGet()).when(failures).increase(anyLong(), anyMap());
+    sink.countWriteFailuresOn(failures);
+    Files.delete(sink.tempDirectory());
+    Files.createFile(sink.tempDirectory());
+
+    CompletableFuture<Void> flush = CompletableFuture.runAsync(sink::executeScheduledFlush);
+    while (refused.get() < 10 && !flush.isDone()) Thread.sleep(5);
+    assertFalse(delivery.isDelivered());
+    Files.delete(sink.tempDirectory());
+    flush.get(10, TimeUnit.SECONDS);
+
+    assertTrue(delivery.isDelivered());
+    assertEquals(List.of("a\n"), List.copyOf(uploaded.values()));
   }
 }

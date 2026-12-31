@@ -37,6 +37,7 @@ import io.fleak.zephflow.lib.commands.sink.DestinationFailureException;
 import io.fleak.zephflow.lib.commands.sink.PassThroughMessagePreProcessor;
 import io.fleak.zephflow.lib.commands.sink.SimpleSinkCommand;
 import io.fleak.zephflow.lib.commands.sink.SinkStoreForward;
+import io.fleak.zephflow.lib.commands.sink.TempFileWriteException;
 import io.fleak.zephflow.lib.serdes.encode.EncodingCompiler;
 import java.io.File;
 import java.io.IOException;
@@ -412,10 +413,9 @@ class BatchS3FlusherTest extends BatchS3FlusherTestSupport {
     BatchS3Flusher sink = unboundedFlusher(manager, fileWriter);
 
     try {
-      BatchS3Flusher.TempFileWriteException thrown =
+      TempFileWriteException thrown =
           assertThrows(
-              BatchS3Flusher.TempFileWriteException.class,
-              () -> sink.flushNow(events(List.of(record)), Map.of()));
+              TempFileWriteException.class, () -> sink.flushNow(events(List.of(record)), Map.of()));
       assertEquals(
           List.of(
               "S3 sink could not write the batch to a temporary file", "No space left on device"),
@@ -600,54 +600,6 @@ class BatchS3FlusherTest extends BatchS3FlusherTestSupport {
     @Override
     public void validateRecord(RecordFleakData record) throws Exception {
       delegate.validateRecord(record);
-    }
-  }
-
-  @SuppressWarnings("unchecked")
-  @Test
-  void tempFileFailureOnATimerFlushIsCountedAndNotStored(@TempDir Path storeDir) throws Exception {
-    BlobFileWriter<RecordFleakData> fileWriter = mock(BlobFileWriter.class);
-    when(fileWriter.writeToTempFiles(anyList(), any()))
-        .thenThrow(new IOException("No space left on device"));
-    FleakCounter bufferedCounter = mock(FleakCounter.class);
-    ChronicleStoreForward store =
-        new ChronicleStoreForward(
-            new ChronicleStoreForward.Config(storeDir, 1 << 20, 100, 100, "s3"),
-            new S3DestinationFailureClassifier()::isDestinationFailure,
-            bufferedCounter,
-            mock(FleakCounter.class),
-            mock(FleakCounter.class));
-    BatchS3Flusher sink =
-        new BatchS3Flusher(
-            new AwsClientFactory.S3TransferResources(
-                mock(S3AsyncClient.class),
-                mock(S3TransferManager.class),
-                AwsCredentialsSource.processIdentity()),
-            BUCKET_NAME,
-            KEY_NAME,
-            fileWriter,
-            100,
-            60000,
-            null,
-            JobContext.builder().build(),
-            "s3",
-            sinkOutputCounter,
-            outputSizeCounter,
-            sinkErrorCounter);
-    sink.enableStoreForward(store, new S3DestinationFailureClassifier());
-    sink.initialize();
-    store.start(records -> {});
-    RecordFleakData record = (RecordFleakData) FleakData.wrap(Map.of("id", 1));
-
-    try {
-      sink.flush(events(List.of(record)), Map.of());
-      sink.executeScheduledFlush();
-      assertFalse(store.isBuffering());
-      verify(sinkErrorCounter).increase(1L, Map.of());
-      verify(bufferedCounter, never()).increase(anyLong(), anyMap());
-    } finally {
-      sink.abort();
-      store.close();
     }
   }
 
