@@ -200,6 +200,11 @@ public record DagExecutor(
             }
 
             @Override
+            public void checkLastWrites() {
+              noSourceDagRunner.checkLastWrites();
+            }
+
+            @Override
             public void beforeCommit() {
               noSourceDagRunner.awaitDeliveryConfirmation();
             }
@@ -222,6 +227,11 @@ public record DagExecutor(
             @Override
             public List<RejectedInput> takeKnownRejectedInputs() {
               return noSourceDagRunner.takeKnownRejectedInputs();
+            }
+
+            @Override
+            public List<RejectedInput> takeLastRejectedInputs() {
+              return noSourceDagRunner.takeLastRejectedInputs();
             }
 
             @Override

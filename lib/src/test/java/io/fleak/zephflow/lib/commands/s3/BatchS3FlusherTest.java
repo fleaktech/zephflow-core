@@ -738,8 +738,8 @@ class BatchS3FlusherTest extends BatchS3FlusherTestSupport {
               0,
               0,
               List.of(
-                  new ErrorOutput(records.get(0), failed),
-                  new ErrorOutput(records.get(1), failed))),
+                  ErrorOutput.undelivered(records.get(0), failed),
+                  ErrorOutput.undelivered(records.get(1), failed))),
           sink.flush(events(records), Map.of()));
     } finally {
       sink.abort();
@@ -762,8 +762,8 @@ class BatchS3FlusherTest extends BatchS3FlusherTestSupport {
               0,
               0,
               List.of(
-                  new ErrorOutput(records.get(0), failed),
-                  new ErrorOutput(records.get(1), failed))),
+                  ErrorOutput.undelivered(records.get(0), failed),
+                  ErrorOutput.undelivered(records.get(1), failed))),
           sink.flush(events(records), Map.of()));
     } finally {
       sink.abort();

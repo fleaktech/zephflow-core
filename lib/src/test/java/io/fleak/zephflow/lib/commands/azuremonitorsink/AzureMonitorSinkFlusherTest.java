@@ -188,6 +188,7 @@ class AzureMonitorSinkFlusherTest {
 
     assertEquals(0, result.successCount());
     assertEquals(1, result.errorOutputList().size());
+    assertTrue(result.errorOutputList().stream().allMatch(ErrorOutput::destinationFailure));
     assertTrue(result.errorOutputList().get(0).errorMessage().contains("503"));
   }
 
@@ -208,7 +209,9 @@ class AzureMonitorSinkFlusherTest {
 
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            0, 0, List.of(new ErrorOutput(RECORD, "Failed to send events to Azure Monitor"))),
+            0,
+            0,
+            List.of(ErrorOutput.undelivered(RECORD, "Failed to send events to Azure Monitor"))),
         flusher.flush(oneEvent(), Map.of()));
   }
 
@@ -222,7 +225,7 @@ class AzureMonitorSinkFlusherTest {
             0,
             0,
             List.of(
-                new ErrorOutput(
+                ErrorOutput.undelivered(
                     RECORD,
                     "Failed to send events to Azure Monitor: Failed to obtain Entra ID token"
                         + " (HTTP 401)"))),

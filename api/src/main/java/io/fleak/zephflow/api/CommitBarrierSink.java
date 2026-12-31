@@ -68,6 +68,23 @@ public interface CommitBarrierSink {
   }
 
   /**
+   * As {@link #takeRejectedWrites}, also once the sink is closed and with the writes rejected after
+   * termination started. Only for a source that will not read their inputs again.
+   */
+  default List<RejectedWrite> takeLastRejectedWrites() {
+    return takeRejectedWrites();
+  }
+
+  /**
+   * How many records the sink took and neither delivered, returned as failed nor handed out as
+   * rejected. Records rejected for what they hold do not count unless they can still be taken.
+   * Final once the sink is closed: until then it may still deliver them.
+   */
+  default long undeliveredWrites() {
+    return 0;
+  }
+
+  /**
    * A write the target system rejected, with the input given to {@link #attributeWritesTo} and the
    * record handed to the sink, which is one of the input's unless a node before the sink made it.
    */

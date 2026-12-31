@@ -185,7 +185,9 @@ class AbstractBufferedFlusherStoreForwardTest {
 
     assertEquals(
         new SimpleSinkCommand.FlushResult(
-            0, 0, List.of(new ErrorOutput(record(2), SimpleSinkCommand.STORE_FORWARD_FULL_MSG))),
+            0,
+            0,
+            List.of(ErrorOutput.undelivered(record(2), SimpleSinkCommand.STORE_FORWARD_FULL_MSG))),
         result);
     assertEquals(new Counts(0, 0, 0, 1, 0, 1), counts());
     store.close();

@@ -92,7 +92,7 @@ class GcsSinkFlusherTest {
             0,
             0,
             List.of(
-                new ErrorOutput(
+                ErrorOutput.undelivered(
                     new RecordFleakData(Map.of("d", new StringPrimitiveFleakData("v"))),
                     "GCS upload failed (HTTP 403)"))),
         result);

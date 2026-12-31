@@ -26,8 +26,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.fleak.zephflow.api.CommitBarrierSink;
 import io.fleak.zephflow.api.DeliveryNotConfirmedException;
+import io.fleak.zephflow.api.ErrorOutput;
+import io.fleak.zephflow.api.ExecutionContext;
 import io.fleak.zephflow.api.JobContext;
 import io.fleak.zephflow.api.OperatorCommand;
+import io.fleak.zephflow.api.RecordsNotDeliveredException;
 import io.fleak.zephflow.api.SourceEventAcceptor.RejectedInput;
 import io.fleak.zephflow.api.metric.MetricClientProvider;
 import io.fleak.zephflow.api.structure.RecordFleakData;
@@ -47,6 +50,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /** What the sinks still hold at the end of the input is sent before they close. */
 @Timeout(30)
@@ -183,6 +187,251 @@ class LastWritesTest {
     assertTrue(terminate.join(Duration.ofSeconds(5)), "terminate waits for the acknowledgement");
   }
 
+  @Test
+  void recordsOfEverySinkThatDidNotDeliverAreCounted() {
+    BufferingTestSink down = new BufferingTestSink(100);
+    down.destinationDown = true;
+    BufferingTestSink up = new BufferingTestSink(100, "too-large");
+    BufferingTestSink alsoDown = new BufferingTestSink(100);
+    alsoDown.destinationDown = true;
+    NoSourceDagRunner runner = runner(down, up, alsoDown);
+    runner.run(List.of(event("a"), event("b")), USER, CONFIG);
+
+    runner.terminate();
+
+    String message =
+        assertThrows(RecordsNotDeliveredException.class, runner::checkLastWrites).getMessage();
+    assertTrue(
+        message.endsWith(
+            "sink sink-0 (bufferingtestsink) did not confirm the delivery of 2 records,"
+                + " sink sink-2 (bufferingtestsink) did not confirm the delivery of 2 records"),
+        message);
+  }
+
+  @Test
+  void aRejectionNobodyTookCountsAsNotDelivered() throws Exception {
+    BufferingTestSink sink = new BufferingTestSink(100, "too-large");
+    NoSourceDagRunner runner = runner(sink);
+    runner.run(List.of(event("too-large"), event("small")), USER, CONFIG);
+    runner.finishWrites(USER).get(10, TimeUnit.SECONDS);
+    runner.terminate();
+
+    String message =
+        assertThrows(RecordsNotDeliveredException.class, runner::checkLastWrites).getMessage();
+
+    assertTrue(message.endsWith("did not confirm the delivery of 1 record"), message);
+  }
+
+  /** The sink writes on the releasing thread, so only the run knows that the record failed. */
+  @ParameterizedTest
+  @CsvSource({"true", "false"})
+  void aHeldRecordWhoseWriteOutlastsTheRunCountsAsNotDelivered(boolean failsAtTheEnd)
+      throws Exception {
+    StuckSink stuck = new StuckSink();
+    NoSourceDagRunner runner =
+        runner(
+            List.of(node("window", holder("window")), node("stuck", stuck)),
+            List.of(edge(SOURCE, "window")),
+            List.of(edge("window", "stuck")));
+    runner.run(List.of(event("held")), USER, CONFIG);
+    runner.finishWrites(USER);
+    assertTrue(stuck.writing.await(10, TimeUnit.SECONDS));
+    runner.prepareForTermination(Instant.now().plusSeconds(1));
+    if (failsAtTheEnd) {
+      stuck.gaveUp.countDown();
+    }
+
+    runner.terminate();
+
+    String message =
+        assertThrows(RecordsNotDeliveredException.class, runner::checkLastWrites).getMessage();
+    assertTrue(
+        message.endsWith("sink stuck (capturingsink) did not confirm the delivery of 1 record"),
+        message);
+  }
+
+  /** The destination answers only once the run is ending, and it is up. */
+  @ParameterizedTest
+  @CsvSource({"true", "false"})
+  void aLateRejectionForItsContentIsNotCountedAsUndelivered(boolean useDlq) throws Exception {
+    BufferingTestSink slow = new BufferingTestSink(100, "too-large");
+    slow.destinationAnswers = new CountDownLatch(1);
+    NoSourceDagRunner runner =
+        runner(List.of(node("slow", slow)), List.of(edge(SOURCE, "slow")), List.of(), useDlq);
+    List<RecordFleakData> input = List.of(event("small"), event("too-large"));
+    runner.run(input, USER, CONFIG);
+    runner.finishWrites(USER);
+    assertTrue(slow.sending.await(10, TimeUnit.SECONDS));
+    runner.prepareForTermination(Instant.now().plusSeconds(10));
+    slow.destinationAnswers.countDown();
+
+    runner.terminate();
+
+    if (useDlq) {
+      List<RejectedInput> rejected = runner.takeLastRejectedInputs();
+      assertEquals(1, rejected.size());
+      assertSame(input, rejected.getFirst().input());
+    }
+    runner.checkLastWrites();
+    assertEquals(List.of(List.of("small", "too-large")), slow.sent);
+  }
+
+  enum FailsBy {
+    THROWING,
+    REPORTING
+  }
+
+  /** The window's record is no input's, so no dead-letter queue takes it. */
+  @ParameterizedTest
+  @CsvSource({"THROWING,true", "THROWING,false", "REPORTING,true", "REPORTING,false"})
+  void aHeldRecordThatFailsAtOnceCountsWhetherOrNotTerminationHasStarted(
+      FailsBy failsBy, boolean releasedBeforeTermination) throws Exception {
+    NoSourceDagRunner runner = windowBefore(new FailingSink(failsBy));
+    runner.run(List.of(event("held")), USER, CONFIG);
+    if (releasedBeforeTermination) {
+      runner.finishWrites(USER).get(10, TimeUnit.SECONDS);
+    }
+
+    runner.terminate();
+
+    String message =
+        assertThrows(RecordsNotDeliveredException.class, runner::checkLastWrites).getMessage();
+    assertTrue(
+        message.endsWith("sink sink (capturingsink) did not confirm the delivery of 1 record"),
+        message);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true", "false"})
+  void aHeldRecordRejectedForItsContentDoesNotCount(boolean releasedBeforeTermination)
+      throws Exception {
+    NoSourceDagRunner runner = windowBefore(new BufferingTestSink(1, "held"));
+    runner.run(List.of(event("held")), USER, CONFIG);
+    if (releasedBeforeTermination) {
+      runner.finishWrites(USER).get(10, TimeUnit.SECONDS);
+    }
+
+    runner.terminate();
+
+    runner.checkLastWrites();
+  }
+
+  @Test
+  void aSampledRecordRejectedInTheFinalFlushIsReportedWithItsInput() {
+    NoSourceDagRunner runner =
+        runner(
+            List.of(
+                node("sample", holder("sample")), node("sink", new BufferingTestSink(1, "held"))),
+            List.of(edge(SOURCE, "sample")),
+            List.of(edge("sample", "sink")));
+    List<RecordFleakData> input = List.of(event("held"));
+    runner.run(input, USER, CONFIG);
+
+    runner.terminate();
+
+    List<RejectedInput> rejected = runner.takeLastRejectedInputs();
+    assertEquals(1, rejected.size());
+    assertSame(input, rejected.getFirst().input());
+    runner.checkLastWrites();
+  }
+
+  @ParameterizedTest
+  @EnumSource(FailsBy.class)
+  void aSampledRecordTheDestinationDidNotTakeInTheFinalFlushCounts(FailsBy failsBy) {
+    NoSourceDagRunner runner =
+        runner(
+            List.of(node("sample", holder("sample")), node("sink", new FailingSink(failsBy))),
+            List.of(edge(SOURCE, "sample")),
+            List.of(edge("sample", "sink")));
+    runner.run(List.of(event("held")), USER, CONFIG);
+
+    runner.terminate();
+
+    assertEquals(List.of(), runner.takeLastRejectedInputs());
+    assertThrows(RecordsNotDeliveredException.class, runner::checkLastWrites);
+  }
+
+  @Test
+  void aRecordAWindowReleasedBeforeTheEndDoesNotCountWhenItFailsAtOnce() throws Exception {
+    FailingSink sink = new FailingSink(FailsBy.REPORTING);
+    NoSourceDagRunner runner =
+        runner(
+            List.of(
+                node("window", new WindowCountCommand("window", 20, Long.MAX_VALUE)),
+                node("sink", sink)),
+            List.of(edge(SOURCE, "window")),
+            List.of(edge("window", "sink")));
+    runner.run(List.of(event("held")), USER, CONFIG);
+
+    runner.startFlushScheduler(USER, 20);
+    assertTrue(sink.failed.await(10, TimeUnit.SECONDS));
+    // Waits for the lock, so for the end of that flush
+    runner.run(List.of(), USER, CONFIG);
+    runner.terminate();
+
+    runner.checkLastWrites();
+  }
+
+  private static NoSourceDagRunner windowBefore(OperatorCommand sink) {
+    return runner(
+        List.of(node("window", holder("window")), node("sink", sink)),
+        List.of(edge(SOURCE, "window")),
+        List.of(edge("window", "sink")));
+  }
+
+  /** Its destination is down, and it says so while the record is written. */
+  private static final class FailingSink extends CapturingSinkCommand {
+    final CountDownLatch failed = new CountDownLatch(1);
+    private final FailsBy failsBy;
+
+    FailingSink(FailsBy failsBy) {
+      super("sink", null);
+      this.failsBy = failsBy;
+    }
+
+    @Override
+    public SinkResult writeToSink(
+        List<RecordFleakData> events, String callingUser, ExecutionContext context) {
+      if (events.isEmpty()) {
+        return new SinkResult(0, 0, List.of());
+      }
+      failed.countDown();
+      if (failsBy == FailsBy.THROWING) {
+        throw new IllegalStateException("down");
+      }
+      return new SinkResult(
+          events.size(), 0, events.stream().map(e -> ErrorOutput.undelivered(e, "down")).toList());
+    }
+  }
+
+  /** Answers nothing, and fails once it gives up. */
+  private static final class StuckSink extends CapturingSinkCommand {
+    final CountDownLatch writing = new CountDownLatch(1);
+    final CountDownLatch gaveUp = new CountDownLatch(1);
+
+    StuckSink() {
+      super("stuck", null);
+    }
+
+    @Override
+    public SinkResult writeToSink(
+        List<RecordFleakData> events, String callingUser, ExecutionContext context) {
+      if (events.isEmpty()) {
+        return new SinkResult(0, 0, List.of());
+      }
+      writing.countDown();
+      try {
+        gaveUp.await();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      return new SinkResult(
+          events.size(),
+          0,
+          events.stream().map(e -> ErrorOutput.undelivered(e, "refused")).toList());
+    }
+  }
+
   private static void awaitSent(BufferingTestSink sink) throws InterruptedException {
     long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
     while (sink.sent.isEmpty() && System.nanoTime() < deadline) {
@@ -234,6 +483,11 @@ class LastWritesTest {
 
   private static NoSourceDagRunner runner(
       List<Node<OperatorCommand>> nodes, List<Edge> sourceEdges, List<Edge> edges) {
+    return runner(nodes, sourceEdges, edges, true);
+  }
+
+  private static NoSourceDagRunner runner(
+      List<Node<OperatorCommand>> nodes, List<Edge> sourceEdges, List<Edge> edges, boolean useDlq) {
     MetricClientProvider metrics = new MetricClientProvider.NoopMetricClientProvider();
     NoSourceDagRunner runner =
         new NoSourceDagRunner(
@@ -241,7 +495,7 @@ class LastWritesTest {
             new Dag<>(nodes, edges),
             metrics,
             DagRunCounters.createPipelineCounters(metrics, Map.of()),
-            true);
+            useDlq);
     runner.deferDeliveryConfirmation();
     return runner;
   }

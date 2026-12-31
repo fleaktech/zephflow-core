@@ -416,7 +416,8 @@ class BatchAzureBlobFlusherTest {
             0,
             0,
             List.of(
-                new ErrorOutput(records.get(0), failed), new ErrorOutput(records.get(1), failed))),
+                ErrorOutput.undelivered(records.get(0), failed),
+                ErrorOutput.undelivered(records.get(1), failed))),
         result);
   }
 
